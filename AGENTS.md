@@ -48,3 +48,4 @@ When a tool (cmake, pip, node, etc.) is too old:
 - Avoid redundant searches and file reads
 - Prefer targeted inspection and focused verification
 - Batch related work when practical
+- Start with `docs/repo_navigation_index.md` and `docs/mcp_navigation_index.md` before broad repo exploration

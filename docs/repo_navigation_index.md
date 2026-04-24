@@ -15,6 +15,7 @@ Use this as the cheap first-pass map before broad repo exploration.
 - `AGENTS.md`: durable repo-wide execution rules.
 - `memory/MEMORY.md`: durable project facts only.
 - `memory/DECISIONS.md`: chosen engineering policies and tradeoffs.
+- `docs/mcp_navigation_index.md`: cheap map for the Python MCP/memory/reporting side.
 - `docs/agent_token_benchmarking.md`: how to measure token-efficiency changes.
 - `docs/research/agent_token_efficiency_*.md`: research and rollout plan background.
 

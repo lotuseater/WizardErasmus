@@ -6,10 +6,10 @@ This repo now has two measurement lanes for token-efficiency work.
 
 Use this to compare repo structure before and after refactors:
 
-```bash
-python scripts/context_cost_report.py run --mode tracked --format json --output artifacts/token_benchmarks/context_cost_before_tracked.json
-python scripts/context_cost_report.py run --mode effective --format json --output artifacts/token_benchmarks/context_cost_before_effective.json
-python scripts/context_cost_report.py run --mode effective --format markdown --output artifacts/token_benchmarks/context_cost_before_effective.md
+```powershell
+py -3 scripts/context_cost_report.py run --mode tracked --format json --output artifacts/token_benchmarks/context_cost_before_tracked.json
+py -3 scripts/context_cost_report.py run --mode effective --format json --output artifacts/token_benchmarks/context_cost_before_effective.json
+py -3 scripts/context_cost_report.py run --mode effective --format markdown --output artifacts/token_benchmarks/context_cost_before_effective.md
 ```
 
 What it reports:
@@ -31,8 +31,8 @@ Interpretation:
 
 To compare saved reports:
 
-```bash
-python scripts/context_cost_report.py compare ^
+```powershell
+py -3 scripts/context_cost_report.py compare ^
   --before artifacts/token_benchmarks/context_cost_before_effective.json ^
   --after artifacts/token_benchmarks/context_cost_after_effective.json ^
   --output artifacts/token_benchmarks/context_cost_compare_effective.md
@@ -42,8 +42,8 @@ python scripts/context_cost_report.py compare ^
 
 Use this to measure a real Codex run on a fixed read-only benchmark task:
 
-```bash
-python scripts/benchmark_codex_token_usage.py run --label before_refactor --scenario prompts/token_benchmark_repo_triage.md
+```powershell
+py -3 scripts/benchmark_codex_token_usage.py run --label before_refactor --scenario prompts/token_benchmark_repo_triage.md
 ```
 
 The script saves JSON results under `artifacts/token_benchmarks/`.
@@ -51,8 +51,8 @@ Each result also records whether wrapper or policy interference was detected in 
 
 To compare runs:
 
-```bash
-python scripts/benchmark_codex_token_usage.py compare ^
+```powershell
+py -3 scripts/benchmark_codex_token_usage.py compare ^
   --before artifacts/token_benchmarks/live_codex_before_refactor.json ^
   --after artifacts/token_benchmarks/live_codex_after_refactor.json ^
   --output artifacts/token_benchmarks/live_codex_compare.md
@@ -66,3 +66,5 @@ Interpretation:
 ## Search Surface
 
 Default `rg` discovery is now narrowed by `.rgignore` so bulky inactive material and local scratch surfaces do not dominate routine code navigation.
+
+Start with `docs/repo_navigation_index.md` and `docs/mcp_navigation_index.md` before opening the largest MCP or Team App files whole.

@@ -17,6 +17,7 @@ from typing import Optional
 import wizard_db_audit
 import wizard_db_graph
 import wizard_db_instances
+import wizard_db_reasoning
 import wizard_db_tool_usage
 import wizard_db_working_memory
 
@@ -2718,529 +2719,174 @@ def enhanced_stats(db_path: str = None) -> dict:
     return base
 
 
-# ── Bayesian confidence operations ───────────────────────────────────
-
-# P1 (2026-04-17): Beta-binomial helpers ported from Cognos probability.cpp.
-# Rationale: the additive-decibel model can sum to the same `current_db` from
-# 2 confident observations or 10 weak observations, but a downstream caller
-# needs to distinguish those — only Beta(α, β) tracks accumulated evidence
-# count via the spread of the posterior.
-#   db_to_probability:    inverse of 10*log10(p/(1-p)); maps current_db → p.
-#   probability_to_db:    forward direction (used at result-building time).
-#   beta_variance:        Var[Beta(α,β)] = αβ / ((α+β)²·(α+β+1)).
-#                         Strictly decreases as α and β grow with more
-#                         observations of the same kind, exposing the
-#                         "10 vs 2" distinction Cognos relies on.
-#   evidence_strength:    |likelihood_db| / 10 (so 10db ≈ one unit of
-#                         observation, matching Cognos init scale of α≈p*10).
-
-def _db_to_probability(db_value: float) -> float:
-    odds = 10.0 ** (db_value / 10.0)
-    return odds / (1.0 + odds)
-
-
-def _probability_to_db(p: float) -> float:
-    p = max(1e-9, min(1.0 - 1e-9, p))
-    import math as _math
-    return 10.0 * _math.log10(p / (1.0 - p))
-
-
-def _beta_variance(alpha: float, beta: float) -> float:
-    s = alpha + beta
-    if s <= 0.0:
-        return 0.0
-    return (alpha * beta) / (s * s * (s + 1.0))
-
-
-def _beta_credible_interval(alpha: float, beta: float, level: float = 0.95) -> tuple[float, float]:
-    """Return a (lower, upper) equal-tailed credible interval for Beta(α,β).
-
-    Plan T2.1: the Cognos port left posterior mean and variance on
-    bayesian_confidence but not the uncertainty bounds the plan
-    requested (scipy.stats.beta.interval(0.95, α, β)). Adding them
-    lets callers see "mean 0.72, 95% CI [0.54, 0.87]" instead of only
-    the point estimate.
-
-    Falls back to a normal approximation μ ± 1.96·σ when scipy isn't
-    available so the hook never hard-fails on environments that strip
-    scipy. The approximation is tighter-than-exact at very small α+β
-    and wider-than-exact near 0/1 — callers should treat small-n CIs
-    as advisory.
-    """
-    if alpha <= 0.0 or beta <= 0.0:
-        return (0.0, 1.0)
-    try:
-        from scipy.stats import beta as _beta_dist  # type: ignore
-        lo, hi = _beta_dist.interval(level, alpha, beta)
-        return (float(max(0.0, lo)), float(min(1.0, hi)))
-    except Exception:
-        import math as _math
-        mean = alpha / (alpha + beta)
-        var = _beta_variance(alpha, beta)
-        sigma = _math.sqrt(max(var, 0.0))
-        if level >= 0.99:
-            z = 2.576
-        elif level >= 0.95:
-            z = 1.96
-        elif level >= 0.9:
-            z = 1.645
-        else:
-            z = 1.0
-        return (max(0.0, mean - z * sigma), min(1.0, mean + z * sigma))
-
-
-def _evidence_strength(likelihood_db: float) -> float:
-    """Map evidence in decibels to a Beta-update strength.
-    10db ≈ one observation (matches Cognos's α₀ = p·10 init scale).
-    Floor at 0.05 prevents zero-weight evidence from being silently ignored."""
-    return max(0.05, abs(float(likelihood_db)) / 10.0)
-
+# ── Bayesian confidence / patterns / impasses ────────────────────────
 
 def create_hypothesis_set(session_id: str, task_context: str,
                           hypotheses: list[dict],
                           db_path: str = None) -> list[int]:
-    """Create a set of competing hypotheses for Bayesian evaluation.
-    Each hypothesis dict: {"name": str, "prior_db": float}.
-    Returns list of hypothesis IDs.
-
-    P1: Initialises α/β from the prior so subsequent update_hypothesis_evidence
-    calls produce a proper Beta posterior whose variance decreases with
-    repeated supporting evidence (Cognos probability.cpp:75-76)."""
-    now = int(time.time() * 1000)
-    ids = []
-    with get_db(db_path) as conn:
-        for h in hypotheses:
-            prior_db = float(h.get("prior_db", 0.0))
-            prior_p = _db_to_probability(prior_db)
-            # Cognos init: alpha = max(1, p*10), beta = max(1, (1-p)*10)
-            alpha0 = max(1.0, prior_p * 10.0)
-            beta0 = max(1.0, (1.0 - prior_p) * 10.0)
-            cursor = conn.execute(
-                "INSERT INTO bayesian_hypotheses "
-                "(session_id, task_context, hypothesis, prior_db, current_db, "
-                " alpha, beta, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (session_id, task_context, h["name"],
-                 prior_db, prior_db, alpha0, beta0, now)
-            )
-            ids.append(cursor.lastrowid)
-    return ids
+    return wizard_db_reasoning.create_hypothesis_set(
+        get_db,
+        session_id,
+        task_context,
+        hypotheses,
+        db_path=db_path,
+    )
 
 
 def update_hypothesis_evidence(hypothesis_id: int, evidence_desc: str,
                                 likelihood_db: float,
                                 db_path: str = None) -> dict:
-    """Update a hypothesis with new evidence (in decibels).
-    likelihood_db = 10 * log10(P(evidence|H) / P(evidence|not-H))
-    Positive = supports hypothesis, negative = undermines it.
-
-    P1 (2026-04-17, Cognos port): Also updates α/β so the caller can read
-    posterior_variance and observation_count (α+β-prior_mass) from the result.
-    Variance strictly decreases when consistent supporting evidence is added,
-    even when current_db's increase saturates."""
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM bayesian_hypotheses WHERE id = ?",
-            (hypothesis_id,)
-        ).fetchone()
-        if not row:
-            return {"error": "hypothesis not found"}
-        h = dict(row)
-        evidence_log = json.loads(h["evidence_log"])
-        evidence_log.append({
-            "description": evidence_desc,
-            "db": likelihood_db,
-            "timestamp": now
-        })
-        new_db = h["current_db"] + likelihood_db
-
-        # Beta update: positive likelihood_db → α += strength, negative → β += strength
-        # Defensively coalesce alpha/beta in case migration just ran on a row
-        # written before the column existed (DEFAULT applies on read but not retroactively
-        # in some sqlite versions).
-        alpha = float(h.get("alpha") or 5.0)
-        beta = float(h.get("beta") or 5.0)
-        strength = _evidence_strength(likelihood_db)
-        if likelihood_db >= 0.0:
-            alpha += strength
-        else:
-            beta += strength
-
-        new_p = alpha / (alpha + beta)
-        variance = _beta_variance(alpha, beta)
-        ci_lo, ci_hi = _beta_credible_interval(alpha, beta, 0.95)
-        # Effective observation count above the Beta(5,5) baseline prior.
-        # Surfaces "we've seen 10 confirmations" vs "we've seen 2".
-        observation_count = max(0.0, (alpha + beta) - 10.0)
-
-        conn.execute(
-            "UPDATE bayesian_hypotheses "
-            "SET current_db = ?, evidence_log = ?, alpha = ?, beta = ? "
-            "WHERE id = ?",
-            (new_db, json.dumps(evidence_log), alpha, beta, hypothesis_id)
-        )
-        return {
-            "hypothesis": h["hypothesis"],
-            "prior_db": h["prior_db"],
-            "current_db": round(new_db, 2),
-            "evidence_count": len(evidence_log),
-            "level": "HIGH" if new_db > 10 else "MEDIUM" if new_db > 0 else "LOW",
-            # P1 additions (Cognos parity):
-            "alpha": round(alpha, 4),
-            "beta": round(beta, 4),
-            "posterior_probability": round(new_p, 4),
-            "posterior_variance": round(variance, 6),
-            "credible_interval_95": [round(ci_lo, 4), round(ci_hi, 4)],
-            "observation_count": round(observation_count, 2),
-        }
+    return wizard_db_reasoning.update_hypothesis_evidence(
+        get_db,
+        hypothesis_id,
+        evidence_desc,
+        likelihood_db,
+        db_path=db_path,
+    )
 
 
 def get_hypotheses(session_id: str = None, task_context: str = None,
                    status: str = "active", db_path: str = None) -> list[dict]:
-    """Get hypotheses, optionally filtered by session/task/status."""
-    with get_db(db_path) as conn:
-        conditions = []
-        params = []
-        if session_id:
-            conditions.append("session_id = ?")
-            params.append(session_id)
-        if task_context:
-            conditions.append("task_context LIKE ?")
-            params.append(f"%{task_context}%")
-        if status:
-            conditions.append("status = ?")
-            params.append(status)
-        where = " AND ".join(conditions) if conditions else "1=1"
-        rows = conn.execute(
-            f"SELECT * FROM bayesian_hypotheses WHERE {where} ORDER BY current_db DESC",
-            params
-        ).fetchall()
-        return [dict(r) for r in rows]
+    return wizard_db_reasoning.get_hypotheses(
+        get_db,
+        session_id=session_id,
+        task_context=task_context,
+        status=status,
+        db_path=db_path,
+    )
 
 
 def resolve_hypothesis(hypothesis_id: int, outcome: str,
                         db_path: str = None):
-    """Resolve a hypothesis (correct/incorrect/partial)."""
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        conn.execute(
-            "UPDATE bayesian_hypotheses SET status = 'resolved', outcome = ?, resolved_at = ? "
-            "WHERE id = ?",
-            (outcome, now, hypothesis_id)
-        )
+    return wizard_db_reasoning.resolve_hypothesis(
+        get_db,
+        hypothesis_id,
+        outcome,
+        db_path=db_path,
+    )
 
-
-# ── Calibration log operations ──────────────────────────────────────
 
 def log_calibration(predicted_db: float, predicted_level: str,
                     action_description: str, domain: str = None,
                     db_path: str = None) -> int:
-    """Log a confidence prediction for later calibration tracking."""
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        cursor = conn.execute(
-            "INSERT INTO calibration_log "
-            "(predicted_db, predicted_level, action_description, domain, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (predicted_db, predicted_level, action_description, domain, now)
-        )
-        return cursor.lastrowid
+    return wizard_db_reasoning.log_calibration(
+        get_db,
+        predicted_db,
+        predicted_level,
+        action_description,
+        domain=domain,
+        db_path=db_path,
+    )
 
 
 def resolve_calibration(cal_id: int, actual_outcome: str,
                          db_path: str = None):
-    """Record the actual outcome for a calibration entry."""
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        conn.execute(
-            "UPDATE calibration_log SET actual_outcome = ?, resolved_at = ? WHERE id = ?",
-            (actual_outcome, now, cal_id)
-        )
+    return wizard_db_reasoning.resolve_calibration(
+        get_db,
+        cal_id,
+        actual_outcome,
+        db_path=db_path,
+    )
 
 
 def get_calibration_stats(domain: str = None, db_path: str = None) -> dict:
-    """Compute calibration statistics: how accurate are our confidence predictions?"""
-    with get_db(db_path) as conn:
-        conditions = ["actual_outcome IS NOT NULL"]
-        params = []
-        if domain:
-            conditions.append("domain = ?")
-            params.append(domain)
-        where = " AND ".join(conditions)
-        rows = conn.execute(
-            f"SELECT predicted_level, actual_outcome FROM calibration_log WHERE {where}",
-            params
-        ).fetchall()
+    return wizard_db_reasoning.get_calibration_stats(
+        get_db,
+        domain=domain,
+        db_path=db_path,
+    )
 
-        if not rows:
-            return {"total": 0, "message": "No resolved calibration entries yet"}
-
-        # Count accuracy per predicted level
-        stats = {"HIGH": {"total": 0, "correct": 0},
-                 "MEDIUM": {"total": 0, "correct": 0},
-                 "LOW": {"total": 0, "correct": 0}}
-        for r in rows:
-            level = r["predicted_level"]
-            if level in stats:
-                stats[level]["total"] += 1
-                if r["actual_outcome"] == "success":
-                    stats[level]["correct"] += 1
-
-        # Compute accuracy rates
-        result = {"total": len(rows), "by_level": {}}
-        for level, data in stats.items():
-            if data["total"] > 0:
-                result["by_level"][level] = {
-                    "total": data["total"],
-                    "correct": data["correct"],
-                    "accuracy": round(data["correct"] / data["total"], 3)
-                }
-        return result
-
-
-# ── Production pattern operations (ACT-R compilation) ────────────────
 
 def record_pattern_step(pattern_name: str, steps: list[str],
                          duration_ms: int = None,
                          preconditions: list[str] = None,
                          postconditions: list[str] = None,
                          db_path: str = None) -> dict:
-    """Record a completed multi-step pattern. If seen 3+ times, mark as compiled.
-
-    Preconditions: what must be true for this pattern to work (e.g., "file exists", "tests pass")
-    Postconditions: what is true after the pattern succeeds (e.g., "build succeeds", "bug fixed")
-    Inspired by Curry-Howard correspondence: procedures as typed functions with signatures."""
-    now = int(time.time() * 1000)
-    steps_json = json.dumps(steps)
-    pre_json = json.dumps(preconditions) if preconditions else None
-    post_json = json.dumps(postconditions) if postconditions else None
-    with get_db(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM production_patterns WHERE pattern_name = ?",
-            (pattern_name,)
-        ).fetchone()
-        if row:
-            existing = dict(row)
-            new_count = existing["success_count"] + 1
-            # Update running average duration
-            if duration_ms and existing["avg_duration_ms"]:
-                avg = (existing["avg_duration_ms"] * existing["success_count"] + duration_ms) / new_count
-            else:
-                avg = duration_ms or existing["avg_duration_ms"]
-            # Merge preconditions/postconditions (accumulate from multiple invocations)
-            update_pre = pre_json or existing.get("preconditions")
-            update_post = post_json or existing.get("postconditions")
-            conn.execute(
-                "UPDATE production_patterns SET success_count = ?, avg_duration_ms = ?, "
-                "preconditions = COALESCE(?, preconditions), "
-                "postconditions = COALESCE(?, postconditions), "
-                "last_used = ? WHERE id = ?",
-                (new_count, avg, update_pre, update_post, now, existing["id"])
-            )
-            compiled = new_count >= 3
-            return {
-                "pattern": pattern_name, "count": new_count,
-                "compiled": compiled,
-                "preconditions": preconditions or _parse_json(existing.get("preconditions")),
-                "postconditions": postconditions or _parse_json(existing.get("postconditions")),
-                "message": f"Pattern '{pattern_name}' seen {new_count} times" +
-                           (" — COMPILED as procedure" if compiled else "")
-            }
-        else:
-            conn.execute(
-                "INSERT INTO production_patterns "
-                "(pattern_name, steps, preconditions, postconditions, "
-                "success_count, avg_duration_ms, last_used, created_at) "
-                "VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
-                (pattern_name, steps_json, pre_json, post_json, duration_ms, now, now)
-            )
-            return {"pattern": pattern_name, "count": 1, "compiled": False,
-                    "message": f"New pattern '{pattern_name}' recorded (1/3 for compilation)"}
-
-
-def _parse_json(s):
-    """Safe JSON parse, returns None on failure."""
-    if not s:
-        return None
-    try:
-        return json.loads(s)
-    except Exception:
-        return None
+    return wizard_db_reasoning.record_pattern_step(
+        get_db,
+        pattern_name,
+        steps,
+        duration_ms=duration_ms,
+        preconditions=preconditions,
+        postconditions=postconditions,
+        db_path=db_path,
+    )
 
 
 def record_pattern_failure(pattern_name: str, db_path: str = None):
-    """Record a pattern failure (decompile if too many failures)."""
-    with get_db(db_path) as conn:
-        conn.execute(
-            "UPDATE production_patterns SET fail_count = fail_count + 1 WHERE pattern_name = ?",
-            (pattern_name,)
-        )
+    return wizard_db_reasoning.record_pattern_failure(
+        get_db,
+        pattern_name,
+        db_path=db_path,
+    )
 
 
 def get_compiled_patterns(min_count: int = 3, db_path: str = None) -> list[dict]:
-    """Get all compiled (frequently successful) patterns."""
-    with get_db(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM production_patterns WHERE success_count >= ? "
-            "AND (fail_count * 2) < success_count "
-            "ORDER BY success_count DESC",
-            (min_count,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+    return wizard_db_reasoning.get_compiled_patterns(
+        get_db,
+        min_count=min_count,
+        db_path=db_path,
+    )
 
 
 def find_matching_pattern(step_prefix: str, db_path: str = None) -> list[dict]:
-    """Find compiled patterns that start with a given step (for auto-completion)."""
-    with get_db(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM production_patterns WHERE success_count >= 3 "
-            "AND steps LIKE ? ORDER BY success_count DESC LIMIT 5",
-            (f'["{step_prefix}%',)
-        ).fetchall()
-        return [dict(r) for r in rows]
+    return wizard_db_reasoning.find_matching_pattern(
+        get_db,
+        step_prefix,
+        db_path=db_path,
+    )
 
 
 def recall_procedure(query: str, db_path: str = None) -> list[dict]:
-    """Look up compiled procedures by exact name, prefix match, or keyword search.
-    Returns a list of matching patterns sorted by success_count."""
-    # Exact name match
-    patterns = get_compiled_patterns(db_path=db_path)
-    exact = [p for p in patterns if p["pattern_name"] == query]
-    if exact:
-        return exact
+    return wizard_db_reasoning.recall_procedure(
+        get_db,
+        query,
+        db_path=db_path,
+    )
 
-    # Prefix match on first step
-    prefix = find_matching_pattern(query, db_path=db_path)
-    if prefix:
-        return prefix
-
-    # Keyword search: match query words against pattern_name AND steps content
-    query_words = {w.lower() for w in query.split() if len(w) >= 3}
-    if query_words:
-        scored = []
-        for p in patterns:
-            name_words = {w.lower() for w in p["pattern_name"].replace("-", "_").split("_")}
-            steps_text = (p.get("steps") or "").lower()
-            name_overlap = len(query_words & name_words)
-            steps_overlap = sum(1 for w in query_words if w in steps_text)
-            total = name_overlap + steps_overlap * 0.5
-            if total > 0:
-                scored.append((total, p))
-        scored.sort(key=lambda x: (-x[0], -x[1].get("success_count", 0)))
-        if scored:
-            return [s[1] for s in scored[:5]]
-
-    return []
-
-
-# ── Impasse operations (SOAR-style) ─────────────────────────────────
 
 def create_impasse(original_goal: str, stuck_description: str,
                    attempts: int = 0, db_path: str = None) -> int:
-    """Record an impasse (stuck state) for a goal."""
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        cursor = conn.execute(
-            "INSERT INTO impasse_log "
-            "(original_goal, stuck_description, attempts, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (original_goal, stuck_description, attempts, now)
-        )
-        return cursor.lastrowid
+    return wizard_db_reasoning.create_impasse(
+        get_db,
+        original_goal,
+        stuck_description,
+        attempts=attempts,
+        db_path=db_path,
+    )
 
 
 def set_impasse_subgoal(impasse_id: int, subgoal: str,
                          db_path: str = None):
-    """Set the subgoal to resolve an impasse."""
-    with get_db(db_path) as conn:
-        conn.execute(
-            "UPDATE impasse_log SET subgoal = ?, status = 'investigating' WHERE id = ?",
-            (subgoal, impasse_id)
-        )
+    return wizard_db_reasoning.set_impasse_subgoal(
+        get_db,
+        impasse_id,
+        subgoal,
+        db_path=db_path,
+    )
 
 
 def resolve_impasse(impasse_id: int, resolution: str,
                      db_path: str = None):
-    """Resolve an impasse with the solution found."""
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        conn.execute(
-            "UPDATE impasse_log SET resolution = ?, status = 'resolved', resolved_at = ? "
-            "WHERE id = ?",
-            (resolution, now, impasse_id)
-        )
+    return wizard_db_reasoning.resolve_impasse(
+        get_db,
+        impasse_id,
+        resolution,
+        db_path=db_path,
+    )
 
 
 def find_similar_impasse(goal: str, db_path: str = None) -> list[dict]:
-    """Find past impasses similar to current goal (for learning from past resolutions).
-    Uses embedding similarity when available, falls back to keyword matching."""
-    # Try embedding search
-    mod = _get_embedding_mod()
-    goal_emb = None
-    if mod is not None:
-        try:
-            goal_emb = mod.embed_text(goal)
-        except Exception:
-            pass
-
-    words = [w.lower() for w in goal.strip().split() if len(w) >= 3]
-
-    with get_db(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM impasse_log WHERE status = 'resolved' "
-            "ORDER BY resolved_at DESC LIMIT 50"
-        ).fetchall()
-
-        if not rows:
-            return []
-
-        # Batch-embed all row texts once instead of per-row (avoids N model calls)
-        scored = []
-        if goal_emb is not None and mod is not None:
-            texts = []
-            for row in rows:
-                m = dict(row)
-                texts.append(f"{m.get('original_goal', '')} {m.get('stuck_description', '')}")
-            try:
-                model = mod.get_model()
-                if model is not None:
-                    import numpy as np
-                    vecs = model.encode(texts, normalize_embeddings=True)
-                    goal_vec = np.frombuffer(goal_emb, dtype=np.float32)
-                    sims = vecs @ goal_vec
-                    for i, row in enumerate(rows):
-                        m = dict(row)
-                        m["_score"] = float(sims[i])
-                        scored.append(m)
-                    scored.sort(key=lambda m: m["_score"], reverse=True)
-                    return scored[:5]
-            except Exception:
-                pass  # Fall through to keyword matching
-
-        for row in rows:
-            m = dict(row)
-            text = f"{m.get('original_goal', '')} {m.get('stuck_description', '')}"
-
-            # Keyword fallback
-            if words:
-                text_lower = text.lower()
-                matches = sum(1 for w in words if w in text_lower)
-                if matches > 0:
-                    m["_score"] = matches / len(words)
-                    scored.append(m)
-
-        scored.sort(key=lambda m: m["_score"], reverse=True)
-        return scored[:5]
+    return wizard_db_reasoning.find_similar_impasse(
+        get_db,
+        _get_embedding_mod,
+        goal,
+        db_path=db_path,
+    )
 
 
 def get_open_impasses(db_path: str = None) -> list[dict]:
-    """Get all open (unresolved) impasses."""
-    with get_db(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM impasse_log WHERE status != 'resolved' ORDER BY created_at DESC"
-        ).fetchall()
-        return [dict(r) for r in rows]
+    return wizard_db_reasoning.get_open_impasses(get_db, db_path=db_path)
 
 
 # ── Memory chunking operations ──────────────────────────────────────

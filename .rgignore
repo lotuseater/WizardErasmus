@@ -1,6 +1,7 @@
 articles/**
 research/*.rtf
 .codex-test-temp/**
+.pytest_cache/**
 .pytest_cache_local/**
 _pytest_scratch/**
 .pytest_tmp/**
@@ -11,6 +12,8 @@ pytest-cache-files-*/
 .serena/**
 artifacts/**
 visual_loop_demo/**
+codex_visual_smoke.txt
+pytest*.log
 tests/test_large_paste.txt
 tmp_*
 *.sqlite

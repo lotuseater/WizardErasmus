@@ -84,7 +84,16 @@ __pycache__/
 /.portable_tier0_verify/
 /.portable_tier0_verify_cognos/
 /.serena/
+/.codex-test-temp/
+/.pytest_cache/
+/.pytest_cache_local/
+/_pytest_scratch/
+/.pytest_tmp/
+/.pytest_tmp_local/
+/pytest-cache-files-*/
 /artifacts/
 /tmp_*
 /bug_ui.png
 /error_*.png
+/codex_visual_smoke.txt
+/pytest*.log

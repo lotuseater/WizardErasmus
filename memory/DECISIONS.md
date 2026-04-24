@@ -61,3 +61,8 @@ Sources: Microsoft OpenClaw safety blog, OWASP AI Agent Security Cheat Sheet, No
 - If the current repo is already intended to be trusted, the loop wrapper should repair or add the matching `[projects.'\\\\?\\...']` entry in `~/.codex/config.toml` before launching the real Codex terminal.
 - This avoids hanging no-focus loop runs on the startup directory-trust prompt, which is less reliable to dismiss through terminal-level background key injection than through config repair.
 - Live no-focus validation should capture both UIA text snapshots and screenshots from the real launched window.
+
+## 2026-04-24: Keep agent context surfaces small and specialized
+- Use short navigation indexes such as `docs/repo_navigation_index.md` and `docs/mcp_navigation_index.md` as the first grounding surface before broad repo exploration.
+- Keep `memory/MEMORY.md` limited to durable project facts and `memory/DECISIONS.md` limited to chosen policies or tradeoffs.
+- Move transient rollout notes, one-off research, and implementation details into focused docs instead of expanding always-read root guidance or memory files.

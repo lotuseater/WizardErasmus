@@ -26,7 +26,9 @@ from typing import Any
 
 import codex_preflight as codex_preflight_module
 import codex_workflow_audit
+import wizard_mcp_cognitive_tools
 import wizard_mcp_instance_tools
+import wizard_mcp_memory_tools
 import wizard_mcp_report_tools
 import pulse_core
 
@@ -2111,106 +2113,11 @@ def tool_enhanced_stats(args):
                                      "Use 'private' with instance_id to save to instance-scoped DB."}},
       ["memory_type", "title", "content"])
 def tool_save_memory(args):
-    import re as _re
-    visibility = args.get("visibility", "global")
-    inst_id = args.get("instance_id")
-
-    # Private memories go to instance-scoped DB
-    if visibility == "private" and inst_id:
-        mem_id = db().save_memory_private(
-            instance_id=inst_id,
-            memory_type=args["memory_type"],
-            title=args["title"],
-            content=args["content"],
-            category=args.get("category"),
-            keywords=args.get("keywords"),
-            confidence=args.get("confidence", 0.8),
-            project_scope=args.get("project_scope")
-        )
-        cache_invalidation = _invalidate_current_project_memory_cache()
-        return {"status": "ok", "memory_id": mem_id,
-                "storage": f"instance:{inst_id}", "visibility": "private",
-                "cache_invalidation": cache_invalidation}
-
-    # Check for duplicates before saving to shared DB
-    existing = db().find_duplicate_memory(
-        args["title"], args["content"], args.get("memory_type"))
-    if existing:
-        return {"status": "ok", "memory_id": existing["id"],
-                "note": f"Duplicate found: '{existing['title']}' (id={existing['id']}). Not saved again."}
-
-    mem_id = db().save_memory(
-        memory_type=args["memory_type"],
-        title=args["title"],
-        content=args["content"],
-        category=args.get("category"),
-        keywords=args.get("keywords"),
-        confidence=args.get("confidence", 0.8),
-        project_scope=args.get("project_scope"),
-        instance_id=inst_id,
-        visibility=visibility,
+    return wizard_mcp_memory_tools.save_memory(
+        args,
+        db=db,
+        invalidate_current_project_memory_cache=_invalidate_current_project_memory_cache,
     )
-
-    # Auto-generate Prolog facts from memory content
-    content = args["content"].lower()
-    title = args["title"].lower()
-    facts_generated = 0
-
-    # Extract "X depends on Y" patterns
-    for m in _re.finditer(r'(\w+)\s+depends?\s+on\s+(\w+)', content + " " + title):
-        fact = f"depends({m.group(1)}, {m.group(2)})"
-        db().store_prolog_fact(fact, kb_name="auto_deps", memory_id=mem_id)
-        facts_generated += 1
-
-    # Extract "X requires Y" patterns
-    for m in _re.finditer(r'(\w+)\s+requires?\s+(\w+)', content + " " + title):
-        fact = f"requires({m.group(1)}, {m.group(2)})"
-        db().store_prolog_fact(fact, kb_name="auto_deps", memory_id=mem_id)
-        facts_generated += 1
-
-    # Extract "X causes Y" / "X caused Y" patterns
-    for m in _re.finditer(r'(\w+)\s+caused?\s+(\w+)', content):
-        fact = f"causes({m.group(1)}, {m.group(2)})"
-        db().store_prolog_fact(fact, kb_name="auto_causal", memory_id=mem_id)
-        facts_generated += 1
-
-    # Extract "X fixed Y" / "fixed by X" patterns
-    for m in _re.finditer(r'fixed\s+(?:by\s+)?(\w+)', content):
-        db().store_prolog_fact(f"fix({m.group(1)})", kb_name="auto_fixes", memory_id=mem_id)
-        facts_generated += 1
-
-    # Store category/type as facts
-    if args.get("category"):
-        db().store_prolog_fact(
-            f"memory_category({mem_id}, {args['category']})",
-            kb_name="auto_meta", memory_id=mem_id)
-    db().store_prolog_fact(
-        f"memory_type({mem_id}, {args['memory_type']})",
-        kb_name="auto_meta", memory_id=mem_id)
-
-    # Auto-detect contradictions (paraconsistent: flag, don't crash)
-    contradictions = []
-    try:
-        contradictions = db().find_contradicting_memories(
-            args["content"], args.get("keywords"))
-        if contradictions:
-            for c in contradictions[:3]:
-                db().add_edge(mem_id, c["id"], "contradicts", weight=1.5)
-    except Exception:
-        pass  # Don't fail save_memory due to contradiction detection
-
-    result = {"status": "ok", "memory_id": mem_id}
-    if facts_generated > 0:
-        result["prolog_facts_generated"] = facts_generated
-    if contradictions:
-        result["contradictions_detected"] = len(contradictions)
-        result["contradiction_warning"] = (
-            f"New memory may contradict {len(contradictions)} existing memories. "
-            f"Consider using memory_revise for formal belief revision."
-        )
-        result["conflicting_titles"] = [c["title"] for c in contradictions[:3]]
-    result["cache_invalidation"] = _invalidate_current_project_memory_cache()
-    return result
 
 
 @tool("recall_memories",
@@ -2230,90 +2137,7 @@ def tool_save_memory(args):
                        "description": "Instance ID — if given, also searches instance's private DB and merges results"}},
       [])
 def tool_recall_memories(args):
-    max_results = int(args.get("max_results", 10))
-    inst_id = args.get("instance_id")
-    source = args.get("source")
-
-    # If instance_id given, use scoped recall (private + shared merged)
-    if inst_id:
-        memories = db().recall_memories_scoped(
-            instance_id=inst_id,
-            query=args.get("query"),
-            memory_type=args.get("memory_type"),
-            category=args.get("category"),
-            max_results=max_results
-        )
-        if source:
-            memories = [m for m in memories if m.get("source") == source]
-    else:
-        memories = db().recall_memories(
-            query=args.get("query"),
-            memory_type=args.get("memory_type"),
-            category=args.get("category"),
-            max_results=max_results,
-            source=source
-        )
-
-    # Spreading activation: if we found memories, activate their neighborhood
-    # This surfaces related context the keyword search might miss
-    if memories and args.get("query"):
-        seed_ids = [m["id"] for m in memories[:3]]  # Top 3 as seeds
-        try:
-            activated = db().spreading_activation(
-                seed_ids, decay_factor=0.5, max_nodes=max_results)
-            # Merge activated memories that aren't already in results
-            existing_ids = {m["id"] for m in memories}
-            for am in activated:
-                if am["id"] not in existing_ids and len(memories) < max_results:
-                    am["_source"] = "spreading_activation"
-                    memories.append(am)
-                    existing_ids.add(am["id"])
-        except Exception:
-            pass  # Spreading activation is best-effort
-
-        # Hebbian: co-recalled memories strengthen connections
-        recalled_ids = [m["id"] for m in memories[:5]]
-        if len(recalled_ids) >= 2:
-            try:
-                db().hebbian_strengthen(recalled_ids)
-            except Exception:
-                pass
-
-    # TF-IDF reranking (v7: better relevance scoring than simple keyword match)
-    if memories and args.get("query"):
-        try:
-            memories = db().tfidf_score_memories(args["query"], memories)
-        except Exception:
-            pass
-
-    # Normalize internal _score to public score field
-    for m in memories:
-        if "_score" in m:
-            m["score"] = m.pop("_score")
-
-    # Enhance results with epistemic status and defeater warnings
-    defeated_memories = []
-    for m in memories:
-        m["epistemic_status"] = m.get("epistemic_status", "believed")
-        try:
-            defeaters = db().get_defeaters(m["id"], "memory")
-            if defeaters:
-                m["active_defeaters"] = len(defeaters)
-                m["defeater_warning"] = (
-                    f"Has {len(defeaters)} active defeater(s) — verify before acting"
-                )
-                defeated_memories.append(m["id"])
-        except Exception:
-            pass
-
-    result = {"status": "ok", "memories": memories, "count": len(memories)}
-    if defeated_memories:
-        result["defeated_memory_ids"] = defeated_memories
-        result["warning"] = (
-            f"{len(defeated_memories)} returned memories have active defeaters. "
-            f"Use get_defeaters to inspect, or validate_memory to re-verify."
-        )
-    return result
+    return wizard_mcp_memory_tools.recall_memories(args, db=db)
 
 
 @tool("validate_memory_simple",
@@ -2322,9 +2146,11 @@ def tool_recall_memories(args):
       {"memory_id": {"type": "number", "description": "ID of the memory to validate"}},
       ["memory_id"])
 def tool_validate_memory_simple(args):
-    db().validate_memory(int(args["memory_id"]))
-    cache_invalidation = _invalidate_current_project_memory_cache()
-    return {"status": "ok", "cache_invalidation": cache_invalidation}
+    return wizard_mcp_memory_tools.validate_memory_simple(
+        args,
+        db=db,
+        invalidate_current_project_memory_cache=_invalidate_current_project_memory_cache,
+    )
 
 
 @tool("link_memories",
@@ -2335,8 +2161,7 @@ def tool_validate_memory_simple(args):
        "relationship": {"type": "string", "description": "Relationship type"}},
       ["id1", "id2", "relationship"])
 def tool_link_memories(args):
-    db().link_memories(int(args["id1"]), int(args["id2"]), args["relationship"])
-    return {"status": "ok"}
+    return wizard_mcp_memory_tools.link_memories(args, db=db)
 
 
 @tool("memory_stats",
@@ -2344,8 +2169,7 @@ def tool_link_memories(args):
       "AUTO-INVOKE when: user asks 'how many memories', 'what types of memories', 'memory overview'.",
       {})
 def tool_memory_stats(args):
-    stats = db().memory_stats()
-    return {"status": "ok", **stats}
+    return wizard_mcp_memory_tools.memory_stats(db=db)
 
 
 @tool("memory_audit",
@@ -2362,10 +2186,7 @@ def tool_memory_stats(args):
                         "description": "Whether to sample content for stale file paths (default true; disable for speed)"}},
       [])
 def tool_memory_audit(args):
-    sample_size = max(1, int(args.get("sample_size", 5)))
-    check_paths = bool(args.get("check_paths", True))
-    report = db().memory_audit(sample_size=sample_size, check_paths=check_paths)
-    return {"status": "ok", **report}
+    return wizard_mcp_memory_tools.memory_audit(args, db=db)
 
 
 @tool("sync_memory_index",
@@ -2379,9 +2200,7 @@ def tool_memory_audit(args):
                        "description": "Path to MEMORY.md (default: resolves under ~/.claude/projects for the current project)"}},
       [])
 def tool_sync_memory_index(args):
-    index_path = (args.get("index_path") or "").strip() or None
-    report = db().sync_memory_index(index_path=index_path)
-    return {"status": "ok", **report}
+    return wizard_mcp_memory_tools.sync_memory_index(args, db=db)
 
 
 @tool("embed_memories",
@@ -2390,8 +2209,7 @@ def tool_sync_memory_index(args):
       "Also embeds new memories automatically on save.",
       {"batch_size": {"type": "number", "description": "Memories per batch (default 50)"}})
 def tool_embed_memories(args):
-    batch_size = max(1, int(args.get("batch_size", 50)))
-    return db().embed_all_memories(batch_size=batch_size)
+    return wizard_mcp_memory_tools.embed_memories(args, db=db)
 
 
 @tool("decay_memories",
@@ -2399,9 +2217,7 @@ def tool_embed_memories(args):
       "Memories not accessed in 30+ days lose confidence; very old low-confidence memories are deleted.",
       {"max_age_days": {"type": "number", "description": "Max age in days for low-confidence memories (default 180)"}})
 def tool_decay_memories(args):
-    max_age = int(args.get("max_age_days", 180))
-    decayed = db().decay_memories(max_age_days=max_age)
-    return {"status": "ok", "memories_decayed": decayed}
+    return wizard_mcp_memory_tools.decay_memories(args, db=db)
 
 
 @tool("delete_memory",
@@ -2409,9 +2225,11 @@ def tool_decay_memories(args):
       {"memory_id": {"type": "number", "description": "ID of the memory to delete"}},
       ["memory_id"])
 def tool_delete_memory(args):
-    db().delete_memory(int(args["memory_id"]))
-    cache_invalidation = _invalidate_current_project_memory_cache()
-    return {"status": "ok", "cache_invalidation": cache_invalidation}
+    return wizard_mcp_memory_tools.delete_memory(
+        args,
+        db=db,
+        invalidate_current_project_memory_cache=_invalidate_current_project_memory_cache,
+    )
 
 
 @tool("prepare_context",
@@ -2423,206 +2241,12 @@ def tool_delete_memory(args):
        "domain": {"type": "string", "description": "Domain: build, security, ui, instance, communication, debugging"}},
       ["task_description"])
 def tool_prepare_context(args):
-    task = args["task_description"]
-    domain = args.get("domain")
-    section_limits = {
-        "schemas": 3,
-        "schema_examples": 3,
-        "schema_counterexamples": 2,
-        "relevant_memories": 4,
-        "procedures": 3,
-        "past_episodes": 2,
-        "warnings": 3,
-        "past_impasse_resolutions": 2,
-    }
-
-    # Global dedup set
-    seen_ids = set()
-
-    def _dedup(mems):
-        unique = []
-        for m in mems:
-            if m["id"] not in seen_ids:
-                seen_ids.add(m["id"])
-                unique.append(m)
-        return unique
-
-    # 0. Check for compiled procedures FIRST (ACT-R: compiled = instant recall)
-    compiled_procedure = None
-    compiled_patterns = db().get_compiled_patterns()
-    # Search by keyword overlap with task
-    task_words = set(task.lower().split())
-    for p in compiled_patterns:
-        name_words = set(p["pattern_name"].replace("_", " ").lower().split())
-        if task_words & name_words:
-            compiled_procedure = {
-                "pattern": p["pattern_name"],
-                "steps": json.loads(p["steps"]),
-                "success_count": p["success_count"],
-                "message": f"Compiled procedure found ({p['success_count']} successes). Follow these steps."
-            }
-            break
-
-    # 0.5. Retrieve reusable schemas before raw memories for abstract transfer.
-    schemas = []
-    schema_examples = []
-    schema_counterexamples = []
-    try:
-        schemas, schema_examples, schema_counterexamples = _schema_context_for_text(
-            task, domain, max_schemas=3, examples_per_schema=2)
-        schemas = _dedup(schemas)
-    except Exception:
-        schemas = []
-        schema_examples = []
-        schema_counterexamples = []
-
-    # 1. Recall relevant memories (scored by relevance)
-    memories = _dedup(schema_examples + db().recall_memories(query=task, max_results=5))
-    if domain:
-        domain_memories = _dedup(db().recall_memories(category=domain, max_results=3))
-        memories.extend(domain_memories)
-
-    # 2. Recall procedural memories (how-to patterns)
-    procedures = _dedup(db().recall_memories(
-        query=task, memory_type="procedural", max_results=3))
-
-    # 3. Recall episodic memories (past similar situations)
-    episodes = _dedup(db().recall_memories(
-        query=task, memory_type="episodic", max_results=3))
-
-    # 4. Check for anti-patterns
-    antipatterns = _dedup(db().recall_memories(
-        category="antipattern", max_results=5))
-
-    # 5. Check for past impasses on similar tasks (SOAR: learn from stuck states)
-    past_impasses = db().find_similar_impasse(task)
-    impasse_warnings = []
-    for imp in past_impasses[:2]:
-        if imp.get("resolution"):
-            impasse_warnings.append({
-                "past_problem": imp["stuck_description"][:100],
-                "resolution": imp["resolution"][:200],
-                "message": "Past impasse on similar task — solution is known"
-            })
-
-    # 6. Apply memory decay (maintenance — runs opportunistically)
-    try:
-        db().decay_memories()
-    except Exception:
-        pass
-
-    # 7. Build briefing — include relevance scores
-    def _compact_text(text: str, max_len: int) -> tuple[str, bool]:
-        compact = " ".join((text or "").split())
-        if len(compact) > max_len:
-            return compact[:max_len] + "...", True
-        return compact, False
-
-    def _fmt(m, max_len=180):
-        entry = {"title": m["title"], "type": m["memory_type"],
-                 "confidence": m["confidence"]}
-        content_preview, truncated = _compact_text(m["content"], max_len)
-        entry["content"] = content_preview
-        if truncated:
-            entry["truncated"] = True
-        if "_score" in m:
-            entry["relevance_score"] = m["_score"]
-        return entry
-
-    def _fmt_schema(m):
-        entry = _fmt(m, max_len=220)
-        entry["id"] = m.get("id")
-        entry["schema_type"] = m.get("schema_type")
-        entry["relation_pattern"] = m.get("relation_pattern")
-        entry["roles"] = m.get("role_labels", [])
-        entry["transfer_success_rate"] = m.get("transfer_success_rate")
-        entry["grounded_examples"] = len(_schema_examples_for_schema(m, domain, max_results=4))
-        return entry
-
-    def _fmt_schema_example(m):
-        entry = _fmt(m, max_len=220)
-        entry["id"] = m.get("id")
-        grounded_schema = m.get("grounded_schema") or {}
-        entry["schema_memory_id"] = grounded_schema.get("memory_id")
-        entry["schema_type"] = grounded_schema.get("schema_type")
-        entry["relation_pattern"] = grounded_schema.get("relation_pattern")
-        return entry
-
-    def _cap(items, limit):
-        hidden = max(0, len(items) - limit)
-        return items[:limit], hidden
-
-    formatted_schemas, hidden_schemas = _cap(
-        [_fmt_schema(m) for m in schemas], section_limits["schemas"]
+    return wizard_mcp_cognitive_tools.prepare_context(
+        args,
+        db=db,
+        schema_context_for_text=_schema_context_for_text,
+        schema_examples_for_schema=_schema_examples_for_schema,
     )
-    formatted_schema_examples, hidden_schema_examples = _cap(
-        [_fmt_schema_example(m) for m in schema_examples],
-        section_limits["schema_examples"],
-    )
-    formatted_schema_counterexamples, hidden_schema_counterexamples = _cap(
-        [_fmt_schema_example(m) for m in schema_counterexamples],
-        section_limits["schema_counterexamples"],
-    )
-    formatted_memories, hidden_memories = _cap(
-        [_fmt(m) for m in memories], section_limits["relevant_memories"]
-    )
-    formatted_procedures, hidden_procedures = _cap(
-        [_fmt(m) for m in procedures], section_limits["procedures"]
-    )
-    formatted_episodes, hidden_episodes = _cap(
-        [_fmt(m) for m in episodes], section_limits["past_episodes"]
-    )
-    formatted_warnings, hidden_warnings = _cap(
-        [_fmt(m) for m in antipatterns], section_limits["warnings"]
-    )
-
-    briefing = {
-        "schemas": formatted_schemas,
-        "schema_examples": formatted_schema_examples,
-        "schema_counterexamples": formatted_schema_counterexamples,
-        "relevant_memories": formatted_memories,
-        "procedures": formatted_procedures,
-        "past_episodes": formatted_episodes,
-        "warnings": formatted_warnings,
-        "total_memories_searched": len(seen_ids),
-        "compacted": True,
-    }
-    omitted_counts = {
-        "schemas": hidden_schemas,
-        "schema_examples": hidden_schema_examples,
-        "schema_counterexamples": hidden_schema_counterexamples,
-        "relevant_memories": hidden_memories,
-        "procedures": hidden_procedures,
-        "past_episodes": hidden_episodes,
-        "warnings": hidden_warnings,
-    }
-    omitted_counts = {k: v for k, v in omitted_counts.items() if v > 0}
-    if omitted_counts:
-        briefing["omitted_counts"] = omitted_counts
-
-    # Add compiled procedure if found (ACT-R: shortcut the whole process)
-    if compiled_procedure:
-        compact_procedure = dict(compiled_procedure)
-        steps = list(compiled_procedure.get("steps") or [])
-        if steps:
-            compact_procedure["steps"] = steps[:4]
-            if len(steps) > 4:
-                compact_procedure["remaining_steps"] = len(steps) - 4
-        briefing["compiled_procedure"] = compact_procedure
-    if impasse_warnings:
-        compact_impasses = []
-        for imp in impasse_warnings[:section_limits["past_impasse_resolutions"]]:
-            compact_impasses.append({
-                "past_problem": _compact_text(imp.get("past_problem", ""), 80)[0],
-                "resolution": _compact_text(imp.get("resolution", ""), 140)[0],
-                "message": imp.get("message"),
-            })
-        briefing["past_impasse_resolutions"] = compact_impasses
-        hidden_impasses = max(0, len(impasse_warnings) - section_limits["past_impasse_resolutions"])
-        if hidden_impasses > 0:
-            briefing.setdefault("omitted_counts", {})["past_impasse_resolutions"] = hidden_impasses
-
-    return {"status": "ok", "briefing": briefing}
 
 
 @tool("check_antipatterns",
@@ -2636,104 +2260,13 @@ def tool_prepare_context(args):
        "modifies_config": {"type": "boolean", "description": "Does this modify build/tool config?"}},
       ["proposed_action"])
 def tool_check_antipatterns(args):
-    warnings = []
-    action = args["proposed_action"].lower()
-    lines = args.get("lines_changed", 0)
-    is_retry = args.get("is_retry", False)
-    modifies_config = args.get("modifies_config", False)
-
-    # Check large rewrite
-    if lines and lines > 50:
-        warnings.append({
-            "pattern": "large_rewrite",
-            "severity": "high",
-            "message": f"Changing {lines} lines at once. Break into incremental steps and verify each.",
-            "suggestion": "Use bridge approach: change <50 lines, test, then proceed."
-        })
-
-    # Check retry same fix
-    if is_retry:
-        warnings.append({
-            "pattern": "retry_same_fix",
-            "severity": "high",
-            "message": "This is a retry of a previous attempt. Try a fundamentally different approach.",
-            "suggestion": "List all approaches tried, identify root cause, try something new."
-        })
-
-    # Check tool workaround
-    if modifies_config and any(word in action for word in
-                               ["workaround", "hack", "override", "force", "skip"]):
-        warnings.append({
-            "pattern": "tool_workaround",
-            "severity": "medium",
-            "message": "This looks like a tool workaround. Consider upgrading the tool instead.",
-            "suggestion": "Try: pip install X --upgrade, or update the tool version directly."
-        })
-
-    # Check scope creep keywords
-    if any(phrase in action for phrase in
-           ["while we're at it", "also refactor", "clean up", "improve",
-            "add comments", "add docstrings", "add type hints"]):
-        warnings.append({
-            "pattern": "scope_creep",
-            "severity": "medium",
-            "message": "This may be scope creep. Re-read the original request.",
-            "suggestion": "Only do what was asked. Save improvements for a separate task."
-        })
-
-    # Check for re-research
-    if any(word in action for word in ["explore", "search", "investigate", "understand"]):
-        # Extract content words (skip stop words and action verbs)
-        stop_words = {"the", "a", "an", "is", "to", "and", "or", "in", "for", "of",
-                      "investigate", "explore", "search", "understand", "check", "look",
-                      "find", "about", "how", "what", "why", "issues", "problems"}
-        content_words = [w for w in action.split() if w.lower() not in stop_words]
-        search_query = " ".join(content_words) if content_words else args["proposed_action"]
-        memories = db().recall_memories(query=search_query, max_results=1)
-        if memories:
-            warnings.append({
-                "pattern": "re_research",
-                "severity": "low",
-                "message": f"Memory already exists about this: '{memories[0]['title']}'. Read it first.",
-                "suggestion": "Check recall_memories before exploring."
-            })
-
-    # Prolog-based anti-pattern detection (deterministic, composable rules)
-    if _prolog_available:
-        try:
-            ap_kb_name = "_antipatterns"
-            if ap_kb_name not in _prolog_kbs:
-                ap_rules = [
-                    f"lines_changed({lines or 0})",
-                    f"is_retry({'yes' if is_retry else 'no'})",
-                    f"modifies_config({'yes' if modifies_config else 'no'})",
-                    # Deterministic anti-pattern rules
-                    "antipattern(large_rewrite) :- lines_changed(N), N > 50",
-                    "antipattern(retry_same_fix) :- is_retry(yes)",
-                    "antipattern(config_hack) :- modifies_config(yes)",
-                    # Risk composition
-                    "risky(Action) :- antipattern(large_rewrite)",
-                    "risky(Action) :- antipattern(retry_same_fix)",
-                ]
-                kb = pl.KnowledgeBase(ap_kb_name)
-                kb(ap_rules)
-                _prolog_kbs[ap_kb_name] = kb
-            else:
-                # Update facts in existing KB
-                kb = _prolog_kbs[ap_kb_name]
-                kb([f"lines_changed({lines or 0})",
-                    f"is_retry({'yes' if is_retry else 'no'})",
-                    f"modifies_config({'yes' if modifies_config else 'no'})"])
-        except Exception:
-            pass  # Prolog enhancement is best-effort
-
-    safe = len(warnings) == 0
-    return {
-        "status": "ok",
-        "safe_to_proceed": safe,
-        "warnings": warnings,
-        "warning_count": len(warnings)
-    }
+    return wizard_mcp_cognitive_tools.check_antipatterns(
+        args,
+        db=db,
+        prolog_available=_prolog_available,
+        prolog_kbs=_prolog_kbs,
+        prolog_module=pl if _prolog_available else None,
+    )
 
 
 @tool("reflect",
@@ -2747,78 +2280,7 @@ def tool_check_antipatterns(args):
        "attempts_on_current_step": {"type": "number", "description": "How many times you've tried the current step"}},
       ["goal", "current_state"])
 def tool_reflect(args):
-    goal = args["goal"]
-    current = args["current_state"]
-    attempts = args.get("attempts_on_current_step", 1)
-
-    result = {
-        "on_track": True,
-        "circular_detected": False,
-        "recommendations": []
-    }
-
-    # Check for circular reasoning → trigger impasse detection (SOAR)
-    if attempts >= 3:
-        result["circular_detected"] = True
-        result["on_track"] = False
-        result["recommendations"].append(
-            "IMPASSE DETECTED (SOAR pattern): You've tried this step 3+ times. "
-            "STOP RETRYING. Use detect_impasse tool to create a subgoal. "
-            "Decompose the blocking issue and resolve it independently."
-        )
-        # Auto-check for past impasse resolutions
-        past_impasses = db().find_similar_impasse(goal)
-        if past_impasses:
-            for p in past_impasses[:2]:
-                if p.get("resolution"):
-                    result["recommendations"].append(
-                        f"PAST RESOLUTION: '{p['resolution']}' "
-                        f"(for: '{p['stuck_description'][:60]}')"
-                    )
-
-    # Check for keywords suggesting problems
-    problem_keywords = ["error", "failed", "broken", "crash", "bug", "wrong"]
-    if any(kw in current.lower() for kw in problem_keywords):
-        result["recommendations"].append(
-            "Problems detected in current state. Before retrying, ensure you understand the root cause."
-        )
-
-    # Check if current state matches goal
-    # Improved: remove stop words and require meaningful content word overlap
-    stop_words = {"the", "a", "an", "is", "to", "and", "or", "in", "for", "of", "on",
-                  "it", "this", "that", "was", "been", "being", "have", "has", "had",
-                  "do", "does", "did", "will", "would", "could", "should", "can",
-                  "i", "am", "are", "we", "my", "not", "no", "but", "with", "from"}
-    goal_words = set(goal.lower().split()) - stop_words
-    current_words = set(current.lower().split()) - stop_words
-    # Also check actions_taken if provided
-    actions = args.get("actions_taken", "")
-    if actions:
-        current_words |= set(actions.lower().split()) - stop_words
-    overlap = goal_words & current_words
-    if len(overlap) < len(goal_words) * 0.2 and len(goal_words) > 3:
-        result["recommendations"].append(
-            f"Possible GOAL DRIFT: Original request mentioned concepts not in current state. "
-            f"Re-read the original request and verify you're still working toward it."
-        )
-
-    # Save this reflection as episodic memory if there are issues (with dedup check)
-    if not result["on_track"] or result["circular_detected"]:
-        title = f"Reflection: issues detected while working on '{goal[:50]}'"
-        content = f"Goal: {goal}\nState: {current}\nIssues: {'; '.join(result['recommendations'])}"
-        existing = db().find_duplicate_memory(title, content)
-        if not existing:
-            db().save_memory(
-                memory_type="episodic",
-                title=title,
-                content=content,
-                category="debugging",
-                keywords="reflection,stuck,circular",
-                confidence=0.7,
-                source="auto"
-            )
-
-    return {"status": "ok", **result}
+    return wizard_mcp_cognitive_tools.reflect(args, db=db)
 
 
 @tool("confidence_check",
@@ -2835,111 +2297,11 @@ def tool_reflect(args):
                                            "Open world: what's not known is unknown (external systems). Default: closed"}},
       ["action"])
 def tool_confidence_check(args):
-    # ── Bayesian-enhanced confidence (Jaynes Ch. 4) ──
-    # Start with prior evidence in decibels (0 db = 50/50)
-    evidence_db = 0.0  # Prior: no evidence either way
-    concerns = []
-
-    # Evidence from reading the target: +6 db if read, -10 db if not
-    if args.get("have_read_target", False):
-        evidence_db += 6.0  # 4:1 odds improvement from having read the file
-    else:
-        evidence_db -= 10.0  # 10:1 odds against — major risk
-        concerns.append("Haven't read the target file — read it first (-10 db)")
-
-    # Evidence from past failures: -6 db per relevant failure
-    if args.get("similar_failed_before", False):
-        evidence_db -= 6.0
-        concerns.append("Similar action failed before — try different approach (-6 db)")
-
-    # Evidence from dependency clarity: +3 db if clear, -6 db if not
-    if args.get("dependencies_clear", False):
-        evidence_db += 3.0
-    else:
-        evidence_db -= 6.0
-        concerns.append("Dependencies unclear — verify prerequisites (-6 db)")
-
-    # Evidence from memory: search for past episodes
-    stop_words = {"the", "a", "an", "is", "to", "and", "or", "in", "for", "of",
-                  "edit", "modify", "change", "update", "add", "remove", "fix"}
-    action_words = [w for w in args["action"].lower().split() if w not in stop_words]
-    search_query = " ".join(action_words) if action_words else args["action"]
-    memories = db().recall_memories(
-        query=search_query, memory_type="episodic", max_results=3)
-    for m in memories:
-        content = m.get("content", "").lower()
-        if any(kw in content for kw in ["failed", "error", "wrong", "broke"]):
-            evidence_db -= 3.0  # Each past failure is weak negative evidence
-            concerns.append(f"Past issue: {m['title']} (-3 db)")
-        elif any(kw in content for kw in ["success", "fixed", "worked", "resolved"]):
-            evidence_db += 3.0  # Each past success is weak positive evidence
-
-    # Check for compiled procedures (ACT-R: familiar = confident)
-    procedures = db().recall_memories(
-        query=search_query, memory_type="procedural", max_results=1)
-    if procedures:
-        evidence_db += 6.0  # Known procedure: 4:1 odds improvement
-
-    # Check for past impasse resolutions
-    past_impasses = db().find_similar_impasse(args["action"])
-    if past_impasses:
-        evidence_db += 3.0  # We've resolved something similar before
-
-    # Open World Assumption penalty: uncertainty about unknown territory
-    world = args.get("world_assumption", "closed")
-    if world == "open" and not memories:
-        evidence_db -= 3.0  # No memory in open world = more uncertain
-        concerns.append("Open world assumption + no prior knowledge → extra uncertainty (-3 db)")
-
-    # Epistemic status of recalled memories affects confidence
-    for m in memories:
-        status = m.get("epistemic_status", "believed")
-        if status == "known":
-            evidence_db += 1.0  # Verified knowledge is stronger
-        elif status == "suspected":
-            evidence_db -= 1.0
-            concerns.append(f"Memory '{m['title'][:30]}' has status 'suspected' (-1 db)")
-        elif status == "disproven":
-            evidence_db -= 2.0
-            concerns.append(f"Memory '{m['title'][:30]}' is DISPROVEN — ignore it (-2 db)")
-
-    # Convert db to 0-1 scale for backwards compatibility
-    odds = 10 ** (evidence_db / 10.0)
-    probability = odds / (1.0 + odds) if odds < 1e15 else 1.0
-    score = max(0.0, min(1.0, probability))
-
-    level = "HIGH" if evidence_db > 6 else "MEDIUM" if evidence_db > -3 else "LOW"
-
-    result = {
-        "confidence": round(score, 2),
-        "evidence_db": round(evidence_db, 1),
-        "level": level,
-        "concerns": concerns,
-        "recommendation": (
-            f"Proceed normally ({evidence_db:+.0f} db)" if level == "HIGH"
-            else f"Proceed with caution, state assumptions ({evidence_db:+.0f} db)" if level == "MEDIUM"
-            else f"STOP — address concerns before proceeding ({evidence_db:+.0f} db)"
-        )
-    }
-
-    # Log for calibration tracking
-    db().log_calibration(evidence_db, level, args["action"])
-
-    # Include action risk assessment (ported from Cognos BeliefEngine)
-    try:
-        risk = assess_action(
-            args["action"],
-            satisfied_preconditions=args.get("satisfied_preconditions", []),
-            missing_preconditions=args.get("missing_preconditions", []),
-        )
-        result["action_risk"] = risk
-        if not risk["should_execute"]:
-            concerns.append(f"Action risk: {risk['rationale']}")
-            result["concerns"] = concerns
-    except Exception:
-        pass  # fail-open: risk assessment is advisory
-
-    return {"status": "ok", **result}
+    return wizard_mcp_cognitive_tools.confidence_check(
+        args,
+        db=db,
+        assess_action=assess_action,
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════
