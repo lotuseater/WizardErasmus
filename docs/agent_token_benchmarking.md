@@ -62,6 +62,16 @@ Interpretation:
 
 - Prefer a valid run with `policy_interference_detected=false`.
 - If all available runs are policy-interfered, treat the live benchmark as directional and rely on the deterministic effective-mode report for the cleaner structural comparison.
+- Use `total_observed_tokens` as the main cross-run comparison metric.
+- `legacy_total_known_tokens` is kept only for backward comparison with older artifacts. It is a repo-local proxy that may double-count cached input if the upstream usage schema already includes cached tokens inside `input_tokens`.
+
+Policy interference means the benchmarked Codex run did not execute as a clean read-only repo grounding pass. The wrapper or hook layer changed the path by:
+
+- blocking or rejecting specific shell/tool commands
+- forcing continuation via stop hooks
+- injecting extra retries or recovery behavior that would not happen in a clean benchmark lane
+
+The benchmark script marks this when stderr contains policy/hook signals such as `rejected: blocked by policy`, `hook block`, or `stop blocked`.
 
 ## Search Surface
 

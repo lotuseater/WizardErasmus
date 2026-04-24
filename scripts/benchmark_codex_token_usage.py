@@ -99,11 +99,16 @@ def normalize_token_usage(usage: dict[str, Any] | None) -> dict[str, int]:
     input_tokens = _num("inputTokens", "input_tokens")
     cached_input_tokens = _num("cachedInputTokens", "cached_input_tokens")
     output_tokens = _num("outputTokens", "output_tokens")
+    uncached_input_tokens = max(0, input_tokens - cached_input_tokens)
+    total_observed_tokens = input_tokens + output_tokens
+    legacy_total_known_tokens = input_tokens + cached_input_tokens + output_tokens
     return {
         "input_tokens": input_tokens,
         "cached_input_tokens": cached_input_tokens,
+        "uncached_input_tokens": uncached_input_tokens,
         "output_tokens": output_tokens,
-        "total_known_tokens": input_tokens + cached_input_tokens + output_tokens,
+        "total_observed_tokens": total_observed_tokens,
+        "total_known_tokens": legacy_total_known_tokens,
     }
 
 
@@ -176,9 +181,15 @@ def run_benchmark(
 def compare_results(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     before_usage = before.get("token_usage", {})
     after_usage = after.get("token_usage", {})
+    before_total_observed = int(before_usage.get("total_observed_tokens", before_usage.get("input_tokens", 0) + before_usage.get("output_tokens", 0)))
+    after_total_observed = int(after_usage.get("total_observed_tokens", after_usage.get("input_tokens", 0) + after_usage.get("output_tokens", 0)))
+    before_legacy_total = int(before_usage.get("total_known_tokens", before_total_observed + int(before_usage.get("cached_input_tokens", 0))))
+    after_legacy_total = int(after_usage.get("total_known_tokens", after_total_observed + int(after_usage.get("cached_input_tokens", 0))))
     deltas = {}
-    for key in ("input_tokens", "cached_input_tokens", "output_tokens", "total_known_tokens"):
+    for key in ("input_tokens", "cached_input_tokens", "uncached_input_tokens", "output_tokens"):
         deltas[key] = int(after_usage.get(key, 0)) - int(before_usage.get(key, 0))
+    deltas["total_observed_tokens"] = after_total_observed - before_total_observed
+    deltas["legacy_total_known_tokens"] = after_legacy_total - before_legacy_total
     return {
         "before_label": before.get("label", "before"),
         "after_label": after.get("label", "after"),
@@ -188,6 +199,10 @@ def compare_results(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
         "after_policy_interference": policy_interference(after),
         "before": before_usage,
         "after": after_usage,
+        "before_total_observed_tokens": before_total_observed,
+        "after_total_observed_tokens": after_total_observed,
+        "before_legacy_total_known_tokens": before_legacy_total,
+        "after_legacy_total_known_tokens": after_legacy_total,
         "delta": deltas,
     }
 
@@ -206,11 +221,24 @@ def render_compare_markdown(report: dict[str, Any]) -> str:
         "| Metric | Before | After | Delta |",
         "|---|---:|---:|---:|",
     ]
-    for key in ("input_tokens", "cached_input_tokens", "output_tokens", "total_known_tokens"):
+    for key in ("input_tokens", "cached_input_tokens", "uncached_input_tokens", "output_tokens"):
         lines.append(
             f"| `{key}` | {int(report['before'].get(key, 0))} | {int(report['after'].get(key, 0))} | {int(report['delta'].get(key, 0)):+d} |"
         )
-    lines.append("")
+    lines.append(
+        f"| `total_observed_tokens` | {report['before_total_observed_tokens']} | {report['after_total_observed_tokens']} | {int(report['delta'].get('total_observed_tokens', 0)):+d} |"
+    )
+    lines.append(
+        f"| `legacy_total_known_tokens` | {report['before_legacy_total_known_tokens']} | {report['after_legacy_total_known_tokens']} | {int(report['delta'].get('legacy_total_known_tokens', 0)):+d} |"
+    )
+    lines.extend([
+        "",
+        "Notes:",
+        "- `input_tokens` may already include cached input tokens depending on the upstream usage schema.",
+        "- `total_observed_tokens` is the safer comparison metric in this repo: `input_tokens + output_tokens`.",
+        "- `legacy_total_known_tokens` is retained only for backward comparison with older saved artifacts.",
+        "",
+    ])
     return "\n".join(lines)
 
 

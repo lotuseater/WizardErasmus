@@ -29,6 +29,7 @@ import codex_workflow_audit
 import wizard_mcp_cognitive_tools
 import wizard_mcp_instance_tools
 import wizard_mcp_memory_tools
+import wizard_mcp_reasoning_tools
 import wizard_mcp_report_tools
 import pulse_core
 
@@ -4483,106 +4484,7 @@ def tool_team_remind_cascade(args):
        "session_id": {"type": "string", "description": "Session ID for tracking (optional)"}},
       ["task", "hypotheses"])
 def tool_bayesian_confidence(args):
-    task = args["task"]
-    hypotheses = args["hypotheses"]
-    evidence_items = args.get("evidence", [])
-    session_id = args.get("session_id", "default")
-
-    # Validate: must have at least 2 hypotheses (Jaynes: always enumerate alternatives)
-    if len(hypotheses) < 2:
-        # Auto-add the complement hypothesis
-        h_name = hypotheses[0]["name"] if hypotheses else task
-        hypotheses = [
-            {"name": h_name, "prior_db": hypotheses[0].get("prior_db", 0.0) if hypotheses else 0.0},
-            {"name": f"Not: {h_name}", "prior_db": -(hypotheses[0].get('prior_db', 0.0) if hypotheses else 0.0)}
-        ]
-
-    # Create hypothesis set in DB
-    h_ids = db().create_hypothesis_set(session_id, task, hypotheses)
-
-    # Apply evidence to each hypothesis
-    results = []
-    for i, (h, h_id) in enumerate(zip(hypotheses, h_ids)):
-        current_db = h.get("prior_db", 0.0)
-        # P1 (2026-04-17): track Beta posterior for the live hypothesis
-        last_alpha = None
-        last_beta = None
-        last_variance = None
-        last_probability = None
-        last_credible = None
-        last_obs_count = 0.0
-        for ev in evidence_items:
-            # Evidence supports a specific hypothesis by name
-            target = ev.get("supports_hypothesis", hypotheses[0]["name"])
-            strength = ev.get("strength_db", 3.0)
-            if target == h["name"]:
-                likelihood_db = strength  # Supports this hypothesis
-            else:
-                likelihood_db = -strength / max(len(hypotheses) - 1, 1)  # Spreads against others
-            result = db().update_hypothesis_evidence(h_id, ev["description"], likelihood_db)
-            if "current_db" in result:
-                current_db = result["current_db"]
-            if "alpha" in result:
-                last_alpha = result["alpha"]
-                last_beta = result["beta"]
-                last_variance = result["posterior_variance"]
-                last_probability = result["posterior_probability"]
-                last_credible = result.get("credible_interval_95")
-                last_obs_count = result.get("observation_count", 0.0)
-
-        result_row = {
-            "hypothesis": h["name"],
-            "prior_db": round(h.get("prior_db", 0.0), 1),
-            "posterior_db": round(current_db, 1),
-            "level": "HIGH" if current_db > 10 else "MEDIUM" if current_db > 0 else "LOW",
-            "id": h_id,
-        }
-        # P1: Surface Beta posterior fields (Cognos parity).
-        # Only present when at least one evidence update has occurred — for
-        # priors-only hypotheses these are the unobserved Beta(α₀, β₀) values
-        # which would mislead callers into thinking the prior alone is data.
-        if last_alpha is not None:
-            result_row["alpha"] = last_alpha
-            result_row["beta"] = last_beta
-            result_row["posterior_probability"] = last_probability
-            result_row["posterior_variance"] = last_variance
-            if last_credible is not None:
-                result_row["credible_interval_95"] = last_credible
-            result_row["observation_count"] = last_obs_count
-        results.append(result_row)
-
-    # Sort by posterior
-    results.sort(key=lambda r: r["posterior_db"], reverse=True)
-
-    # Recommendation based on separation between top hypotheses
-    best = results[0]
-    second = results[1] if len(results) > 1 else {"posterior_db": -999}
-    separation = best["posterior_db"] - second["posterior_db"]
-
-    if best["posterior_db"] < 0:
-        recommendation = "STOP — no hypothesis has positive evidence. Gather more information."
-    elif separation < 6:  # Less than 4:1 odds between top two
-        recommendation = (f"UNCERTAIN — top hypotheses within {separation:.0f} db. "
-                         f"Seek evidence to distinguish '{best['hypothesis']}' from '{second.get('hypothesis', '?')}'.")
-    elif best["posterior_db"] > 10:
-        recommendation = f"PROCEED — '{best['hypothesis']}' strongly supported ({best['posterior_db']:.0f} db)."
-    else:
-        recommendation = f"CAUTION — '{best['hypothesis']}' moderately supported ({best['posterior_db']:.0f} db)."
-
-    # Log for calibration
-    db().log_calibration(
-        best["posterior_db"], best["level"], task,
-        domain=None
-    )
-
-    return {
-        "status": "ok",
-        "hypotheses": results,
-        "best": best["hypothesis"],
-        "separation_db": round(separation, 1),
-        "recommendation": recommendation,
-        "jaynes_note": "Evidence in decibels: +10db=10:1 odds, +20db=100:1, +30db=1000:1"
-    }
+    return wizard_mcp_reasoning_tools.bayesian_confidence(args, db=db)
 
 
 @tool("update_evidence",
@@ -4594,12 +4496,7 @@ def tool_bayesian_confidence(args):
        "strength_db": {"type": "number", "description": "Evidence strength in db: 3=weak, 6=moderate, 10=strong, 20=decisive"}},
       ["hypothesis_id", "evidence", "strength_db"])
 def tool_update_evidence(args):
-    result = db().update_hypothesis_evidence(
-        int(args["hypothesis_id"]),
-        args["evidence"],
-        float(args["strength_db"])
-    )
-    return {"status": "ok", **result}
+    return wizard_mcp_reasoning_tools.update_evidence(args, db=db)
 
 
 @tool("resolve_hypothesis",
@@ -4611,9 +4508,7 @@ def tool_update_evidence(args):
                    "description": "Was the hypothesis correct?"}},
       ["hypothesis_id", "outcome"])
 def tool_resolve_hypothesis(args):
-    db().resolve_hypothesis(int(args["hypothesis_id"]), args["outcome"])
-    # Also update calibration log
-    return {"status": "ok", "message": f"Hypothesis {args['hypothesis_id']} resolved as {args['outcome']}"}
+    return wizard_mcp_reasoning_tools.resolve_hypothesis(args, db=db)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -4631,175 +4526,7 @@ def tool_resolve_hypothesis(args):
        "context": {"type": "string", "description": "Relevant context (error messages, code snippets, etc.)"}},
       ["problem", "hypotheses"])
 def tool_multi_hypothesis(args):
-    problem = args["problem"]
-    hypotheses = args["hypotheses"]
-    context = args.get("context", "")
-
-    def _terms(text: str) -> set[str]:
-        stopwords = {
-            "the", "and", "for", "with", "from", "into", "that", "this",
-            "issue", "issues", "problem", "bug", "bugs", "wrong",
-            "success", "failed", "failure", "worked", "working", "fixed",
-            "error", "errors",
-        }
-        return {
-            token for token in re.findall(r"[a-z0-9]+", (text or "").lower())
-            if len(token) >= 3 and token not in stopwords
-        }
-
-    def _memory_bonus(hypothesis: dict[str, Any]) -> tuple[float, str | None]:
-        name = hypothesis.get("name", "")
-        search_query = f"{problem} {name}".strip()
-        memories = db().recall_memories(
-            query=search_query,
-            memory_type="episodic",
-            max_results=3,
-        )
-        if not memories:
-            return 0.0, None
-
-        hypothesis_terms = _terms(name)
-        problem_terms = _terms(problem)
-        best_match = None
-        best_overlap = 0
-
-        for memory in memories:
-            memory_text = " ".join([
-                memory.get("title", ""),
-                memory.get("content", ""),
-                memory.get("keywords", ""),
-            ])
-            memory_terms = _terms(memory_text)
-            hypothesis_overlap = hypothesis_terms & memory_terms
-            total_overlap = (hypothesis_terms | problem_terms) & memory_terms
-
-            if not hypothesis_overlap:
-                continue
-
-            overlap_score = len(total_overlap) + len(hypothesis_overlap)
-            if overlap_score > best_overlap:
-                best_overlap = overlap_score
-                best_match = memory
-
-        if not best_match or best_overlap < 2:
-            return 0.0, None
-
-        content = " ".join([
-            best_match.get("title", ""),
-            best_match.get("content", ""),
-        ]).lower()
-        if any(word in content for word in ("success", "fixed", "worked")):
-            return 3.0, "past success found in relevant memory"
-        if any(word in content for word in ("failed", "error", "wrong")):
-            return -3.0, "past failure found in relevant memory"
-        return 0.0, None
-
-    if len(hypotheses) < 2:
-        return {"status": "error",
-                "message": "Jaynes principle: ALWAYS enumerate at least 2 hypotheses. "
-                           "What alternative explanations exist?"}
-
-    # Score each hypothesis
-    scored = []
-    for h in hypotheses:
-        prior = h.get("prior_db", 0.0)
-        evidence_for = h.get("evidence_for", [])
-        evidence_against = h.get("evidence_against", [])
-
-        # Accumulate evidence in db
-        total_db = prior
-        evidence_log = []
-        for e in (evidence_for if isinstance(evidence_for, list) else [evidence_for]):
-            if isinstance(e, dict):
-                total_db += e.get("strength_db", 3.0)
-                evidence_log.append(f"+{e.get('strength_db', 3.0)}db: {e.get('description', e)}")
-            elif isinstance(e, str) and e:
-                total_db += 3.0  # Default weak evidence
-                evidence_log.append(f"+3db: {e}")
-        for e in (evidence_against if isinstance(evidence_against, list) else [evidence_against]):
-            if isinstance(e, dict):
-                total_db -= e.get("strength_db", 3.0)
-                evidence_log.append(f"-{e.get('strength_db', 3.0)}db: {e.get('description', e)}")
-            elif isinstance(e, str) and e:
-                total_db -= 3.0
-                evidence_log.append(f"-3db: {e}")
-
-        # Check memory for past similar situations, but only if the recalled
-        # memory actually overlaps the hypothesis terms and the problem context.
-        memory_bonus, memory_reason = _memory_bonus(h)
-        if memory_bonus > 0:
-            evidence_log.append(f"+{memory_bonus:.0f}db: {memory_reason}")
-        elif memory_bonus < 0:
-            evidence_log.append(f"{memory_bonus:.0f}db: {memory_reason}")
-        total_db += memory_bonus
-
-        # Convert db to probability for display
-        odds = 10 ** (total_db / 10.0)
-        probability = odds / (1.0 + odds) if odds < 1e15 else 1.0
-
-        scored.append({
-            "hypothesis": h.get("name", "unnamed"),
-            "reasoning": h.get("reasoning", ""),
-            "prior_db": round(prior, 1),
-            "posterior_db": round(total_db, 1),
-            "probability": round(probability, 3),
-            "evidence_log": evidence_log,
-            "level": "HIGH" if total_db > 10 else "MEDIUM" if total_db > 0 else "LOW",
-        })
-
-    # Sort by posterior
-    scored.sort(key=lambda h: h["posterior_db"], reverse=True)
-    best = scored[0]
-    second = scored[1] if len(scored) > 1 else None
-
-    # ── CISC: Confidence-Informed Self-Consistency (ACL 2025) ──────
-    # Weight each hypothesis by its confidence (probability) for voting
-    total_weight = sum(h["probability"] for h in scored)
-    if total_weight > 0:
-        for h in scored:
-            h["cisc_weight"] = round(h["probability"] / total_weight, 3)
-    # Agreement ratio: how much do hypotheses agree on the best answer?
-    agreement = best["probability"] / total_weight if total_weight > 0 else 0
-    cisc_action = None
-    if agreement < 0.4:
-        cisc_action = "LOW AGREEMENT — hypotheses are split. Need more evidence."
-    elif agreement > 0.7:
-        cisc_action = "HIGH AGREEMENT — strong consensus on best hypothesis."
-
-    # Determine action
-    separation = best["posterior_db"] - (second["posterior_db"] if second else -999)
-    if separation < 3:
-        action = "INVESTIGATE — hypotheses too close. Find distinguishing evidence."
-        distinguishing_question = (
-            f"What test would distinguish '{best['hypothesis']}' "
-            f"from '{second['hypothesis'] if second else '?'}'?"
-        )
-    elif separation < 10:
-        action = f"LEAN TOWARD '{best['hypothesis']}' but verify before committing."
-        distinguishing_question = None
-    else:
-        action = f"COMMIT to '{best['hypothesis']}' — strong separation ({separation:.0f} db)."
-        distinguishing_question = None
-
-    # Check for Jaynes deception analogy: are ALL hypotheses unlikely?
-    if all(h["posterior_db"] < -3 for h in scored):
-        action = ("ALL hypotheses unlikely (< -3 db). You may be missing the real explanation. "
-                  "Step back and reconsider the problem from scratch.")
-
-    result = {
-        "status": "ok",
-        "problem": problem,
-        "hypotheses": scored,
-        "best": best["hypothesis"],
-        "separation_db": round(separation, 1),
-        "action": action,
-        "cisc_agreement": round(agreement, 3),
-    }
-    if cisc_action:
-        result["cisc_action"] = cisc_action
-    if distinguishing_question:
-        result["distinguishing_question"] = distinguishing_question
-    return result
+    return wizard_mcp_reasoning_tools.multi_hypothesis(args, db=db)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -4822,34 +4549,7 @@ def tool_multi_hypothesis(args):
                           "description": "What is true after successful execution"}},
       ["pattern_name", "steps"])
 def tool_record_procedure(args):
-    if args.get("success", True):
-        # Parse steps: MCP passes JSON string, internal callers may pass a list
-        steps = args["steps"]
-        if isinstance(steps, str):
-            steps = json.loads(steps)
-        result = db().record_pattern_step(
-            args["pattern_name"],
-            steps,
-            args.get("duration_ms"),
-            preconditions=args.get("preconditions"),
-            postconditions=args.get("postconditions"),
-        )
-        # If newly compiled, also save as procedural memory
-        if result.get("compiled") and result.get("count") == 3:
-            steps_text = "\n".join(f"{i+1}. {s}" for i, s in enumerate(steps))
-            db().save_memory(
-                memory_type="procedural",
-                title=f"Compiled procedure: {args['pattern_name']}",
-                content=f"Steps:\n{steps_text}",
-                category="procedure",
-                keywords=args["pattern_name"].replace("_", ","),
-                confidence=0.9,
-                source="compiled"
-            )
-    else:
-        db().record_pattern_failure(args["pattern_name"])
-        result = {"pattern": args["pattern_name"], "recorded": "failure"}
-    return {"status": "ok", **result}
+    return wizard_mcp_reasoning_tools.record_procedure(args, db=db)
 
 
 @tool("recall_procedure",
@@ -4859,47 +4559,7 @@ def tool_record_procedure(args):
       {"query": {"type": "string", "description": "Pattern name or first step to search for"}},
       ["query"])
 def tool_recall_procedure(args):
-    query = args["query"]
-    matches = db().recall_procedure(query=query)
-    if matches:
-        def _parse_steps(raw):
-            """Parse steps, handling both proper JSON and double-encoded legacy data."""
-            parsed = json.loads(raw) if isinstance(raw, str) else raw
-            if isinstance(parsed, str):
-                parsed = json.loads(parsed)  # Double-encoded legacy fix
-            return parsed
-
-        first = matches[0]
-        return {
-            "status": "ok",
-            "found": True,
-            "pattern": first["pattern_name"],
-            "steps": _parse_steps(first["steps"]),
-            "success_count": first["success_count"],
-            "fail_count": first.get("fail_count", 0),
-            "message": f"Compiled procedure found ({first['success_count']} successes). Follow these steps.",
-            "additional_matches": [{
-                "pattern": p["pattern_name"],
-                "steps": _parse_steps(p["steps"]),
-                "success_count": p["success_count"]
-            } for p in matches[1:4]]
-        }
-
-    # Fall back to procedural memory search
-    memories = db().recall_memories(query=query, memory_type="procedural", max_results=3)
-    if memories:
-        return {
-            "status": "ok",
-            "found": True,
-            "from_memory": [{
-                "title": m["title"],
-                "content": m["content"][:500],
-                "confidence": m["confidence"]
-            } for m in memories]
-        }
-
-    return {"status": "ok", "found": False,
-            "message": f"No compiled procedure found for '{query}'. Proceed manually and record the steps."}
+    return wizard_mcp_reasoning_tools.recall_procedure(args, db=db)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -4918,78 +4578,7 @@ def tool_recall_procedure(args):
                             "description": "List of approaches already attempted"}},
       ["original_goal", "stuck_on", "attempts"])
 def tool_detect_impasse(args):
-    goal = args["original_goal"]
-    stuck = args["stuck_on"]
-    attempts = int(args.get("attempts", 3))
-    approaches = args.get("approaches_tried", [])
-
-    # Check for similar past impasses (learning from history)
-    past = db().find_similar_impasse(goal)
-    past_resolutions = []
-    for p in past:
-        if p.get("resolution"):
-            past_resolutions.append({
-                "past_goal": p["original_goal"],
-                "past_stuck": p["stuck_description"],
-                "resolution": p["resolution"]
-            })
-
-    # Create the impasse record
-    impasse_id = db().create_impasse(goal, stuck, attempts)
-
-    # Generate subgoal suggestions based on the stuck description
-    subgoal_suggestions = []
-    stuck_lower = stuck.lower()
-
-    if any(w in stuck_lower for w in ["compile", "build", "link", "cmake"]):
-        subgoal_suggestions = [
-            "Isolate the exact error: which file, which line?",
-            "Check if dependencies are installed and correct version",
-            "Try building with verbose output to see full error chain",
-            "Search project memories for similar build issues"
-        ]
-    elif any(w in stuck_lower for w in ["test", "assert", "fail", "expect"]):
-        subgoal_suggestions = [
-            "Run the single failing test in isolation with verbose output",
-            "Check what the test actually expects vs what it gets",
-            "Verify test fixtures/setup are correct",
-            "Check if the test worked before and what changed"
-        ]
-    elif any(w in stuck_lower for w in ["crash", "segfault", "exception", "error"]):
-        subgoal_suggestions = [
-            "Get the exact error message and stack trace",
-            "Reproduce with minimal input",
-            "Check if the error is in our code or a dependency",
-            "Search memories for this exact error"
-        ]
-    else:
-        subgoal_suggestions = [
-            f"Break '{stuck}' into smaller testable steps",
-            "Identify the FIRST step that fails and focus only on that",
-            "Search for similar solved problems in memories",
-            "Try the simplest possible version of the solution"
-        ]
-
-    # If past resolutions exist, prioritize those
-    if past_resolutions:
-        subgoal_suggestions.insert(0,
-            f"PAST RESOLUTION FOUND: '{past_resolutions[0]['resolution']}' "
-            f"(for similar problem: '{past_resolutions[0]['past_stuck']}')")
-
-    result = {
-        "status": "ok",
-        "impasse_id": impasse_id,
-        "attempts": attempts,
-        "approaches_tried": approaches,
-        "past_resolutions": past_resolutions,
-        "subgoal_suggestions": subgoal_suggestions,
-        "action": (
-            f"STOP RETRYING after {attempts} attempts. "
-            f"Create a subgoal to investigate WHY '{stuck}' is happening. "
-            f"Resolve the subgoal first, then return to the original goal."
-        ),
-    }
-    return result
+    return wizard_mcp_reasoning_tools.detect_impasse(args, db=db)
 
 
 @tool("resolve_impasse",
@@ -5001,28 +4590,7 @@ def tool_detect_impasse(args):
        "subgoal_used": {"type": "string", "description": "What subgoal led to the resolution"}},
       ["impasse_id", "resolution"])
 def tool_resolve_impasse(args):
-    impasse_id = int(args["impasse_id"])
-    resolution = args["resolution"]
-    subgoal = args.get("subgoal_used", "")
-
-    # Resolve in DB
-    if subgoal:
-        db().set_impasse_subgoal(impasse_id, subgoal)
-    db().resolve_impasse(impasse_id, resolution)
-
-    # Save as procedural memory for future reference
-    db().save_memory(
-        memory_type="procedural",
-        title=f"Impasse resolution: {resolution[:60]}",
-        content=f"Problem: stuck on a task\nSubgoal: {subgoal}\nResolution: {resolution}",
-        category="debugging",
-        keywords="impasse,stuck,resolution",
-        confidence=0.85,
-        source="impasse_resolution"
-    )
-
-    return {"status": "ok",
-            "message": f"Impasse #{impasse_id} resolved. Solution saved as procedural memory."}
+    return wizard_mcp_reasoning_tools.resolve_impasse(args, db=db)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -5038,50 +4606,7 @@ def tool_resolve_impasse(args):
        "auto_chunk": {"type": "boolean", "description": "Auto-create chunks (true) or just report candidates (false)"}},
       [])
 def tool_chunk_memories(args):
-    threshold = float(args.get("weight_threshold", 3.5))
-    min_coact = int(args.get("min_coactivations", 5))
-    auto = args.get("auto_chunk", False)
-
-    candidates = db().find_chunkable_memories(threshold, min_coact)
-
-    if not candidates:
-        return {"status": "ok", "candidates": 0,
-                "message": "No memories ready for chunking yet. Co-activation needs more time."}
-
-    chunks_created = []
-    for c in candidates[:5]:  # Max 5 chunks at a time
-        if auto:
-            title = f"Chunk: {c['source_title'][:30]} + {c['target_title'][:30]}"
-            content = (
-                f"Merged from frequently co-activated memories:\n"
-                f"1. {c['source_title']} ({c['source_type']})\n"
-                f"2. {c['target_title']} ({c['target_type']})\n"
-                f"Co-activated {c['co_activation_count']} times, edge weight {c['weight']:.1f}"
-            )
-            chunk_id = db().chunk_memories(
-                c["source_id"], c["target_id"], title, content
-            )
-            chunks_created.append({
-                "chunk_id": chunk_id,
-                "merged": [c["source_title"], c["target_title"]],
-                "weight": c["weight"],
-                "coactivations": c["co_activation_count"]
-            })
-
-    return {
-        "status": "ok",
-        "candidates": len(candidates),
-        "chunks_created": chunks_created if auto else [],
-        "candidate_pairs": [{
-            "source": c["source_title"],
-            "target": c["target_title"],
-            "weight": c["weight"],
-            "coactivations": c["co_activation_count"]
-        } for c in candidates[:10]],
-        "message": (f"Created {len(chunks_created)} chunks" if auto
-                    else f"Found {len(candidates)} candidate pairs for chunking. "
-                         f"Set auto_chunk=true to merge them.")
-    }
+    return wizard_mcp_reasoning_tools.chunk_memories(args, db=db)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -5095,8 +4620,7 @@ def tool_chunk_memories(args):
       {"domain": {"type": "string", "description": "Filter by domain (optional)"}},
       [])
 def tool_calibration_stats(args):
-    stats = db().get_calibration_stats(args.get("domain"))
-    return {"status": "ok", **stats}
+    return wizard_mcp_reasoning_tools.calibration_stats(args, db=db)
 
 
 @tool("record_outcome",
@@ -5107,8 +4631,7 @@ def tool_calibration_stats(args):
                    "description": "What actually happened"}},
       ["calibration_id", "outcome"])
 def tool_record_outcome(args):
-    db().resolve_calibration(int(args["calibration_id"]), args["outcome"])
-    return {"status": "ok", "message": "Outcome recorded for calibration"}
+    return wizard_mcp_reasoning_tools.record_outcome(args, db=db)
 
 
 @tool("record_schema_outcome",
@@ -5133,77 +4656,11 @@ def tool_record_outcome(args):
        "note": {"type": "string", "description": "Optional note about why the transfer succeeded or failed"}} ,
       ["outcome"])
 def tool_record_schema_outcome(args):
-    outcome = args["outcome"]
-    if outcome == "partial":
-        # Treat partial as a conservative failure for calibration until a richer
-        # ternary schema confidence model exists.
-        success = False
-    else:
-        success = outcome == "success"
-    schema_ids = []
-    if args.get("schema_memory_id") is not None:
-        schema_ids = [int(args["schema_memory_id"])]
-    else:
-        session_id = (args.get("session_id") or "").strip()
-        if session_id:
-            schema_ids = _load_recent_schema_ids(session_id)
-    if not schema_ids:
-        return {
-            "status": "error",
-            "message": "Provide schema_memory_id or session_id with recent schema handoff.",
-        }
-
-    example_memory_id = args.get("example_memory_id")
-    created_example_memory = None
-    if example_memory_id is None and (args.get("example_content") or args.get("note")):
-        title = (args.get("example_title") or f"Schema outcome: {outcome}").strip()
-        content_parts = []
-        if args.get("example_content"):
-            content_parts.append(args["example_content"].strip())
-        if args.get("note"):
-            content_parts.append(f"Note: {args['note'].strip()}")
-        example_memory_id = db().save_memory(
-            memory_type="episodic",
-            title=title,
-            content="\n".join(part for part in content_parts if part).strip(),
-            category=args.get("example_category") or "general",
-            project_scope=args.get("project_scope"),
-            source="schema_outcome",
-        )
-        created_example_memory = {
-            "memory_id": example_memory_id,
-            "title": title,
-            "category": args.get("example_category") or "general",
-        }
-
-    updates = []
-    for schema_id in schema_ids:
-        updated = db().record_schema_outcome(
-            int(schema_id),
-            success=success,
-            example_memory_id=example_memory_id,
-            note=args.get("note"),
-        )
-        updates.append({
-            "schema_memory_id": updated["id"],
-            "schema_type": updated.get("schema_type"),
-            "transfer_success_count": updated.get("transfer_success_count"),
-            "transfer_failure_count": updated.get("transfer_failure_count"),
-            "transfer_success_rate": updated.get("transfer_success_rate"),
-            "positive_examples": updated.get("positive_examples", []),
-            "negative_examples": updated.get("negative_examples", []),
-            "provenance": updated.get("provenance", []),
-        })
-
-    primary = updates[0]
-    result = {
-        "status": "ok",
-        **primary,
-        "updated_schemas": updates,
-    }
-    if created_example_memory:
-        result["created_example_memory"] = created_example_memory
-    return result
+    return wizard_mcp_reasoning_tools.record_schema_outcome(
+        args,
+        db=db,
+        load_recent_schema_ids=_load_recent_schema_ids,
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -5225,218 +4682,12 @@ def tool_record_schema_outcome(args):
        "max_hypotheses": {"type": "number", "description": "Max hypotheses to generate (default 5)"}},
       ["observations"])
 def tool_abductive_explain(args):
-    observations = args["observations"]
-    context = args.get("context", "")
-    domain = args.get("domain", "general")
-    max_h = int(args.get("max_hypotheses", 5))
-
-    if not observations:
-        return {"status": "error", "message": "At least one observation required"}
-
-    # Step 1: Search memory for past similar observations
-    search_query = " ".join(observations[:3])
-    past_memories = db().recall_memories(query=search_query, max_results=5)
-    past_impasses = db().find_similar_impasse(search_query)
-    schema_query = " ".join(observations[:3]) + (" " + context if context else "")
-    matched_schemas, schema_examples, schema_counterexamples = _schema_context_for_text(
-        schema_query,
-        domain,
-        max_schemas=3,
-        examples_per_schema=2,
+    return wizard_mcp_reasoning_tools.abductive_explain(
+        args,
+        db=db,
+        schema_context_for_text=_schema_context_for_text,
+        persist_tool_schema_handoff=_persist_tool_schema_handoff,
     )
-    past_memories = schema_examples + past_memories
-
-    # Step 2: Generate hypotheses using domain-specific templates
-    hypotheses = []
-
-    # Template-based hypothesis generation by domain
-    templates = {
-        "build": [
-            ("Dependency version mismatch", "A library version changed or is incompatible", 3),
-            ("Missing or wrong include/import", "A required header or module is not available", 3),
-            ("Platform-specific behavior", "Code behaves differently on this OS/compiler", 2),
-            ("Build cache stale", "Cached objects are from a different configuration", 2),
-            ("Environment variable misconfigured", "A required env var is missing or wrong", 1),
-        ],
-        "test": [
-            ("Test environment differs from production", "Setup/fixtures don't match real conditions", 3),
-            ("Race condition or timing issue", "Non-deterministic behavior from concurrency", 2),
-            ("Stale test data or fixtures", "Test data doesn't reflect current schema/API", 3),
-            ("Mock/stub divergence", "Mocked behavior doesn't match real implementation", 3),
-            ("Assertion on wrong value", "The test checks the wrong thing, not the code", 1),
-        ],
-        "security": [
-            ("Input not sanitized at boundary", "User input reaches internal code unvalidated", 3),
-            ("Permission check missing", "An operation lacks authorization verification", 3),
-            ("Credential exposure", "Sensitive data leaks through logs, errors, or responses", 2),
-            ("TOCTOU race", "Check and use happen at different times, state can change between", 1),
-        ],
-        "debugging": [
-            ("State corruption from earlier operation", "A previous step left bad state", 3),
-            ("Error in assumption about input format", "Input doesn't match expected shape", 3),
-            ("Off-by-one or boundary condition", "Edge case at array/string/integer boundary", 2),
-            ("Uninitialized or null reference", "A variable was used before proper setup", 2),
-            ("Wrong function called (similar name)", "A similarly-named function was used instead", 1),
-        ],
-        "general": [
-            ("Configuration issue", "A setting or config file is wrong", 2),
-            ("Version mismatch", "Different versions of components interacting", 2),
-            ("Missing prerequisite", "A required step was skipped", 2),
-            ("Incorrect assumption", "Our mental model doesn't match reality", 3),
-            ("External system changed", "Something outside our control changed", 1),
-        ],
-    }
-
-    domain_templates = templates.get(domain, templates["general"])
-    schema_templates = []
-    for schema in matched_schemas:
-        schema_type = schema.get("schema_type", "relation")
-        statement = schema.get("canonical_statement") or schema.get("content", "")
-        relation_pattern = schema.get("relation_pattern") or schema_type
-        roles = schema.get("role_labels", [])
-        schema_templates.append((
-            f"Schema match: {schema_type}",
-            statement,
-            3,
-            {
-                "schema_memory_id": schema["id"],
-                "schema_type": schema_type,
-                "relation_pattern": relation_pattern,
-                "roles": roles,
-            }
-        ))
-    combined_templates = [(n, r, b, None) for n, r, b in domain_templates] + schema_templates
-
-    # Score each template hypothesis against observations
-    for name, reasoning, base_plausibility, schema_meta in combined_templates:
-        # Explanatory power: how many observations does this explain?
-        obs_lower = [o.lower() for o in observations]
-        name_words = set(name.lower().split())
-        reasoning_words = set(reasoning.lower().split())
-        all_h_words = name_words | reasoning_words
-
-        explained = 0
-        for obs in obs_lower:
-            obs_words = set(obs.split())
-            if obs_words & all_h_words:
-                explained += 1
-        explanatory_power = explained / len(observations) if observations else 0
-
-        # Simplicity: fewer assumptions = simpler (inverse of reasoning length)
-        simplicity = max(0.1, 1.0 - len(reasoning.split()) / 30)
-
-        # Plausibility from memory: have we seen this before?
-        memory_boost = 0
-        for m in past_memories:
-            m_content = f"{m.get('title', '')} {m.get('content', '')}".lower()
-            if any(w in m_content for w in name.lower().split() if len(w) >= 4):
-                memory_boost += 0.5
-        # Past impasse resolution boost
-        for imp in past_impasses:
-            res = (imp.get("resolution") or "").lower()
-            if any(w in res for w in name.lower().split() if len(w) >= 4):
-                memory_boost += 1.0
-        if schema_meta:
-            memory_boost += 0.8
-
-        plausibility = min(1.0, (base_plausibility / 3) + memory_boost * 0.3)
-
-        # Testability: all our hypotheses are testable (they're concrete)
-        testability = 0.8
-
-        # Economic cost: how hard to verify?
-        cost_efficiency = simplicity  # Simple = cheap to test
-
-        # Composite score (weighted)
-        score = (
-            explanatory_power * 0.30 +
-            simplicity * 0.15 +
-            plausibility * 0.30 +
-            testability * 0.10 +
-            cost_efficiency * 0.15
-        )
-
-        # Convert to evidence decibels for Bayesian compatibility
-        # score 0.5 = 0 db, 0.8 = ~6 db, 0.2 = ~-6 db
-        odds = max(0.01, score) / max(0.01, 1 - score)
-        import math
-        score_db = round(10 * math.log10(max(0.001, odds)), 1)
-
-        hypotheses.append({
-            "name": name,
-            "reasoning": reasoning,
-            "score": round(score, 3),
-            "score_db": score_db,
-            "breakdown": {
-                "explanatory_power": round(explanatory_power, 2),
-                "simplicity": round(simplicity, 2),
-                "plausibility": round(plausibility, 2),
-                "testability": round(testability, 2),
-                "cost_efficiency": round(cost_efficiency, 2),
-            },
-            "memory_evidence": memory_boost > 0,
-            "verification_steps": [
-                f"Check if '{name.lower()}' matches observations",
-                f"Look for evidence in: {domain} context",
-            ]
-        })
-        if schema_meta:
-            hypotheses[-1]["schema_template"] = schema_meta
-
-    # Sort by score descending, take top N
-    hypotheses.sort(key=lambda h: h["score"], reverse=True)
-    hypotheses = hypotheses[:max_h]
-
-    # Determine recommendation
-    if hypotheses:
-        top = hypotheses[0]
-        if len(hypotheses) >= 2:
-            separation = top["score_db"] - hypotheses[1]["score_db"]
-        else:
-            separation = 0
-
-        if separation >= 6:
-            recommendation = f"Strong lead: {top['name']}. Investigate this first."
-        elif separation >= 3:
-            recommendation = f"Lean toward: {top['name']}, but also check {hypotheses[1]['name']}."
-        else:
-            recommendation = (
-                f"Multiple plausible explanations. Top 2: {top['name']} "
-                f"and {hypotheses[1]['name'] if len(hypotheses) > 1 else 'N/A'}. "
-                f"Seek distinguishing evidence."
-            )
-    else:
-        recommendation = "Could not generate hypotheses. Check observations."
-
-    result = {
-        "status": "ok",
-        "hypotheses": hypotheses,
-        "observation_count": len(observations),
-        "memory_hits": len(past_memories),
-        "matched_schemas": [{
-            "memory_id": s["id"],
-            "schema_type": s.get("schema_type"),
-            "canonical_statement": s.get("canonical_statement"),
-            "relation_pattern": s.get("relation_pattern"),
-        } for s in matched_schemas],
-        "schema_examples": [{
-            "memory_id": m["id"],
-            "title": m.get("title"),
-            "schema_type": (m.get("grounded_schema") or {}).get("schema_type"),
-        } for m in schema_examples],
-        "schema_counterexamples": [{
-            "memory_id": m["id"],
-            "title": m.get("title"),
-            "schema_type": (m.get("grounded_schema") or {}).get("schema_type"),
-        } for m in schema_counterexamples],
-        "past_impasse_matches": len(past_impasses),
-        "recommendation": recommendation,
-        "next_step": "Use multi_hypothesis or bayesian_confidence to evaluate these with evidence"
-    }
-    schema_ids = _persist_tool_schema_handoff("abductive_explain", args, result)
-    if schema_ids:
-        result["persisted_schema_ids"] = schema_ids
-    return result
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -5462,36 +4713,11 @@ def tool_abductive_explain(args):
                             "description": "Epistemic status: known (verified), believed (inferred), suspected (low confidence)"}},
       ["title", "content"])
 def tool_memory_revise(args):
-    result = db().revise_belief(
-        new_content=args["content"],
-        new_title=args["title"],
-        memory_type=args.get("memory_type", "semantic"),
-        category=args.get("category"),
-        keywords=args.get("keywords"),
-        confidence=float(args.get("confidence", 0.8)),
-        reason=args.get("reason"),
-        epistemic_status=args.get("epistemic_status", "believed"),
+    return wizard_mcp_reasoning_tools.memory_revise(
+        args,
+        db=db,
+        invalidate_current_project_memory_cache=_invalidate_current_project_memory_cache,
     )
-
-    msg_parts = [f"New memory #{result['new_memory_id']} saved"]
-    if result["contracted_ids"]:
-        msg_parts.append(
-            f"{len(result['contracted_ids'])} conflicting memories superseded "
-            f"(IDs: {result['contracted_ids']})"
-        )
-    if result["contradictions_found"] > len(result["contracted_ids"]):
-        msg_parts.append(
-            f"{result['contradictions_found'] - len(result['contracted_ids'])} "
-            f"contradictions found but kept (higher epistemic status)"
-        )
-    cache_invalidation = _invalidate_current_project_memory_cache()
-
-    return {
-        "status": "ok",
-        **result,
-        "message": ". ".join(msg_parts),
-        "cache_invalidation": cache_invalidation,
-    }
 
 
 @tool("validate_memory",
@@ -5508,47 +4734,12 @@ def tool_memory_revise(args):
        "evidence": {"type": "string", "description": "What evidence supports the verification"}},
       ["memory_id", "verification_result"])
 def tool_validate_memory(args):
-    memory_id = int(args["memory_id"])
-    result = args["verification_result"]
-    method = args.get("verification_method", "manual_check")
-    evidence = args.get("evidence", "")
-
-    if result == "confirmed":
-        db().set_epistemic_status(memory_id, "known", method)
-        msg = f"Memory #{memory_id} promoted to KNOWN (verified by {method})"
-    elif result == "contradicted":
-        db().set_epistemic_status(memory_id, "disproven", method)
-        # Add rebutting defeater
-        db().add_defeater(
-            target_id=memory_id, target_type="memory",
-            defeater_type="rebutting",
-            description=f"Contradicted by verification: {evidence[:200]}",
-            source_evidence=method
-        )
-        msg = f"Memory #{memory_id} demoted to DISPROVEN (rebutting defeater added)"
-    elif result == "uncertain":
-        db().set_epistemic_status(memory_id, "suspected", method)
-        msg = f"Memory #{memory_id} marked as SUSPECTED (verification inconclusive)"
-    else:
-        return {"status": "error", "message": f"Unknown result: {result}"}
-
-    # Log the revision
-    now = int(time.time() * 1000)
-    with db().get_db() as conn:
-        conn.execute(
-            "INSERT INTO belief_revision_log "
-            "(operation, memory_id, new_content, reason, created_at) "
-            "VALUES ('validate', ?, ?, ?, ?)",
-            (memory_id, evidence[:500], f"Validation via {method}: {result}", now)
-        )
-
-    cache_invalidation = _invalidate_current_project_memory_cache()
-    return {
-        "status": "ok",
-        "message": msg,
-        "new_status": result,
-        "cache_invalidation": cache_invalidation,
-    }
+    return wizard_mcp_reasoning_tools.validate_memory(
+        args,
+        db=db,
+        invalidate_current_project_memory_cache=_invalidate_current_project_memory_cache,
+        current_time_ms=int(time.time() * 1000),
+    )
 
 
 @tool("add_defeater",
@@ -5566,20 +4757,7 @@ def tool_validate_memory(args):
        "source_evidence": {"type": "string", "description": "Where this defeating info came from"}},
       ["target_id", "defeater_type", "description"])
 def tool_add_defeater(args):
-    defeater_id = db().add_defeater(
-        target_id=int(args["target_id"]),
-        target_type=args.get("target_type", "memory"),
-        defeater_type=args["defeater_type"],
-        description=args["description"],
-        source_evidence=args.get("source_evidence")
-    )
-
-    return {
-        "status": "ok",
-        "defeater_id": defeater_id,
-        "message": f"{args['defeater_type'].capitalize()} defeater #{defeater_id} recorded. "
-                   f"Memory/hypothesis #{args['target_id']} now has an active defeater."
-    }
+    return wizard_mcp_reasoning_tools.add_defeater(args, db=db)
 
 
 @tool("get_defeaters",
@@ -5591,27 +4769,7 @@ def tool_add_defeater(args):
                        "description": "Type of target (default: memory)"}},
       ["target_id"])
 def tool_get_defeaters(args):
-    defeaters = db().get_defeaters(
-        target_id=int(args["target_id"]),
-        target_type=args.get("target_type", "memory")
-    )
-
-    if not defeaters:
-        return {"status": "ok", "defeaters": [], "count": 0,
-                "message": "No active defeaters. Belief is undefeated."}
-
-    return {
-        "status": "ok",
-        "defeaters": [{
-            "id": d["id"],
-            "type": d["defeater_type"],
-            "description": d["description"],
-            "source": d.get("source_evidence"),
-        } for d in defeaters],
-        "count": len(defeaters),
-        "warning": f"This belief has {len(defeaters)} active defeater(s). "
-                   f"Confidence may be lower than stored value."
-    }
+    return wizard_mcp_reasoning_tools.get_defeaters(args, db=db)
 
 
 @tool("belief_revision_history",

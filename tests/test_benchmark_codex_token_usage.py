@@ -59,16 +59,19 @@ class BenchmarkCodexTokenUsageTests(unittest.TestCase):
         self.assertEqual(result["thread_id"], "thread-live")
         self.assertEqual(result["token_usage"]["input_tokens"], 120)
         self.assertEqual(result["token_usage"]["cached_input_tokens"], 80)
+        self.assertEqual(result["token_usage"]["uncached_input_tokens"], 40)
         self.assertEqual(result["token_usage"]["output_tokens"], 20)
+        self.assertEqual(result["token_usage"]["total_observed_tokens"], 140)
 
     def test_compare_rendering(self):
         report = bench.compare_results(
-            {"label": "before", "benchmark_valid": True, "policy_interference_detected": False, "token_usage": {"input_tokens": 200, "cached_input_tokens": 100, "output_tokens": 50, "total_known_tokens": 350}},
-            {"label": "after", "benchmark_valid": True, "policy_interference_detected": True, "token_usage": {"input_tokens": 150, "cached_input_tokens": 120, "output_tokens": 40, "total_known_tokens": 310}},
+            {"label": "before", "benchmark_valid": True, "policy_interference_detected": False, "token_usage": {"input_tokens": 200, "cached_input_tokens": 100, "uncached_input_tokens": 100, "output_tokens": 50, "total_observed_tokens": 250, "total_known_tokens": 350}},
+            {"label": "after", "benchmark_valid": True, "policy_interference_detected": True, "token_usage": {"input_tokens": 150, "cached_input_tokens": 120, "uncached_input_tokens": 30, "output_tokens": 40, "total_observed_tokens": 190, "total_known_tokens": 310}},
         )
         rendered = bench.render_compare_markdown(report)
         self.assertIn("# Live Codex Token Benchmark Comparison", rendered)
         self.assertIn("| `input_tokens` | 200 | 150 | -50 |", rendered)
+        self.assertIn("| `total_observed_tokens` | 250 | 190 | -60 |", rendered)
         self.assertIn("- after policy interference: `True`", rendered)
 
     def test_detect_policy_interference(self):

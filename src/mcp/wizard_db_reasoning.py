@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from typing import Any, Callable
 
@@ -458,10 +459,15 @@ def find_similar_impasse(
     words = [word.lower() for word in goal.strip().split() if len(word) >= 3]
 
     with get_db(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM impasse_log WHERE status = 'resolved' "
-            "ORDER BY resolved_at DESC LIMIT 50"
-        ).fetchall()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM impasse_log WHERE status = 'resolved' "
+                "ORDER BY resolved_at DESC LIMIT 50"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower() and "impasse_log" in str(exc).lower():
+                return []
+            raise
 
         if not rows:
             return []
