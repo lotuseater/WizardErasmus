@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import re
+
+_CODEX_PERMISSION_MARKER = re.compile(
+    r"(?:permissions?\b|allow\b|outside\s+the\s+sandbox|would\s+you\s+like\s+to\s+run|don't\s+ask\s+again|always\s+allow)",
+    re.IGNORECASE,
+)
+_CODEX_TRUST_MARKER = re.compile(
+    r"\btrust\s+(?:the\s+contents\s+of\s+)?(?:this\s+)?(?:project|folder|directory)\b",
+    re.IGNORECASE,
+)
+_CODEX_SANDBOX_MARKER = re.compile(
+    r"set up the codex agent sandbox",
+    re.IGNORECASE,
+)
+_CODEX_PLAN_MARKER = re.compile(
+    r"implement\s+this\s+plan\??",
+    re.IGNORECASE,
+)
+_CODEX_NUMBERED_OPTION = re.compile(r"(?:^|\n)\s*[>›]?\s*\d+\.\s+\S", re.MULTILINE)
+_CODEX_PLAIN_POWERSHELL = re.compile(
+    r"(?:^|\n)\s*(?:PS [^\n>]+>|PowerShell \d|\s*Copyright \(C\))",
+    re.IGNORECASE,
+)
+_CODEX_READY_MARKER = re.compile(
+    r"(?:codex|type your message|gpt-5|approval|permissions mode|trust\s+(?:the\s+contents\s+of\s+)?(?:this\s+)?(?:project|folder|directory)|set up the codex agent sandbox)",
+    re.IGNORECASE,
+)
+
+_CLAUDE_PERMISSION_MARKER = re.compile(
+    r"(?:allow|always allow|don't ask again|permission|approve|approval)",
+    re.IGNORECASE,
+)
+_CLAUDE_TRUST_MARKER = re.compile(
+    r"\btrust\s+(?:the\s+contents\s+of\s+)?(?:this\s+)?(?:project|folder|directory)\b",
+    re.IGNORECASE,
+)
+_CLAUDE_READY_MARKER = re.compile(
+    r"(?:claude|sonnet|opus|type your message|enter to send|esc to cancel)",
+    re.IGNORECASE,
+)
+_CLAUDE_PLAIN_POWERSHELL = _CODEX_PLAIN_POWERSHELL
+
+
+def classify_codex_terminal_state(snapshot: str) -> str:
+    text = (snapshot or "").strip()
+    if not text:
+        return "no_codex"
+    if _CODEX_SANDBOX_MARKER.search(text):
+        return "sandbox_setup"
+    if _CODEX_TRUST_MARKER.search(text):
+        return "trust_prompt"
+    if _CODEX_PLAN_MARKER.search(text):
+        return "plan_prompt"
+    if _CODEX_PERMISSION_MARKER.search(text) and _CODEX_NUMBERED_OPTION.search(text):
+        return "permissions_prompt"
+    if _CODEX_NUMBERED_OPTION.search(text):
+        return "generic_question"
+    if _CODEX_PLAIN_POWERSHELL.search(text) and not _CODEX_READY_MARKER.search(text):
+        return "no_codex"
+    return "codex_ready"
+
+
+def classify_claude_terminal_state(snapshot: str) -> str:
+    text = (snapshot or "").strip()
+    if not text:
+        return "no_claude"
+    if _CLAUDE_TRUST_MARKER.search(text):
+        return "trust_prompt"
+    if _CLAUDE_PERMISSION_MARKER.search(text) and _CODEX_NUMBERED_OPTION.search(text):
+        return "approval_prompt"
+    if _CODEX_NUMBERED_OPTION.search(text):
+        return "generic_question"
+    if _CLAUDE_PLAIN_POWERSHELL.search(text) and not _CLAUDE_READY_MARKER.search(text):
+        return "no_claude"
+    return "claude_ready"
+
+
+def classify_managed_terminal_state(provider: str, snapshot: str) -> str:
+    normalized = (provider or "").strip().lower()
+    if normalized == "claude":
+        return classify_claude_terminal_state(snapshot)
+    return classify_codex_terminal_state(snapshot)

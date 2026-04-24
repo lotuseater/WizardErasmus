@@ -15,6 +15,12 @@ import task_family_store
 from pathlib import Path
 from typing import Any
 
+_HERE = Path(__file__).resolve()
+_REPO_ROOT = _HERE.parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from ai_wrappers import managed_terminal
 from claude_route_hints import hint_is_valid, load_latest_route_hint
 from claude_chain_packets import load_latest_chain_packet
 from skill_route_hints import build_skill_hint, load_latest_skill_hint, save_skill_hint, skill_hint_valid
@@ -39,6 +45,37 @@ DEEP_PATTERNS = (
     re.compile(r"\bdesign\b", re.IGNORECASE),
 )
 CLAUDE_COMMANDS = {"config", "doctor", "mcp", "install", "update", "auth", "help", "agents"}
+
+
+def _register_managed_session(command_name: str, child_args: list[str], env: dict[str, str]) -> dict[str, Any]:
+    existing_id = str(env.get("WIZARD_MANAGED_TERMINAL_SESSION_ID") or "").strip()
+    provider = "claude"
+    if existing_id:
+        current = managed_terminal.load_session(existing_id)
+        if current is not None:
+            managed_terminal.update_session(
+                existing_id,
+                provider=provider,
+                cwd=os.getcwd(),
+                command_name=command_name,
+                child_args=list(child_args),
+                state="launch_requested",
+            )
+            env["WIZARD_MANAGED_TERMINAL_PROVIDER"] = provider
+            return managed_terminal.load_session(existing_id) or current
+    session = managed_terminal.create_session(
+        provider=provider,
+        command_name=command_name,
+        child_args=list(child_args),
+        cwd=os.getcwd(),
+        window_title=os.environ.get("WT_SESSION", "") or os.environ.get("PROMPT", "") or "Claude Terminal",
+        transport="cli-wrapper",
+        capabilities=["read_text", "semantic_claude"],
+        semantic_adapter="claude",
+    )
+    env["WIZARD_MANAGED_TERMINAL_SESSION_ID"] = str(session["session_id"])
+    env["WIZARD_MANAGED_TERMINAL_PROVIDER"] = provider
+    return session
 
 
 def _self_paths() -> set[str]:
@@ -392,7 +429,10 @@ def diagnose_sessions() -> dict[str, Any]:
                 "last_user_prompt": data.get("last_user_prompt"),
                 "cache_read_ratio": data.get("cache_read_ratio"),
             })
-    return {"summaries": summaries}
+    return {
+        "summaries": summaries,
+        "managed_terminals": managed_terminal.list_sessions("claude")[:10],
+    }
 
 
 def diagnose_routing(prompt: str) -> dict[str, Any]:
@@ -499,7 +539,14 @@ def main(argv: list[str] | None = None) -> int:
     env.update(env_updates)
     if routing_payload is not None:
         env["WIZARD_CLAUDE_LAST_ROUTE"] = json.dumps(routing_payload, ensure_ascii=False)
+    session = _register_managed_session(str(real_exe), final_args, env)
+    managed_terminal.update_session(str(session["session_id"]), state="running")
     proc = subprocess.run([str(real_exe), *final_args], env=env)
+    managed_terminal.update_session(
+        str(session["session_id"]),
+        state="exited",
+        exit_code=int(proc.returncode),
+    )
     return int(proc.returncode)
 
 

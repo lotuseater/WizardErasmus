@@ -1,0 +1,233 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import ai_wrappers._dab_bridge as dab_bridge
+from ai_wrappers import managed_terminal
+from ai_wrappers._dab_bridge import _extract_longest_uia_text
+
+
+def test_extract_longest_uia_text_picks_terminal_buffer_text():
+    tree = {
+        "name": "",
+        "type": "Dialog",
+        "children": [
+            {"name": "New Tab", "type": "Button"},
+            {
+                "name": "",
+                "type": "Custom",
+                "children": [
+                    {
+                        "name": "Line 1\nLine 2\n3. Always allow",
+                        "type": "Static",
+                    }
+                ],
+            },
+        ],
+    }
+
+    assert _extract_longest_uia_text(tree) == "Line 1\nLine 2\n3. Always allow"
+
+
+def test_extract_longest_uia_text_ignores_non_dict_nodes():
+    tree = {
+        "name": "",
+        "children": [
+            None,
+            "not-a-node",
+            {"name": "short"},
+            {"name": "much longer text block"},
+        ],
+    }
+
+    assert _extract_longest_uia_text(tree) == "much longer text block"
+
+
+def test_build_dab_injector_prefers_background_when_observer_changes(monkeypatch):
+    calls: list[tuple[str, str]] = []
+    snapshots = iter(["before", "after"])
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_post_text", lambda hwnd, text: calls.append(("post_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: calls.append(("post_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: calls.append(("focus", "")) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_type_text", lambda hwnd, text: calls.append(("type_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_send_keys", lambda hwnd, keys: calls.append(("send_keys", keys)) or {"status": "ok"})
+
+    injector = dab_bridge.build_dab_injector(99, observer=lambda: next(snapshots))
+    injector("/permissions")
+
+    assert calls == [("post_text", "/permissions"), ("post_keys", "{ENTER}")]
+
+
+def test_build_dab_injector_falls_back_to_focus_when_background_does_not_change(monkeypatch):
+    calls: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_post_text", lambda hwnd, text: calls.append(("post_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: calls.append(("post_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: calls.append(("focus", "")) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_type_text", lambda hwnd, text: calls.append(("type_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_send_keys", lambda hwnd, keys: calls.append(("send_keys", keys)) or {"status": "ok"})
+
+    injector = dab_bridge.build_dab_injector(99, observer=lambda: "same")
+    injector("go on")
+
+    assert calls == [
+        ("post_text", "go on"),
+        ("post_keys", "{ENTER}"),
+        ("focus", ""),
+        ("type_text", "go on"),
+        ("send_keys", "{ENTER}"),
+    ]
+
+
+def test_build_dab_press_keys_falls_back_to_focus_when_background_does_not_change(monkeypatch):
+    calls: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: calls.append(("post_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: calls.append(("focus", "")) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_send_keys", lambda hwnd, keys: calls.append(("send_keys", keys)) or {"status": "ok"})
+
+    press = dab_bridge.build_dab_press_keys(99, observer=lambda: "same")
+    press("{DOWN}")
+
+    assert calls == [("post_keys", "{DOWN}"), ("focus", ""), ("send_keys", "{DOWN}")]
+
+
+def test_build_dab_injector_can_refuse_focus_fallback(monkeypatch):
+    calls: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_post_text", lambda hwnd, text: calls.append(("post_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: calls.append(("post_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: calls.append(("focus", "")) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_type_text", lambda hwnd, text: calls.append(("type_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_send_keys", lambda hwnd, keys: calls.append(("send_keys", keys)) or {"status": "ok"})
+
+    injector = dab_bridge.build_dab_injector(99, observer=lambda: "same", allow_focus_fallback=False)
+    injector("go on")
+
+    assert calls == [("post_text", "go on"), ("post_keys", "{ENTER}")]
+
+
+def test_terminal_status_reads_text_for_managed_session(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop 1",
+        transport="dab-background-first",
+        capabilities=["read_text"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=77)
+    monkeypatch.setattr(dab_bridge, "dab_tree", lambda hwnd: {"tree": {"name": "Line 1\nLine 2"}})
+
+    result = dab_bridge.terminal_status(session_id=str(session["session_id"]))
+
+    assert result["status"] == "ok"
+    assert result["session"]["session_id"] == session["session_id"]
+    assert result["session"]["last_text_preview"] == "Line 1\nLine 2"
+    assert result["session"]["semantic_state"] == "codex_ready"
+
+
+def test_terminal_write_input_updates_delivery_mode(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop 2",
+        transport="dab-background-first",
+        capabilities=["write_input"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=88)
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_post_text", lambda hwnd, text: {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_type_text", lambda hwnd, text: {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_send_keys", lambda hwnd, keys: {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_tree", lambda hwnd: {"tree": {"name": "before\nafter"}})
+
+    result = dab_bridge.terminal_write_input("go on", session_id=str(session["session_id"]))
+
+    assert result["status"] == "ok"
+    assert result["delivery_mode"] in {"background_success", "background_failed_fallback_focus"}
+
+
+def test_terminal_write_input_records_no_focus_failure(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop 3",
+        transport="dab-background-first",
+        capabilities=["write_input"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=89)
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_post_text", lambda hwnd, text: {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: (_ for _ in ()).throw(AssertionError("focus should not be called")))
+    monkeypatch.setattr(dab_bridge, "dab_type_text", lambda hwnd, text: {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_send_keys", lambda hwnd, keys: {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_tree", lambda hwnd: {"tree": {"name": "same"}})
+
+    delivery_mode = dab_bridge._inject_text_with_fallback(89, "go on", observer=lambda: "same", allow_focus_fallback=False)
+    managed_terminal.update_session(
+        str(session["session_id"]),
+        last_delivery_mode=delivery_mode,
+        last_no_focus_failure=delivery_mode if delivery_mode == "background_failed_no_focus" else "",
+    )
+    updated = managed_terminal.load_session(str(session["session_id"]))
+
+    assert delivery_mode == "background_failed_no_focus"
+    assert updated is not None
+    assert updated["last_no_focus_failure"] == "background_failed_no_focus"
+
+
+def test_terminal_capture_checkpoint_writes_text_screenshot_and_metadata(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop 4",
+        transport="dab-background-first",
+        capabilities=["read_text"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=90)
+    monkeypatch.setattr(dab_bridge, "dab_tree", lambda hwnd: {"tree": {"name": "Do you trust the contents of this directory?\n1. Yes, continue"}})
+
+    def fake_screenshot(hwnd, path):
+        with open(path, "wb") as handle:
+            handle.write(b"png")
+        return {"status": "ok", "path": path}
+
+    monkeypatch.setattr(dab_bridge, "dab_screenshot", fake_screenshot)
+
+    result = dab_bridge.terminal_capture_checkpoint(
+        "trust_prompt",
+        session_id=str(session["session_id"]),
+        artifact_dir=str(tmp_path / "artifacts"),
+    )
+
+    assert result["status"] == "ok"
+    assert Path(result["text_path"]).is_file()
+    assert Path(result["screenshot_path"]).is_file()
+    assert Path(result["checkpoint_path"]).is_file()
+    payload = json.loads(Path(result["checkpoint_path"]).read_text(encoding="utf-8"))
+    assert payload["semantic_state"] == "trust_prompt"
+    updated = managed_terminal.load_session(str(session["session_id"]))
+    assert updated is not None
+    assert updated["last_checkpoint_label"] == "trust_prompt"
+    assert updated["last_screenshot_path"] == result["screenshot_path"]

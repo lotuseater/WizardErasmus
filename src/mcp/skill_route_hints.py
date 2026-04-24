@@ -51,7 +51,22 @@ SKILL_FAMILIES: tuple[dict[str, Any], ...] = (
     {
         "skill": "rollout-operator",
         "class": "standard",
-        "aliases": ("hook pack", "settings sync", "wrapper", "rollout", "launcher", "sync claude"),
+        "aliases": (
+            "hook pack",
+            "settings sync",
+            "wrapper",
+            "rollout",
+            "launcher",
+            "sync claude",
+            "terminal control",
+            "terminal session",
+            "managed terminal",
+            "wrapper hooks",
+            "claude hooks",
+            "codex wrapper",
+            "claude wrapper",
+            "dab terminal",
+        ),
     },
     {
         "skill": "research-to-md",

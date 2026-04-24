@@ -45,3 +45,19 @@ Sources: Microsoft OpenClaw safety blog, OWASP AI Agent Security Cheat Sheet, No
 - Safety policy is unchanged: cache only deterministic read-only outputs; keep dangerous-command exclusions and fail-open hook behavior.
 - History import now includes Codex local roots (`~/.codex/sessions`, `~/.codex/archived_sessions`, `~/.codex/history.jsonl`) to mine reusable high-signal memory candidates.
 - Importer emits repeated file/tool hints as cache-warming candidates to reduce token/latency on common lookup paths.
+
+## 2026-04-24: Prefer UIA text over OCR for Codex terminal sessions
+- For live Codex sessions hosted in Windows Terminal, DAB should prefer the terminal's UIA-exposed visible buffer text over OCR when reading screen content.
+- OCR remains the fallback path for windows that do not expose a stable readable text surface.
+- This decision is specifically intended to make loop supervision and menu detection more reliable for plan prompts and permission prompts.
+
+## 2026-04-24: Managed terminal sessions are the preferred bridge contract for wrapper-launched terminals
+- Wrapper-launched Codex terminals should register managed session metadata (`session_id`, `window_title`, `hwnd`, capabilities, transport) in the Wizard sidecar area.
+- Higher-level terminal control should target those managed sessions first through shared bridge helpers rather than re-resolving random windows each time.
+- UIA-first text capture stays the preferred read path; write delivery remains background-first with focused SendInput fallback until a stronger session-owned write channel exists.
+- Claude wrapper/hook terminal-control work should extend the same contract and hinting surfaces instead of creating a separate incompatible path.
+
+## 2026-04-24: Wrapper-launched Codex loop should preseed repo trust before live startup
+- If the current repo is already intended to be trusted, the loop wrapper should repair or add the matching `[projects.'\\\\?\\...']` entry in `~/.codex/config.toml` before launching the real Codex terminal.
+- This avoids hanging no-focus loop runs on the startup directory-trust prompt, which is less reliable to dismiss through terminal-level background key injection than through config repair.
+- Live no-focus validation should capture both UIA text snapshots and screenshots from the real launched window.

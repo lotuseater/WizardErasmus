@@ -1,0 +1,111 @@
+"""Parity smoke test for the staged claude_cli_wrapper copy.
+
+Verifies the narrow-except edits on the staged copy preserve:
+- module import + attribute surface
+- circuit-breaker fail-open on malformed JSON
+- diagnose_sessions fail-open on malformed sidecar JSON
+- classify_route / apply_profile parity vs canonical
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+COPY_PATH = Path(__file__).with_name("claude_cli_wrapper_copy.py")
+SRC_MCP = REPO_ROOT / "src" / "mcp"
+
+
+def _load_copy():
+    if str(SRC_MCP) not in sys.path:
+        sys.path.insert(0, str(SRC_MCP))
+    spec = importlib.util.spec_from_file_location(
+        "claude_cli_wrapper_copy_under_test", COPY_PATH
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_copy_imports_with_full_surface():
+    mod = _load_copy()
+    for name in (
+        "apply_profile",
+        "apply_routing",
+        "classify_route",
+        "resolve_real_claude_executable",
+        "_gemini_health",
+    ):
+        assert hasattr(mod, name), f"staged copy is missing {name}"
+
+
+def test_gemini_health_survives_malformed_circuit(tmp_path, monkeypatch):
+    mod = _load_copy()
+    home = tmp_path
+    monkeypatch.setenv("CLAUDE_HOME", str(home))
+    (home).mkdir(parents=True, exist_ok=True)
+    (home / "google_accounts.json").write_text("{}", encoding="utf-8")
+    circuit_dir = home / "wizard_sidecars"
+    circuit_dir.mkdir(parents=True, exist_ok=True)
+    circuit_path = circuit_dir / "gemini_circuit.json"
+    circuit_path.write_text("{not valid json", encoding="utf-8")
+
+    monkeypatch.setattr(mod, "_gemini_helper_enabled", lambda: True)
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
+    payload = mod._gemini_health()
+    assert payload["circuit_open"] is False
+    assert payload["enabled"] is True
+
+
+def test_diagnose_sessions_skips_malformed_sidecar(tmp_path, monkeypatch):
+    mod = _load_copy()
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    projects = tmp_path / "wizard_sidecars" / "projects" / "demo"
+    projects.mkdir(parents=True, exist_ok=True)
+    good = projects / "latest.json"
+    good.write_text(json.dumps({"session_id": "ok"}), encoding="utf-8")
+    bad = projects / "broken"
+    bad.mkdir()
+    (bad / "latest.json").write_text("not{json", encoding="utf-8")
+
+    out = mod.diagnose_sessions()
+    ids = [entry.get("session_id") for entry in out["summaries"]]
+    assert "ok" in ids
+    assert all(entry.get("session_id") != "broken" for entry in out["summaries"])
+
+
+def test_apply_profile_compact_matches_canonical():
+    mod = _load_copy()
+    args, env = mod.apply_profile("compact", ["claude"])
+    assert "--exclude-dynamic-system-prompt-sections" in args
+    assert env == {"WIZARD_CLAUDE_PROFILE": "compact"}
+
+
+def test_classify_route_commit_message_is_safe_cheap():
+    mod = _load_copy()
+    route = mod.classify_route("write a commit message for my diff")
+    assert route["class"] in {"safe-cheap", "cheap-candidate"}
+
+
+def test_diagnose_sessions_exposes_managed_terminals(tmp_path, monkeypatch):
+    mod = _load_copy()
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / "claude"))
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    mod.managed_terminal.create_session(
+        provider="claude",
+        command_name="claude",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Claude Terminal",
+        transport="cli-wrapper",
+        capabilities=["read_text"],
+        semantic_adapter="claude",
+    )
+
+    out = mod.diagnose_sessions()
+
+    assert out["managed_terminals"]

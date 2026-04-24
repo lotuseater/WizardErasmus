@@ -4,6 +4,7 @@ import json
 import os
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import claude_cli_wrapper as wrapper
 import claude_route_hints as route_hints
@@ -238,3 +239,50 @@ def test_handle_diag_chains_prints_json(monkeypatch, tmp_path):
     payload = json.loads(stdout.getvalue())
     assert rc == 0
     assert payload["latest"]["kind"] == "diff_summary_packet"
+
+
+def test_main_registers_managed_terminal_session(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    real = tmp_path / "claude-real.exe"
+    real.write_text("", encoding="utf-8")
+    monkeypatch.setattr(wrapper, "resolve_real_claude_executable", lambda: real)
+    calls: list[tuple[str, dict]] = []
+
+    class FakeCompleted:
+        returncode = 0
+
+    def fake_run(cmd, env=None):
+        calls.append(("run", {"cmd": list(cmd), "env": dict(env or {})}))
+        return FakeCompleted()
+
+    with patch.object(wrapper.subprocess, "run", fake_run):
+        rc = wrapper.main(["--print", "hello"])
+
+    assert rc == 0
+    managed = wrapper.managed_terminal.list_sessions("claude")
+    assert managed
+    latest = managed[0]
+    assert latest["state"] == "exited"
+    assert latest["command_name"] == str(real)
+    assert calls[0][1]["env"]["WIZARD_MANAGED_TERMINAL_SESSION_ID"] == latest["session_id"]
+    assert calls[0][1]["env"]["WIZARD_MANAGED_TERMINAL_PROVIDER"] == "claude"
+
+
+def test_diagnose_sessions_includes_managed_terminals(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / "claude"))
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    wrapper.managed_terminal.create_session(
+        provider="claude",
+        command_name="claude",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Claude Terminal",
+        transport="cli-wrapper",
+        capabilities=["read_text"],
+        semantic_adapter="claude",
+    )
+
+    payload = wrapper.diagnose_sessions()
+
+    assert "managed_terminals" in payload
+    assert payload["managed_terminals"]

@@ -31,3 +31,17 @@
 - Codex-heavy read shells are first-class cache targets: `rg`, `rg --files`, `Get-Content`, and `Get-ChildItem` (without pipes/redirection).
 - Never cache mutating tool calls, dangerous shell commands, or side-effecting MCP tools.
 - History import reads both Claude and Codex local session roots and extracts only high-signal memory candidates plus repeated file/tool hints for cache warming.
+
+## DAB Text Capture
+- For live Codex sessions in Windows Terminal, prefer reading the visible terminal buffer through the UIA text surface exposed in the terminal tree instead of OCR.
+- Treat OCR as fallback only when no stable UIA text node is available for the target window.
+- This preference matters for loop/menu supervision because UIA buffer text is more stable than OCR for Codex prompts such as plan questions and permission menus.
+- Before claiming a loop-driven live run is good, verify the actual visible outcome from the target window using UIA text, OCR, screenshots, or another content-reading path. Do not treat a clean process exit alone as success.
+
+## Managed Terminal Control
+- Wrapper-launched Codex loop sessions now create managed terminal session records under the Wizard sidecar area with `session_id`, `window_title`, `hwnd`, `transport`, and capability flags.
+- Prefer the managed terminal helpers in `ai_wrappers._dab_bridge` (`terminal_list_managed`, `terminal_resolve`, `terminal_read_text`, `terminal_write_input`, `terminal_send_keys`, `terminal_status`) before ad hoc hwnd/title automation when the target session was launched through the wrapper.
+- The current transport is still `dab-background-first`: UIA-first reads are reliable without focus, while writes remain best-effort background input with focused SendInput fallback recorded as `last_delivery_mode`.
+- The same managed-terminal and skill-hint direction should be reused for Claude wrapper/hook work instead of inventing a separate terminal-control contract.
+- For real `codex loop` startup on this machine, preseed or repair the repo trust entry in `~/.codex/config.toml` before launch; the startup directory-trust prompt is more robustly avoided via config repair than dismissed by no-focus terminal key injection.
+- The live no-focus loop canary now has an env-gated pytest lane at `ai_wrappers/test_loop_no_focus_live.py` that captures per-run UIA text snapshots and screenshots under a chosen artifact directory.

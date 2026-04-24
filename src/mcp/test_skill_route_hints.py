@@ -17,6 +17,12 @@ def test_classify_skill_prompt_detects_review_findings():
     assert payload["confidence"] >= 0.55
 
 
+def test_classify_skill_prompt_detects_terminal_control_rollout():
+    payload = hints.classify_skill_prompt("extend codex and claude wrapper hooks for managed terminal control")
+    assert payload["skill"] == "rollout-operator"
+    assert payload["confidence"] >= 0.55
+
+
 def test_classify_skill_prompt_detects_recent_commit_audit():
     payload = hints.classify_skill_prompt("review previous commits on these topics")
     assert payload["skill"] == "recent-commit-audit"

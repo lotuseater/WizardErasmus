@@ -1,0 +1,484 @@
+"""Thin bridge to DAB (desktop-automation bridge) for the idle watch loop.
+
+Keeping this separate from ``idle_watch_loop`` means pytest does not need
+DAB installed to run the unit suite — ``_build_dab_pair`` only imports this
+module when ``--mode dab`` is selected.
+
+DAB lives at ``src/automation/python/dab.py`` and is invoked as a CLI that
+emits one JSON object per call (see ``src/mcp/wizard_mcp_server.py:run_dab``).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Callable, Dict, Optional
+
+from ai_wrappers import managed_terminal
+from ai_wrappers.terminal_semantics import classify_managed_terminal_state
+
+_DEFAULT_DAB_SCRIPT = os.path.normpath(
+    os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "..",
+        "src",
+        "automation",
+        "python",
+        "dab.py",
+    )
+)
+
+
+def _dab_script() -> str:
+    return os.environ.get("DAB_SCRIPT", _DEFAULT_DAB_SCRIPT)
+
+
+def run_dab(*args, timeout: float = 30.0) -> Dict:
+    """Invoke DAB and return the parsed JSON result.
+
+    Mirrors the behaviour of ``src/mcp/wizard_mcp_server.py:run_dab`` but
+    without pulling that module's side effects (tool registry, MCP server
+    startup, etc.).
+    """
+    cmd = [sys.executable, _dab_script(), *[str(a) for a in args]]
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "msg": f"DAB command timed out after {timeout}s"}
+    except Exception as exc:  # pragma: no cover - environment specific
+        return {"status": "error", "msg": str(exc)}
+
+    stdout = result.stdout.decode("utf-8", errors="replace").strip()
+    stderr = result.stderr.decode("utf-8", errors="replace").strip()
+    if stdout:
+        try:
+            return json.loads(stdout)
+        except json.JSONDecodeError:
+            return {"status": "ok", "raw_output": stdout}
+    if stderr:
+        return {"status": "error", "msg": stderr}
+    return {"status": "ok"}
+
+
+def dab_find_window(title_regex: str) -> Dict:
+    return run_dab("find_window", title_regex)
+
+
+def dab_ocr(hwnd: int) -> Dict:
+    return run_dab("ocr", hwnd, timeout=60)
+
+
+def dab_tree(hwnd: int, max_depth: int = 3) -> Dict:
+    return run_dab("tree", hwnd, max_depth, timeout=60)
+
+
+def dab_post_text(hwnd: int, text: str) -> Dict:
+    return run_dab("post_text", hwnd, text)
+
+
+def dab_post_keys(hwnd: int, keys: str) -> Dict:
+    return run_dab("post_keys", hwnd, keys)
+
+
+def dab_focus(hwnd: int) -> Dict:
+    return run_dab("focus", hwnd)
+
+
+def dab_type_text(hwnd: int, text: str) -> Dict:
+    return run_dab("type_text", hwnd, text)
+
+
+def dab_send_keys(hwnd: int, keys: str) -> Dict:
+    return run_dab("send_keys", hwnd, keys)
+
+
+def dab_screenshot(hwnd: int, path: str) -> Dict:
+    return run_dab("screenshot", hwnd, path, timeout=60)
+
+
+def _extract_longest_uia_text(node: object) -> str:
+    if not isinstance(node, dict):
+        return ""
+    best = ""
+    name = node.get("name")
+    if isinstance(name, str) and len(name.strip()) > len(best.strip()):
+        best = name
+    children = node.get("children")
+    if isinstance(children, list):
+        for child in children:
+            child_best = _extract_longest_uia_text(child)
+            if len(child_best.strip()) > len(best.strip()):
+                best = child_best
+    return best
+
+
+def dab_read_window_text(hwnd: int) -> Optional[str]:
+    """Prefer a UIA-exposed text surface, fall back to OCR elsewhere.
+
+    Windows Terminal often exposes the visible buffer as one large ``Static``
+    text node, which is faster and more reliable than OCR. When that surface
+    is absent, callers should fall back to OCR.
+    """
+    result = dab_tree(hwnd)
+    tree = result.get("tree")
+    text = _extract_longest_uia_text(tree)
+    text = text.strip()
+    return text or None
+
+
+def build_dab_observer(hwnd: int) -> Callable[[], str]:
+    """Read the target window text; prefer UIA, fall back to OCR."""
+
+    def observer() -> str:
+        text = dab_read_window_text(hwnd)
+        if text:
+            return text
+        result = dab_ocr(hwnd)
+        if result.get("status") != "ok":
+            # Treat transient OCR failures as "no change" so the loop does not
+            # mistake them for activity and reset the ladder.
+            return f"__OCR_ERROR__:{result.get('msg', 'unknown')}"
+        text = result.get("text")
+        if text is None:
+            text = json.dumps(result.get("lines") or [], ensure_ascii=False)
+        return str(text)
+
+    return observer
+
+
+def _inject_text_with_fallback(
+    hwnd: int,
+    text: str,
+    *,
+    observer: Optional[Callable[[], str]] = None,
+    allow_focus_fallback: bool = True,
+) -> str:
+    before = observer() if observer is not None else None
+    dab_post_text(hwnd, text)
+    dab_post_keys(hwnd, "{ENTER}")
+    if _background_change_verified(observer, before):
+        return "background_success"
+    if not allow_focus_fallback:
+        return "background_failed_no_focus"
+    dab_focus(hwnd)
+    dab_type_text(hwnd, text)
+    dab_send_keys(hwnd, "{ENTER}")
+    return "background_failed_fallback_focus"
+
+
+def _press_keys_with_fallback(
+    hwnd: int,
+    keys: str,
+    *,
+    observer: Optional[Callable[[], str]] = None,
+    allow_focus_fallback: bool = True,
+) -> str:
+    before = observer() if observer is not None else None
+    dab_post_keys(hwnd, keys)
+    if _background_change_verified(observer, before):
+        return "background_success"
+    if not allow_focus_fallback:
+        return "background_failed_no_focus"
+    dab_focus(hwnd)
+    dab_send_keys(hwnd, keys)
+    return "background_failed_fallback_focus"
+
+
+def _background_change_verified(
+    observer: Optional[Callable[[], str]],
+    before: Optional[str],
+    *,
+    attempts: int = 3,
+    delay: float = 0.2,
+) -> bool:
+    if observer is None or before is None:
+        return False
+    for _ in range(max(1, attempts)):
+        time.sleep(delay)
+        after = observer()
+        if after != before:
+            return True
+    return False
+
+
+def build_dab_injector(
+    hwnd: int,
+    *,
+    observer: Optional[Callable[[], str]] = None,
+    allow_focus_fallback: bool = True,
+    session_id: str = "",
+) -> Callable[[str], None]:
+    """Try no-focus injection first, then fall back to focused SendInput.
+
+    The Codex TUI often ignores background WM_CHAR/WM_KEY messages, so we
+    verify the background attempt by rereading the terminal text. If the
+    surface does not change, we fall back to focus + SendInput so the loop
+    still remains functional.
+    """
+
+    def injector(text: str) -> None:
+        delivery_mode = _inject_text_with_fallback(
+            hwnd,
+            text,
+            observer=observer,
+            allow_focus_fallback=allow_focus_fallback,
+        )
+        if session_id:
+            managed_terminal.update_session(
+                session_id,
+                last_delivery_mode=delivery_mode,
+                last_no_focus_failure=delivery_mode if delivery_mode == "background_failed_no_focus" else "",
+            )
+
+    return injector
+
+
+def build_dab_press_keys(
+    hwnd: int,
+    *,
+    observer: Optional[Callable[[], str]] = None,
+    allow_focus_fallback: bool = True,
+    session_id: str = "",
+) -> Callable[[str], None]:
+    """Try no-focus keys first, then fall back to focused SendInput."""
+
+    def press(keys: str) -> None:
+        delivery_mode = _press_keys_with_fallback(
+            hwnd,
+            keys,
+            observer=observer,
+            allow_focus_fallback=allow_focus_fallback,
+        )
+        if session_id:
+            managed_terminal.update_session(
+                session_id,
+                last_delivery_mode=delivery_mode,
+                last_no_focus_failure=delivery_mode if delivery_mode == "background_failed_no_focus" else "",
+            )
+
+    return press
+
+
+def terminal_list_managed(provider: str = "") -> dict:
+    return {
+        "status": "ok",
+        "sessions": managed_terminal.list_sessions(provider),
+    }
+
+
+def terminal_resolve(
+    *,
+    session_id: str = "",
+    hwnd: int | None = None,
+    title_regex: str = "",
+    provider: str = "",
+) -> dict:
+    session = managed_terminal.resolve_session(
+        session_id=session_id,
+        hwnd=hwnd,
+        title_regex=title_regex,
+        provider=provider,
+    )
+    if session is None:
+        return {"status": "error", "msg": "managed terminal session not found"}
+    return {"status": "ok", "session": session}
+
+
+def terminal_read_text(
+    *,
+    session_id: str = "",
+    hwnd: int | None = None,
+    title_regex: str = "",
+    provider: str = "",
+) -> dict:
+    resolved = terminal_resolve(
+        session_id=session_id,
+        hwnd=hwnd,
+        title_regex=title_regex,
+        provider=provider,
+    )
+    if resolved.get("status") != "ok":
+        return resolved
+    session = dict(resolved["session"])
+    target_hwnd = session.get("hwnd")
+    if target_hwnd is None:
+        return {"status": "error", "msg": "managed terminal session has no hwnd", "session": session}
+    text = dab_read_window_text(int(target_hwnd))
+    source = "uia"
+    if not text:
+        source = "ocr"
+        result = dab_ocr(int(target_hwnd))
+        if result.get("status") != "ok":
+            return {"status": "error", "msg": result.get("msg", "ocr failed"), "session": session}
+        text = str(result.get("text") or json.dumps(result.get("lines") or [], ensure_ascii=False))
+    managed_terminal.update_session(
+        str(session["session_id"]),
+        last_text_source=source,
+    )
+    return {"status": "ok", "session": managed_terminal.load_session(str(session["session_id"])) or session, "text": text, "source": source}
+
+
+def terminal_write_input(
+    text: str,
+    *,
+    session_id: str = "",
+    hwnd: int | None = None,
+    title_regex: str = "",
+    provider: str = "",
+) -> dict:
+    resolved = terminal_resolve(
+        session_id=session_id,
+        hwnd=hwnd,
+        title_regex=title_regex,
+        provider=provider,
+    )
+    if resolved.get("status") != "ok":
+        return resolved
+    session = dict(resolved["session"])
+    target_hwnd = session.get("hwnd")
+    if target_hwnd is None:
+        return {"status": "error", "msg": "managed terminal session has no hwnd", "session": session}
+    observer = build_dab_observer(int(target_hwnd))
+    delivery_mode = _inject_text_with_fallback(int(target_hwnd), text, observer=observer)
+    managed_terminal.update_session(
+        str(session["session_id"]),
+        last_delivery_mode=delivery_mode,
+        last_no_focus_failure=delivery_mode if delivery_mode == "background_failed_no_focus" else "",
+    )
+    return {"status": "ok", "delivery_mode": delivery_mode, "session": managed_terminal.load_session(str(session["session_id"])) or session}
+
+
+def terminal_send_keys(
+    keys: str,
+    *,
+    session_id: str = "",
+    hwnd: int | None = None,
+    title_regex: str = "",
+    provider: str = "",
+) -> dict:
+    resolved = terminal_resolve(
+        session_id=session_id,
+        hwnd=hwnd,
+        title_regex=title_regex,
+        provider=provider,
+    )
+    if resolved.get("status") != "ok":
+        return resolved
+    session = dict(resolved["session"])
+    target_hwnd = session.get("hwnd")
+    if target_hwnd is None:
+        return {"status": "error", "msg": "managed terminal session has no hwnd", "session": session}
+    observer = build_dab_observer(int(target_hwnd))
+    delivery_mode = _press_keys_with_fallback(int(target_hwnd), keys, observer=observer)
+    managed_terminal.update_session(
+        str(session["session_id"]),
+        last_delivery_mode=delivery_mode,
+        last_no_focus_failure=delivery_mode if delivery_mode == "background_failed_no_focus" else "",
+    )
+    return {"status": "ok", "delivery_mode": delivery_mode, "session": managed_terminal.load_session(str(session["session_id"])) or session}
+
+
+def terminal_status(
+    *,
+    session_id: str = "",
+    hwnd: int | None = None,
+    title_regex: str = "",
+    provider: str = "",
+) -> dict:
+    resolved = terminal_resolve(
+        session_id=session_id,
+        hwnd=hwnd,
+        title_regex=title_regex,
+        provider=provider,
+    )
+    if resolved.get("status") != "ok":
+        return resolved
+    session = dict(resolved["session"])
+    text_result = terminal_read_text(session_id=str(session["session_id"]))
+    if text_result.get("status") == "ok":
+        session = dict(text_result["session"])
+        text = str(text_result.get("text") or "")
+        semantic_state = classify_managed_terminal_state(
+            str(session.get("provider") or ""),
+            text,
+        )
+        managed_terminal.update_session(
+            str(session["session_id"]),
+            semantic_state=semantic_state,
+        )
+        session = managed_terminal.load_session(str(session["session_id"])) or session
+        session["last_text_preview"] = text[-400:]
+        session["semantic_state"] = semantic_state
+    return {"status": "ok", "session": session}
+
+
+def terminal_capture_checkpoint(
+    label: str,
+    *,
+    artifact_dir: str,
+    session_id: str = "",
+    hwnd: int | None = None,
+    title_regex: str = "",
+    provider: str = "",
+) -> dict:
+    resolved = terminal_resolve(
+        session_id=session_id,
+        hwnd=hwnd,
+        title_regex=title_regex,
+        provider=provider,
+    )
+    if resolved.get("status") != "ok":
+        return resolved
+    session = dict(resolved["session"])
+    target_hwnd = session.get("hwnd")
+    if target_hwnd is None:
+        return {"status": "error", "msg": "managed terminal session has no hwnd", "session": session}
+
+    status = terminal_status(session_id=str(session["session_id"]))
+    session = dict(status.get("session") or session)
+    checkpoint_root = Path(artifact_dir)
+    checkpoint_root.mkdir(parents=True, exist_ok=True)
+    safe_label = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "-" for ch in (label or "checkpoint"))[:80] or "checkpoint"
+    stem = f"{int(time.time() * 1000)}_{safe_label}"
+    text_path = checkpoint_root / f"{stem}.txt"
+    screenshot_path = checkpoint_root / f"{stem}.png"
+    metadata_path = checkpoint_root / f"{stem}.json"
+
+    preview = str(session.get("last_text_preview") or "")
+    text_path.write_text(preview, encoding="utf-8")
+    screenshot = dab_screenshot(int(target_hwnd), str(screenshot_path))
+    metadata = {
+        "label": label,
+        "session_id": session.get("session_id"),
+        "provider": session.get("provider"),
+        "hwnd": int(target_hwnd),
+        "semantic_state": session.get("semantic_state") or "",
+        "last_delivery_mode": session.get("last_delivery_mode") or "",
+        "last_no_focus_failure": session.get("last_no_focus_failure") or "",
+        "last_text_source": session.get("last_text_source") or "",
+        "text_path": str(text_path),
+        "screenshot_path": str(screenshot_path) if screenshot.get("status") == "ok" else "",
+        "screenshot_status": screenshot,
+    }
+    metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    managed_terminal.update_session(
+        str(session["session_id"]),
+        last_checkpoint_label=label,
+        last_checkpoint_path=str(metadata_path),
+        last_text_snapshot_path=str(text_path),
+        last_screenshot_path=str(screenshot_path) if screenshot.get("status") == "ok" else "",
+    )
+    latest = managed_terminal.load_session(str(session["session_id"])) or session
+    latest["last_text_preview"] = preview
+    return {
+        "status": "ok",
+        "session": latest,
+        "checkpoint_path": str(metadata_path),
+        "text_path": str(text_path),
+        "screenshot_path": str(screenshot_path) if screenshot.get("status") == "ok" else "",
+        "screenshot_status": screenshot,
+    }

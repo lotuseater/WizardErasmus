@@ -2572,8 +2572,9 @@ def main(argv: list[str] | None = None) -> int:
     if session_status >= 0:
         return session_status
 
-    if argv and argv[0] == "loop":
-        # `codex loop ...` -- DAB-driven idle nudger + plan-prompt auto-answer.
+    if "loop" in argv:
+        # Wrapper-level `loop` can either run the direct attach CLI or launch
+        # a fresh PowerShell Codex session and auto-attach via DAB.
         # Lives in the top-level ai_wrappers/ package; ensure the repo root
         # is on sys.path before the import (this module may be run directly
         # via its absolute path, not as part of a package).
@@ -2583,8 +2584,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         if _repo_root not in _sys.path:
             _sys.path.insert(0, _repo_root)
-        from ai_wrappers.idle_watch_loop import run_cli as _run_loop
-        return _run_loop(argv[1:])
+        from ai_wrappers.idle_watch_loop import (
+            run_wrapper_loop as _run_loop,
+            split_loop_modifier_args as _split_loop_args,
+        )
+        loop_present, loop_args, child_args = _split_loop_args(argv)
+        if loop_present:
+            child_env = os.environ.copy()
+            child_env.update(env_updates)
+            return _run_loop(loop_args, child_args=child_args, env=child_env)
 
     real_executable = resolve_real_codex_executable()
 

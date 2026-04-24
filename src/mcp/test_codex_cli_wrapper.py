@@ -1174,10 +1174,10 @@ def test_save_summary_tolerates_sidecar_write_failure(monkeypatch, tmp_path):
     assert "failed to persist routing_decision sidecar" in warnings[0]
 
 
-# ── loop subcommand dispatch ───────────────────────────────────────────
+# ── loop modifier dispatch ─────────────────────────────────────────────
 
 def test_loop_subcommand_dispatches_to_idle_watch_loop(monkeypatch):
-    """`codex loop ...` routes to ai_wrappers.idle_watch_loop.run_cli and does
+    """`codex loop ...` routes to the wrapper-level loop runner and does
     NOT fall through to Codex resolution or forward_cli."""
     # Ensure the repo root is on sys.path so the lazy import inside main()
     # resolves the same ai_wrappers package the test can monkey-patch.
@@ -1192,11 +1192,13 @@ def test_loop_subcommand_dispatches_to_idle_watch_loop(monkeypatch):
 
     captured = {}
 
-    def fake_run_loop(argv):
-        captured["argv"] = list(argv)
+    def fake_run_loop(loop_args, *, child_args, env=None, **_kwargs):
+        captured["loop_args"] = list(loop_args)
+        captured["child_args"] = list(child_args)
+        captured["env"] = dict(env or {})
         return 42
 
-    monkeypatch.setattr(iwl, "run_cli", fake_run_loop)
+    monkeypatch.setattr(iwl, "run_wrapper_loop", fake_run_loop)
 
     def poison_resolve(*a, **kw):  # must not be called for loop argv
         raise AssertionError("resolve_real_codex_executable should not run for loop")
@@ -1207,7 +1209,41 @@ def test_loop_subcommand_dispatches_to_idle_watch_loop(monkeypatch):
 
     rc = codex_cli_wrapper.main(["loop", "--mode", "dummy", "--max-ticks", "1"])
     assert rc == 42
-    assert captured["argv"] == ["--mode", "dummy", "--max-ticks", "1"]
+    assert captured["loop_args"] == ["--mode", "dummy", "--max-ticks", "1"]
+    assert captured["child_args"] == []
+    assert isinstance(captured["env"], dict)
+
+
+def test_resume_loop_normalizes_to_same_wrapper_runner(monkeypatch):
+    import os
+    import sys
+    repo_root = os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+    )
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    import ai_wrappers.idle_watch_loop as iwl
+
+    captured = {}
+
+    def fake_run_loop(loop_args, *, child_args, env=None, **_kwargs):
+        captured["loop_args"] = list(loop_args)
+        captured["child_args"] = list(child_args)
+        return 17
+
+    monkeypatch.setattr(iwl, "run_wrapper_loop", fake_run_loop)
+
+    def poison_resolve(*a, **kw):
+        raise AssertionError("resolve_real_codex_executable should not run for loop")
+
+    monkeypatch.setattr(
+        codex_cli_wrapper, "resolve_real_codex_executable", poison_resolve
+    )
+
+    rc = codex_cli_wrapper.main(["resume", "loop", "--period", "60"])
+    assert rc == 17
+    assert captured["loop_args"] == ["--period", "60"]
+    assert captured["child_args"] == ["resume"]
 
 
 def test_non_loop_argv_still_resolves_codex(monkeypatch):
