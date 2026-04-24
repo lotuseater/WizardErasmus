@@ -2,66 +2,79 @@
 
 import os
 import sys
+from array import array
+import random
 
-import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import embedding_utils
 
 
+def _vec(values):
+    return array("f", [float(v) for v in values])
+
+
+def _normalize(values):
+    norm = sum(float(v) * float(v) for v in values) ** 0.5
+    return [float(v) / norm for v in values]
+
+
 class TestBytesToVec:
     def test_round_trip(self):
-        original = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        original = _vec([1.0, 2.0, 3.0])
         vec_bytes = original.tobytes()
         result = embedding_utils.bytes_to_vec(vec_bytes)
-        np.testing.assert_array_equal(result, original)
+        assert list(result) == pytest.approx(list(original))
 
     def test_correct_dtype(self):
-        vec = np.zeros(10, dtype=np.float32)
+        vec = _vec([0.0] * 10)
         result = embedding_utils.bytes_to_vec(vec.tobytes())
-        assert result.dtype == np.float32
+        if hasattr(result, "dtype"):
+            assert str(result.dtype) == "float32"
+        else:
+            assert result.typecode == "f"
 
 
 class TestCosineSimilarity:
     def test_identical_vectors(self):
-        vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        vec = _vec([1.0, 0.0, 0.0])
         vec_bytes = vec.tobytes()
         sim = embedding_utils.cosine_similarity(vec_bytes, vec_bytes)
         assert abs(sim - 1.0) < 1e-6
 
     def test_orthogonal_vectors(self):
-        a = np.array([1.0, 0.0, 0.0], dtype=np.float32).tobytes()
-        b = np.array([0.0, 1.0, 0.0], dtype=np.float32).tobytes()
+        a = _vec([1.0, 0.0, 0.0]).tobytes()
+        b = _vec([0.0, 1.0, 0.0]).tobytes()
         sim = embedding_utils.cosine_similarity(a, b)
         assert abs(sim) < 1e-6
 
     def test_opposite_vectors(self):
-        a = np.array([1.0, 0.0], dtype=np.float32).tobytes()
-        b = np.array([-1.0, 0.0], dtype=np.float32).tobytes()
+        a = _vec([1.0, 0.0]).tobytes()
+        b = _vec([-1.0, 0.0]).tobytes()
         sim = embedding_utils.cosine_similarity(a, b)
         assert abs(sim + 1.0) < 1e-6
 
 
 class TestBatchCosineSimilarity:
     def test_empty_candidates(self):
-        query = np.array([1.0, 0.0], dtype=np.float32).tobytes()
+        query = _vec([1.0, 0.0]).tobytes()
         result = embedding_utils.batch_cosine_similarity(query, [])
         assert len(result) == 0
 
     def test_single_candidate(self):
-        query = np.array([1.0, 0.0], dtype=np.float32).tobytes()
-        candidate = np.array([1.0, 0.0], dtype=np.float32).tobytes()
+        query = _vec([1.0, 0.0]).tobytes()
+        candidate = _vec([1.0, 0.0]).tobytes()
         result = embedding_utils.batch_cosine_similarity(query, [candidate])
         assert len(result) == 1
         assert abs(result[0] - 1.0) < 1e-6
 
     def test_multiple_candidates(self):
-        query = np.array([1.0, 0.0, 0.0], dtype=np.float32).tobytes()
+        query = _vec([1.0, 0.0, 0.0]).tobytes()
         candidates = [
-            np.array([1.0, 0.0, 0.0], dtype=np.float32).tobytes(),
-            np.array([0.0, 1.0, 0.0], dtype=np.float32).tobytes(),
-            np.array([-1.0, 0.0, 0.0], dtype=np.float32).tobytes(),
+            _vec([1.0, 0.0, 0.0]).tobytes(),
+            _vec([0.0, 1.0, 0.0]).tobytes(),
+            _vec([-1.0, 0.0, 0.0]).tobytes(),
         ]
         result = embedding_utils.batch_cosine_similarity(query, candidates)
         assert len(result) == 3
@@ -70,20 +83,17 @@ class TestBatchCosineSimilarity:
         assert abs(result[2] + 1.0) < 1e-6
 
     def test_result_matches_individual(self):
-        query = np.random.randn(384).astype(np.float32)
-        query /= np.linalg.norm(query)
+        query = _vec(_normalize([random.uniform(-1.0, 1.0) for _ in range(384)]))
         query_bytes = query.tobytes()
 
         candidates = []
         for _ in range(5):
-            c = np.random.randn(384).astype(np.float32)
-            c /= np.linalg.norm(c)
-            candidates.append(c.tobytes())
+            candidate = _vec(_normalize([random.uniform(-1.0, 1.0) for _ in range(384)]))
+            candidates.append(candidate.tobytes())
 
         batch = embedding_utils.batch_cosine_similarity(query_bytes, candidates)
         individual = [embedding_utils.cosine_similarity(query_bytes, c) for c in candidates]
-
-        np.testing.assert_allclose(batch, individual, atol=1e-6)
+        assert list(batch) == pytest.approx(individual, abs=1e-6)
 
 
 class TestConstants:

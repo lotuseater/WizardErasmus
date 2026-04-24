@@ -4448,10 +4448,10 @@ class TestEmbeddingUtils:
 
     def test_cosine_similarity_with_numpy_vectors(self):
         """Test cosine_similarity with known byte vectors (no model needed)."""
-        import numpy as np
-        a = np.array([1.0, 0.0, 0.0], dtype=np.float32)
-        b = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-        c = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        from array import array
+        a = array("f", [1.0, 0.0, 0.0])
+        b = array("f", [0.0, 1.0, 0.0])
+        c = array("f", [1.0, 0.0, 0.0])
         from embedding_utils import cosine_similarity
         assert cosine_similarity(a.tobytes(), c.tobytes()) == pytest.approx(1.0)
         assert cosine_similarity(a.tobytes(), b.tobytes()) == pytest.approx(0.0)

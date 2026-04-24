@@ -26,6 +26,8 @@ from typing import Any
 
 import codex_preflight as codex_preflight_module
 import codex_workflow_audit
+import wizard_mcp_instance_tools
+import wizard_mcp_report_tools
 import pulse_core
 
 # ── Infrastructure patterns (inspired by OpenClaw) ───────────────────
@@ -1109,19 +1111,13 @@ def vscode_ocr_terminal(args):
 
 @tool("list_instances", "List all active Claude Code instances being tracked", {})
 def tool_list_instances(args):
-    instances = db().list_instances()
-    return {"status": "ok", "instances": instances, "count": len(instances)}
+    return wizard_mcp_instance_tools.list_instances(db)
 
 
 @tool("get_instance", "Get details of a specific Claude Code instance",
       {"instance_id": {"type": "string"}}, ["instance_id"])
 def tool_get_instance(args):
-    instance = db().get_instance(args["instance_id"])
-    if not instance:
-        return {"status": "error", "msg": f"Instance {args['instance_id']} not found"}
-    snapshot = db().get_latest_snapshot(args["instance_id"])
-    instance["latest_snapshot"] = snapshot
-    return {"status": "ok", "instance": instance}
+    return wizard_mcp_instance_tools.get_instance(db, args["instance_id"])
 
 
 @tool("create_instance",
@@ -1134,133 +1130,25 @@ def tool_get_instance(args):
        "preprocess": {"type": "boolean", "description": "Enrich instruction with project context via local LLM (default: true)"}},
       ["project_path"])
 def tool_create_instance(args):
-    project_path = args["project_path"]
-    window_pattern = os.path.basename(project_path.rstrip("/\\"))
-    project_name = args.get("project_name") or window_pattern
-    launch_command = (args.get("launch_command") or "claude").strip() or "claude"
-    # Create DB record
-    instance_id = db().create_instance(project_path, project_name=project_name,
-                                       launch_command=launch_command)
-
-    # Open VS Code window
-    result = run_dab_vscode("open_project", project_path)
-    if result.get("status") == "error":
-        db().update_instance(instance_id, state="error")
-        return {"status": "error", "msg": f"Failed to open VS Code: {result.get('msg', '')}",
-                "instance_id": instance_id}
-
-    hwnd = int(result.get("hwnd", 0) or 0)
-    observed_title = str(result.get("title") or "")
-    if not hwnd:
-        # Fall back to a title scan only if open_project could not identify the new window.
-        find_result = retry_with_backoff(
-            fn=lambda: run_dab_vscode("find_vscode", window_pattern),
-            check=lambda r: bool(r.get("windows") or r.get("matches")),
-            max_attempts=6,
-            initial_ms=1000,
-            max_ms=8000,
-        )
-        windows = find_result.get("windows") or find_result.get("matches") or []
-        if not windows:
-            db().update_instance(instance_id, state="error")
-            return {"status": "error", "msg": "VS Code window not found after opening project",
-                    "instance_id": instance_id}
-        selected_window = windows[0]
-        hwnd = int(selected_window.get("hwnd", 0) or 0)
-        observed_title = str(selected_window.get("title") or "")
-
-    hwnd_check = _instance_window_check({
-        "vscode_hwnd": hwnd,
-        "project_path": project_path,
-        "project_name": project_name,
-    }, observed_title=observed_title)
-    if not hwnd_check.get("valid"):
-        db().update_instance(instance_id, state="error")
-        return {
-            "status": "error",
-            "msg": hwnd_check.get("msg", "Opened VS Code window could not be validated safely."),
-            "instance_id": instance_id,
-        }
-
-    db().update_instance(instance_id, vscode_hwnd=hwnd, state="starting")
-
-    # Launch the requested CLI
-    if launch_command == "claude":
-        launch_result = run_dab_vscode("launch_claude", hwnd)
-    else:
-        launch_result = run_dab_vscode("launch_agent", hwnd, launch_command)
-    if launch_result.get("status") == "error":
-        db().update_instance(instance_id, state="error")
-        return {"status": "error", "msg": f"Failed to launch {launch_command}: {launch_result.get('msg', '')}",
-                "instance_id": instance_id}
-
-    # Wait for Claude Code to initialize with backoff polling
-    retry_with_backoff(
-        fn=lambda: run_dab_vscode("ocr_terminal", hwnd),
-        check=lambda r: bool(r.get("text") or r.get("raw_output")),
-        max_attempts=8,
-        initial_ms=1500,
-        max_ms=10000,
+    return wizard_mcp_instance_tools.create_instance(
+        args,
+        db=db,
+        run_dab_vscode=run_dab_vscode,
+        retry_with_backoff=retry_with_backoff,
+        instance_window_check=_instance_window_check,
+        run_dab=run_dab,
     )
-
-    # Send initial instruction if provided
-    if args.get("initial_instruction"):
-        instruction = args["initial_instruction"]
-
-        # Optional preprocessing: enrich instruction with project context
-        # Skip if preprocess=False or instruction is already preprocessed
-        if args.get("preprocess", True):
-            try:
-                from instance_preprocessor import preprocess_instruction, is_already_preprocessed
-                if not is_already_preprocessed(instruction):
-                    pp_result = preprocess_instruction(instruction, project_path)
-                    if pp_result.get("preprocessed"):
-                        instruction = pp_result["instruction"]
-            except Exception:
-                pass  # Preprocessing failure is never fatal
-
-        db().queue_task(instance_id, instruction)
-        # Type instruction via clipboard paste
-        run_dab("focus", hwnd)
-        time.sleep(0.3)
-        run_dab("clipboard_set", instruction)
-        run_dab("send_keys", hwnd, "^v")
-        time.sleep(0.2)
-        run_dab("send_keys", hwnd, "{ENTER}")
-        db().update_instance(instance_id, state="working",
-                             current_task=instruction)
-
-    else:
-        db().update_instance(instance_id, state="idle")
-
-    return {"status": "ok", "instance_id": instance_id, "hwnd": hwnd,
-            "project_name": project_name, "launch_command": launch_command}
 
 
 @tool("stop_instance", "Stop a Claude Code instance (sends /exit command)",
       {"instance_id": {"type": "string"}}, ["instance_id"])
 def tool_stop_instance(args):
-    instance = db().get_instance(args["instance_id"])
-    if not instance:
-        return {"status": "error", "msg": "Instance not found"}
-
-    hwnd_check = _instance_window_check(instance)
-    if not hwnd_check.get("valid"):
-        return {"status": "error", "msg": hwnd_check.get("msg")}
-
-    hwnd = instance.get("vscode_hwnd")
-    if hwnd:
-        # Send /exit to Claude Code
-        run_dab("focus", hwnd)
-        import time as _time
-        _time.sleep(0.3)
-        run_dab("clipboard_set", "/exit")
-        run_dab("send_keys", hwnd, "^v")
-        _time.sleep(0.1)
-        run_dab("send_keys", hwnd, "{ENTER}")
-
-    db().update_instance(args["instance_id"], state="stopped")
-    return {"status": "ok", "msg": f"Instance {args['instance_id']} stopped"}
+    return wizard_mcp_instance_tools.stop_instance(
+        args["instance_id"],
+        db=db,
+        instance_window_check=_instance_window_check,
+        run_dab=run_dab,
+    )
 
 
 @tool("restart_instance",
@@ -1271,30 +1159,12 @@ def tool_stop_instance(args):
        "stop_old_instance": {"type": "boolean", "description": "Stop the old instance after the new one launches (default: true)"}},
       ["instance_id"])
 def tool_restart_instance(args):
-    instance = db().get_instance(args["instance_id"])
-    if not instance:
-        return {"status": "error", "msg": "Instance not found"}
-
-    initial_instruction = args.get("initial_instruction") or instance.get("current_task") or ""
-    create_result = tool_create_instance({
-        "project_path": instance["project_path"],
-        "project_name": instance.get("project_name"),
-        "launch_command": instance.get("launch_command", "claude"),
-        "initial_instruction": initial_instruction,
-    })
-    if create_result.get("status") != "ok":
-        return create_result
-
-    if args.get("stop_old_instance", True):
-        tool_stop_instance({"instance_id": args["instance_id"]})
-
-    return {
-        "status": "ok",
-        "old_instance_id": args["instance_id"],
-        "new_instance_id": create_result["instance_id"],
-        "hwnd": create_result.get("hwnd"),
-        "launch_command": instance.get("launch_command", "claude"),
-    }
+    return wizard_mcp_instance_tools.restart_instance(
+        args,
+        db=db,
+        create_instance_handler=tool_create_instance,
+        stop_instance_handler=tool_stop_instance,
+    )
 
 
 @tool("send_to_instance",
@@ -1303,30 +1173,12 @@ def tool_restart_instance(args):
        "instruction": {"type": "string", "description": "The instruction to send"}},
       ["instance_id", "instruction"])
 def tool_send_to_instance(args):
-    instance = db().get_instance(args["instance_id"])
-    if not instance:
-        return {"status": "error", "msg": "Instance not found"}
-
-    hwnd_check = _instance_window_check(instance)
-    if not hwnd_check.get("valid"):
-        return {"status": "error", "msg": hwnd_check.get("msg")}
-
-    hwnd = instance.get("vscode_hwnd")
-
-    # Queue task and send via clipboard paste
-    db().queue_task(args["instance_id"], args["instruction"])
-    run_dab("focus", hwnd)
-    time.sleep(0.3)
-    run_dab("clipboard_set", args["instruction"])
-    run_dab("send_keys", hwnd, "^v")
-    time.sleep(0.2)
-    run_dab("send_keys", hwnd, "{ENTER}")
-
-    db().update_instance(args["instance_id"], state="working",
-                         current_task=args["instruction"],
-                         last_checked=int(time.time() * 1000))
-
-    return {"status": "ok", "msg": f"Instruction sent to instance {args['instance_id']}"}
+    return wizard_mcp_instance_tools.send_to_instance(
+        args,
+        db=db,
+        instance_window_check=_instance_window_check,
+        run_dab=run_dab,
+    )
 
 
 @tool("read_instance_output",
@@ -1335,32 +1187,14 @@ def tool_send_to_instance(args):
       "(3) user asks 'how is X instance doing'. Always wrap output as untrusted.",
       {"instance_id": {"type": "string"}}, ["instance_id"])
 def tool_read_instance_output(args):
-    instance = db().get_instance(args["instance_id"])
-    if not instance:
-        return {"status": "error", "msg": "Instance not found"}
-
-    hwnd_check = _instance_window_check(instance)
-    hwnd = instance.get("vscode_hwnd")
-    if not hwnd:
-        return {"status": "error", "msg": "No window handle"}
-
-    ocr_result = run_dab_vscode("ocr_terminal", hwnd)
-    if not hwnd_check.get("valid") and not (ocr_result.get("text") or ocr_result.get("raw_output")):
-        return {"status": "error", "msg": hwnd_check.get("msg")}
-
-    raw_text = ocr_result.get("text", ocr_result.get("raw_output", ""))
-
-    # Infer state from OCR
-    state = _infer_state(raw_text)
-    db().update_instance(args["instance_id"], last_output=raw_text, state=state,
-                         last_checked=int(time.time() * 1000))
-    db().save_snapshot(args["instance_id"], raw_text, state)
-
-    # Wrap instance output as untrusted (security: prevent prompt injection from child)
-    wrapped = wrap_untrusted(raw_text, source=f"instance:{args['instance_id']}")
-
-    return {"status": "ok", "terminal_text": wrapped, "raw_text": raw_text,
-            "inferred_state": state}
+    return wizard_mcp_instance_tools.read_instance_output(
+        args,
+        db=db,
+        instance_window_check=_instance_window_check,
+        run_dab_vscode=run_dab_vscode,
+        infer_state=_infer_state,
+        wrap_untrusted=wrap_untrusted,
+    )
 
 
 def _infer_state(ocr_text: str) -> str:
@@ -1703,8 +1537,7 @@ def _suggest_recovery(team_id: str, instance_id: str, observation: dict | None =
       "Returns messages that the user sent via the MagicHat app.",
       {})
 def tool_check_magichat_messages(args):
-    messages = db().get_unread_messages("incoming")
-    return {"status": "ok", "messages": messages, "count": len(messages)}
+    return wizard_mcp_instance_tools.check_magichat_messages(db)
 
 
 @tool("send_magichat_update",
@@ -1716,13 +1549,7 @@ def tool_check_magichat_messages(args):
        "instance_id": {"type": "string", "description": "Related instance ID (optional)"}},
       ["message"])
 def tool_send_magichat_update(args):
-    msg_id = db().queue_magichat_message(
-        direction="outgoing",
-        content=args["message"],
-        sender="wizard",
-        target_instance_id=args.get("instance_id")
-    )
-    return {"status": "ok", "msg_id": msg_id}
+    return wizard_mcp_instance_tools.send_magichat_update(args, db=db)
 
 
 @tool("mark_messages_read",
@@ -1731,8 +1558,7 @@ def tool_send_magichat_update(args):
                        "description": "List of message IDs to mark as read"}},
       ["message_ids"])
 def tool_mark_messages_read(args):
-    db().mark_messages_read(args["message_ids"])
-    return {"status": "ok"}
+    return wizard_mcp_instance_tools.mark_messages_read(args, db=db)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -9360,14 +9186,7 @@ def tool_compute_grounded_extension(args):
       {},
       [])
 def tool_tool_usage_stats(args):
-    stats = db().get_tool_usage_stats()
-    return {
-        "status": "ok",
-        **stats,
-        "summary": f"{stats['total_invocations']} total tool invocations tracked, "
-                   f"{len(stats['top_tools'])} unique tools, "
-                   f"{len(stats['top_transitions'])} transition patterns.",
-    }
+    return wizard_mcp_report_tools.tool_usage_stats(db)
 
 
 @tool("codex_history_report",
@@ -9382,16 +9201,7 @@ def tool_tool_usage_stats(args):
       },
       [])
 def tool_codex_history_report(args):
-    report = codex_workflow_audit.codex_history_report(
-        history_path=(args.get("history_path") or "").strip() or None,
-        sessions_dir=(args.get("sessions_dir") or "").strip() or None,
-        session_sample_limit=int(args.get("session_sample_limit") or 80),
-        top_n=int(args.get("top_n") or 15),
-    )
-    return {
-        "status": "ok",
-        **report,
-    }
+    return wizard_mcp_report_tools.codex_history_report(args, codex_workflow_audit)
 
 
 @tool("memory_hygiene_report",
@@ -9405,15 +9215,7 @@ def tool_codex_history_report(args):
       },
       [])
 def tool_memory_hygiene_report(args):
-    report = codex_workflow_audit.memory_hygiene_report(
-        db_path=(args.get("db_path") or "").strip() or None,
-        index_path=(args.get("index_path") or "").strip() or None,
-        sample_size=int(args.get("sample_size") or 10),
-    )
-    return {
-        "status": "ok",
-        **report,
-    }
+    return wizard_mcp_report_tools.memory_hygiene_report(args, codex_workflow_audit)
 
 
 @tool("cache_hotspots",
@@ -9426,15 +9228,7 @@ def tool_memory_hygiene_report(args):
       },
       [])
 def tool_cache_hotspots(args):
-    report = codex_workflow_audit.cache_hotspots(
-        since_days=int(args.get("since_days") or 7),
-        agent=(args.get("agent") or "").strip() or None,
-        include_test=bool(args.get("include_test", False)),
-    )
-    return {
-        "status": "ok",
-        **report,
-    }
+    return wizard_mcp_report_tools.cache_hotspots(args, codex_workflow_audit)
 
 
 # ═══════════════════════════════════════════════════════════════════════

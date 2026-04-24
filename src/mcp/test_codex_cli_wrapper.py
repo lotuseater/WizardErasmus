@@ -1246,6 +1246,34 @@ def test_resume_loop_normalizes_to_same_wrapper_runner(monkeypatch):
     assert captured["child_args"] == ["resume"]
 
 
+def test_loop_resume_with_explicit_id_preserves_child_args(monkeypatch):
+    import os
+    import sys
+    repo_root = os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+    )
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    import ai_wrappers.idle_watch_loop as iwl
+
+    captured = {}
+
+    def fake_run_loop(loop_args, *, child_args, env=None, **_kwargs):
+        captured["loop_args"] = list(loop_args)
+        captured["child_args"] = list(child_args)
+        return 23
+
+    monkeypatch.setattr(iwl, "run_wrapper_loop", fake_run_loop)
+    monkeypatch.setattr(
+        codex_cli_wrapper, "resolve_real_codex_executable", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not resolve real codex"))
+    )
+
+    rc = codex_cli_wrapper.main(["loop", "resume", "sess-123", "--period", "60"])
+    assert rc == 23
+    assert captured["loop_args"] == ["--period", "60"]
+    assert captured["child_args"] == ["resume", "sess-123"]
+
+
 def test_non_loop_argv_still_resolves_codex(monkeypatch):
     """Sanity: adding the loop branch does not divert unrelated argv."""
     called = {}

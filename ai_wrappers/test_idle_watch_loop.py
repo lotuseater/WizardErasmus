@@ -32,6 +32,8 @@ from ai_wrappers.idle_watch_loop import (
     bootstrap_loop_session,
     classify_terminal_state,
     codex_config_path,
+    codex_history_path,
+    detect_active_codex_session_id,
     ensure_project_trust,
     loop_wants_direct_cli,
     menu_snapshot_signature,
@@ -918,7 +920,7 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
 
     rc = run_wrapper_loop(
         ["--period", "60"],
-        child_args=["resume"],
+        child_args=["resume", "sess-explicit"],
         env={"WIZARD_LOOP_TEST": "1"},
         popen_factory=FakePopen,
         find_window=fake_find_window,
@@ -928,7 +930,7 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
 
     assert rc == 0
     assert launched["cmd"][:3] == ["pwsh", "-NoLogo", "-NoExit"]
-    assert "& codex @('resume')" in launched["cmd"][-1]
+    assert "& codex @('resume', 'sess-explicit')" in launched["cmd"][-1]
     assert DEFAULT_LAUNCH_TITLE_PREFIX in launched["cmd"][-1]
     assert "$env:WIZARD_MANAGED_TERMINAL_SESSION_ID = 'sess-1'" in launched["cmd"][-1]
     assert launched["env"]["WIZARD_LOOP_TEST"] == "1"
@@ -941,6 +943,41 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
     assert captured["bootstrap_called"] is True
     assert created_sessions[0]["provider"] == "codex"
     assert ("sess-1", {"hwnd": 4242, "window_title": created_sessions[0]["window_title"], "state": "attached"}) in captured["session_updates"]
+
+
+def test_run_wrapper_loop_resolves_bare_resume_to_active_session(monkeypatch):
+    launched = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            launched["cmd"] = list(cmd)
+
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *args, **kwargs: True)
+    monkeypatch.setattr(iwl, "wait_for_codex_session_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(iwl, "detect_active_codex_session_id", lambda: "sess-current")
+    monkeypatch.setattr(iwl, "wait_for_window_hwnd", lambda *args, **kwargs: 777)
+    monkeypatch.setattr(iwl.managed_terminal, "create_session", lambda **kwargs: {"session_id": "sess-1", "window_title": kwargs["window_title"]})
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", lambda session_id, **updates: {"session_id": session_id, **updates})
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *args, **kwargs: (lambda: "terminal", lambda _text: None, lambda _keys: None))
+
+    rc = run_wrapper_loop([], child_args=["resume"], popen_factory=FakePopen, sleep_fn=lambda _s: None, clock=lambda: 0.0)
+
+    assert rc == 0
+    assert "& codex @('resume', 'sess-current')" in launched["cmd"][-1]
+
+
+def test_run_wrapper_loop_fails_clearly_when_bare_resume_has_no_active_session(monkeypatch, capsys):
+    import ai_wrappers.idle_watch_loop as iwl
+
+    monkeypatch.setattr(iwl, "detect_active_codex_session_id", lambda: "")
+
+    rc = run_wrapper_loop([], child_args=["resume"])
+
+    assert rc == 2
+    assert "could not determine the active Codex session id" in capsys.readouterr().err
 
 
 def test_ensure_project_trust_appends_missing_project_section(tmp_path):
@@ -971,3 +1008,40 @@ def test_ensure_project_trust_rewrites_existing_section_to_trusted(tmp_path):
 def test_codex_config_path_uses_codex_home(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     assert codex_config_path() == tmp_path / "config.toml"
+
+
+def test_codex_history_path_uses_codex_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    assert codex_history_path() == tmp_path / "history.jsonl"
+
+
+def test_detect_active_codex_session_id_prefers_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_THREAD_ID", "sess-thread")
+    monkeypatch.setenv("CODEX_SESSION_ID", "sess-env")
+    history_path = tmp_path / "history.jsonl"
+    history_path.write_text('{"session_id":"sess-file"}\n', encoding="utf-8")
+
+    assert detect_active_codex_session_id(history_path=history_path) == "sess-thread"
+
+
+def test_detect_active_codex_session_id_uses_latest_history_entry(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
+    history_path = tmp_path / "history.jsonl"
+    history_path.write_text(
+        "\n".join(
+            [
+                '{"session_id":"sess-1","text":"older"}',
+                '{"session_id":"sess-2","text":"newer"}',
+            ]
+        ) + "\n",
+        encoding="utf-8",
+    )
+
+    assert detect_active_codex_session_id(history_path=history_path) == "sess-2"
+
+
+def test_detect_active_codex_session_id_returns_empty_without_source(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
+    assert detect_active_codex_session_id(history_path=tmp_path / "missing.jsonl") == ""

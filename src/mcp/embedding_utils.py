@@ -5,6 +5,7 @@ Falls back to keyword search if model not available.
 """
 
 import os
+from array import array
 # Suppress HuggingFace Hub warnings before any HF import
 # Model is cached locally — no network auth needed
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
@@ -14,11 +15,27 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")  # Use cache only, no network
 import logging
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 
-import numpy as np
 from typing import Optional
+
+try:
+    import numpy as np
+    NUMPY_AVAILABLE = True
+except Exception:
+    np = None
+    NUMPY_AVAILABLE = False
 
 _model = None
 _model_available: Optional[bool] = None
+
+
+def _float_array_from_bytes(vec_bytes: bytes):
+    vec = array("f")
+    vec.frombytes(vec_bytes)
+    return vec
+
+
+def _dot(a, b) -> float:
+    return sum(float(x) * float(y) for x, y in zip(a, b))
 
 
 def get_model():
@@ -56,33 +73,45 @@ def embed_text(text: str) -> Optional[bytes]:
     if model is None:
         return None
     vec = model.encode(text, normalize_embeddings=True)
-    return vec.astype(np.float32).tobytes()
+    if NUMPY_AVAILABLE:
+        return vec.astype(np.float32).tobytes()
+    return array("f", (float(x) for x in vec)).tobytes()
 
 
-def bytes_to_vec(vec_bytes: bytes) -> np.ndarray:
-    """Deserialize embedding bytes to float32 numpy array."""
-    return np.frombuffer(vec_bytes, dtype=np.float32)
+def bytes_to_vec(vec_bytes: bytes):
+    """Deserialize embedding bytes to float32 vector data."""
+    if NUMPY_AVAILABLE:
+        return np.frombuffer(vec_bytes, dtype=np.float32)
+    return _float_array_from_bytes(vec_bytes)
 
 
 def cosine_similarity(vec_bytes_a: bytes, vec_bytes_b: bytes) -> float:
     """Compute cosine similarity between two embedding byte vectors.
     Vectors are already L2-normalized, so dot product = cosine similarity."""
-    return float(np.dot(bytes_to_vec(vec_bytes_a), bytes_to_vec(vec_bytes_b)))
+    vec_a = bytes_to_vec(vec_bytes_a)
+    vec_b = bytes_to_vec(vec_bytes_b)
+    if NUMPY_AVAILABLE:
+        return float(np.dot(vec_a, vec_b))
+    return _dot(vec_a, vec_b)
 
 
 def batch_cosine_similarity(query_bytes: bytes,
-                            candidate_bytes_list: list[bytes]) -> np.ndarray:
+                            candidate_bytes_list: list[bytes]):
     """Compute cosine similarity between one query and many candidates.
     Uses a single BLAS matrix-vector multiply instead of N individual dot products.
     Returns ndarray of similarities (same length as candidate_bytes_list).
     Vectors must be L2-normalized (dot product = cosine similarity)."""
     if not candidate_bytes_list:
-        return np.array([], dtype=np.float32)
+        if NUMPY_AVAILABLE:
+            return np.array([], dtype=np.float32)
+        return []
     query = bytes_to_vec(query_bytes)
-    # Stack all candidate vectors into a (N, dim) matrix — single allocation
-    matrix = np.vstack([bytes_to_vec(b) for b in candidate_bytes_list])
-    # Single BLAS dgemv: (N, 384) @ (384,) → (N,)
-    return matrix @ query
+    if NUMPY_AVAILABLE:
+        # Stack all candidate vectors into a (N, dim) matrix — single allocation
+        matrix = np.vstack([bytes_to_vec(b) for b in candidate_bytes_list])
+        # Single BLAS dgemv: (N, 384) @ (384,) → (N,)
+        return matrix @ query
+    return [_dot(query, bytes_to_vec(candidate)) for candidate in candidate_bytes_list]
 
 
 def embedding_available() -> bool:

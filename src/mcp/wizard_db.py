@@ -14,6 +14,12 @@ import uuid
 from contextlib import contextmanager
 from typing import Optional
 
+import wizard_db_audit
+import wizard_db_graph
+import wizard_db_instances
+import wizard_db_tool_usage
+import wizard_db_working_memory
+
 DEFAULT_DB_PATH = os.environ.get("WIZARD_DB", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "wizard_state.db"
 ))
@@ -713,52 +719,34 @@ def create_instance(project_path: str, project_name: Optional[str] = None,
                     instance_id: Optional[str] = None,
                     db_path: str = None) -> str:
     """Create a new instance record. Returns instance ID."""
-    instance_id = (instance_id or "").strip() or str(uuid.uuid4())[:8]
-    if not project_name:
-        project_name = os.path.basename(project_path.rstrip("/\\"))
-    launch_command = (launch_command or "claude").strip() or "claude"
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        conn.execute(
-            "INSERT INTO instances (id, project_path, project_name, launch_command, state, created_at, last_checked) "
-            "VALUES (?, ?, ?, ?, 'starting', ?, ?)",
-            (instance_id, project_path, project_name, launch_command, now, now)
-        )
-    return instance_id
+    return wizard_db_instances.create_instance(
+        get_db,
+        project_path,
+        project_name=project_name,
+        launch_command=launch_command,
+        instance_id=instance_id,
+        db_path=db_path,
+    )
 
 
 def update_instance(instance_id: str, db_path: str = None, **kwargs):
     """Update instance fields."""
-    allowed = {"vscode_hwnd", "state", "current_task", "last_output", "last_checked", "launch_command", "project_name"}
-    updates = {k: v for k, v in kwargs.items() if k in allowed}
-    if not updates:
-        return
-    set_clause = ", ".join(f"{k} = ?" for k in updates)
-    values = list(updates.values()) + [instance_id]
-    with get_db(db_path) as conn:
-        conn.execute(f"UPDATE instances SET {set_clause} WHERE id = ?", values)
+    return wizard_db_instances.update_instance(get_db, instance_id, db_path=db_path, **kwargs)
 
 
 def get_instance(instance_id: str, db_path: str = None) -> Optional[dict]:
     """Get a single instance by ID."""
-    with get_db(db_path) as conn:
-        row = conn.execute("SELECT * FROM instances WHERE id = ?", (instance_id,)).fetchone()
-        return dict(row) if row else None
+    return wizard_db_instances.get_instance(get_db, instance_id, db_path=db_path)
 
 
 def list_instances(db_path: str = None) -> list[dict]:
     """List all non-stopped instances."""
-    with get_db(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM instances WHERE state != 'stopped' ORDER BY created_at DESC"
-        ).fetchall()
-        return [dict(r) for r in rows]
+    return wizard_db_instances.list_instances(get_db, db_path=db_path)
 
 
 def delete_instance(instance_id: str, db_path: str = None):
     """Remove an instance."""
-    with get_db(db_path) as conn:
-        conn.execute("DELETE FROM instances WHERE id = ?", (instance_id,))
+    return wizard_db_instances.delete_instance(get_db, instance_id, db_path=db_path)
 
 
 # ── MagicHat message operations ─────────────────────────────────────
@@ -767,37 +755,25 @@ def queue_magichat_message(direction: str, content: str, sender: str = "wizard",
                            target_instance_id: Optional[str] = None,
                            db_path: str = None) -> int:
     """Queue a message for MagicHat. Returns message ID."""
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        cursor = conn.execute(
-            "INSERT INTO magichat_messages (direction, content, target_instance_id, sender, timestamp) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (direction, content, target_instance_id, sender, now)
-        )
-        return cursor.lastrowid
+    return wizard_db_instances.queue_magichat_message(
+        get_db,
+        direction,
+        content,
+        sender=sender,
+        target_instance_id=target_instance_id,
+        db_path=db_path,
+    )
 
 
 def get_unread_messages(direction: str = "incoming",
                         db_path: str = None) -> list[dict]:
     """Get unread messages by direction."""
-    with get_db(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM magichat_messages WHERE direction = ? AND read = 0 ORDER BY timestamp ASC",
-            (direction,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+    return wizard_db_instances.get_unread_messages(get_db, direction=direction, db_path=db_path)
 
 
 def mark_messages_read(message_ids: list[int], db_path: str = None):
     """Mark messages as read."""
-    if not message_ids:
-        return
-    placeholders = ",".join("?" for _ in message_ids)
-    with get_db(db_path) as conn:
-        conn.execute(
-            f"UPDATE magichat_messages SET read = 1 WHERE id IN ({placeholders})",
-            message_ids
-        )
+    return wizard_db_instances.mark_messages_read(get_db, message_ids, db_path=db_path)
 
 
 # ── Task queue operations ────────────────────────────────────────────
@@ -805,41 +781,18 @@ def mark_messages_read(message_ids: list[int], db_path: str = None):
 def queue_task(instance_id: str, instruction: str,
                db_path: str = None) -> int:
     """Queue an instruction for an instance. Returns task ID."""
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        cursor = conn.execute(
-            "INSERT INTO instance_tasks (instance_id, instruction, status, created_at) "
-            "VALUES (?, ?, 'queued', ?)",
-            (instance_id, instruction, now)
-        )
-        return cursor.lastrowid
+    return wizard_db_instances.queue_task(get_db, instance_id, instruction, db_path=db_path)
 
 
 def get_queued_tasks(instance_id: Optional[str] = None,
                      db_path: str = None) -> list[dict]:
     """Get queued tasks, optionally filtered by instance."""
-    with get_db(db_path) as conn:
-        if instance_id:
-            rows = conn.execute(
-                "SELECT * FROM instance_tasks WHERE instance_id = ? AND status = 'queued' ORDER BY created_at ASC",
-                (instance_id,)
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM instance_tasks WHERE status = 'queued' ORDER BY created_at ASC"
-            ).fetchall()
-        return [dict(r) for r in rows]
+    return wizard_db_instances.get_queued_tasks(get_db, instance_id=instance_id, db_path=db_path)
 
 
 def update_task_status(task_id: int, status: str, db_path: str = None):
     """Update task status (queued/sent/completed)."""
-    updates = {"status": status}
-    if status == "completed":
-        updates["completed_at"] = int(time.time() * 1000)
-    set_clause = ", ".join(f"{k} = ?" for k in updates)
-    values = list(updates.values()) + [task_id]
-    with get_db(db_path) as conn:
-        conn.execute(f"UPDATE instance_tasks SET {set_clause} WHERE id = ?", values)
+    return wizard_db_instances.update_task_status(get_db, task_id, status, db_path=db_path)
 
 
 # ── Progress snapshots ───────────────────────────────────────────────
@@ -847,42 +800,29 @@ def update_task_status(task_id: int, status: str, db_path: str = None):
 def save_snapshot(instance_id: str, terminal_text: str, state: str,
                   db_path: str = None):
     """Save a progress snapshot (OCR capture)."""
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        conn.execute(
-            "INSERT INTO progress_snapshots (instance_id, terminal_text, state, timestamp) "
-            "VALUES (?, ?, ?, ?)",
-            (instance_id, terminal_text, state, now)
-        )
-        # Keep only last 50 snapshots per instance
-        conn.execute(
-            "DELETE FROM progress_snapshots WHERE instance_id = ? AND id NOT IN "
-            "(SELECT id FROM progress_snapshots WHERE instance_id = ? ORDER BY timestamp DESC LIMIT 50)",
-            (instance_id, instance_id)
-        )
+    return wizard_db_instances.save_snapshot(
+        get_db,
+        instance_id,
+        terminal_text,
+        state,
+        db_path=db_path,
+    )
 
 
 def get_latest_snapshot(instance_id: str, db_path: str = None) -> Optional[dict]:
     """Get most recent snapshot for an instance."""
-    with get_db(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM progress_snapshots WHERE instance_id = ? ORDER BY timestamp DESC LIMIT 1",
-            (instance_id,)
-        ).fetchone()
-        return dict(row) if row else None
+    return wizard_db_instances.get_latest_snapshot(get_db, instance_id, db_path=db_path)
 
 
 def list_recent_snapshots(instance_id: str, limit: int = 5,
                           db_path: str = None) -> list[dict]:
     """Get recent snapshots for an instance, newest first."""
-    safe_limit = max(1, int(limit))
-    with get_db(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM progress_snapshots WHERE instance_id = ? "
-            "ORDER BY timestamp DESC LIMIT ?",
-            (instance_id, safe_limit)
-        ).fetchall()
-        return [dict(r) for r in rows]
+    return wizard_db_instances.list_recent_snapshots(
+        get_db,
+        instance_id,
+        limit=limit,
+        db_path=db_path,
+    )
 
 
 # ── Structured memory operations ─────────────────────────────────────
@@ -2047,210 +1987,18 @@ def link_memories(id1: int, id2: int, relationship: str,
 
 def memory_stats(db_path: str = None) -> dict:
     """Get overview of memory by type, category, and freshness."""
-    with get_db(db_path) as conn:
-        by_type = conn.execute(
-            "SELECT memory_type, COUNT(*) as count FROM structured_memory GROUP BY memory_type"
-        ).fetchall()
-        by_category = conn.execute(
-            "SELECT category, COUNT(*) as count FROM structured_memory "
-            "WHERE category IS NOT NULL GROUP BY category"
-        ).fetchall()
-        total = conn.execute("SELECT COUNT(*) as count FROM structured_memory").fetchone()
-
-        now = int(time.time() * 1000)
-        day_ms = 86400000
-        fresh = conn.execute(
-            "SELECT COUNT(*) as count FROM structured_memory WHERE last_accessed > ?",
-            (now - 7 * day_ms,)
-        ).fetchone()
-        stale = conn.execute(
-            "SELECT COUNT(*) as count FROM structured_memory WHERE last_accessed < ?",
-            (now - 30 * day_ms,)
-        ).fetchone()
-
-        return {
-            "total": total["count"],
-            "by_type": {r["memory_type"]: r["count"] for r in by_type},
-            "by_category": {r["category"]: r["count"] for r in by_category},
-            "fresh_7d": fresh["count"],
-            "stale_30d": stale["count"]
-        }
+    return wizard_db_audit.memory_stats(get_db, db_path=db_path)
 
 
 def memory_audit(sample_size: int = 5, check_paths: bool = True,
                  db_path: str = None) -> dict:
-    """T3.3 — scan the corpus for memory-health issues.
-
-    Returns per-issue buckets with ``count`` and up to ``sample_size``
-    representative memory_ids. This is a read-only probe — nothing is
-    modified; the caller decides which issues to remediate via
-    delete_memory / memory_revise / add_defeater.
-
-    Issues surfaced (each is cheap — O(n) over structured_memory +
-    memory_edges):
-
-    - empty_or_trivial: content length < 20 chars
-    - duplicate_titles: groups of 2+ memories with identical titles
-    - disproven_without_defeater: epistemic_status='disproven' but no
-      rebutting/undercutting edges exist pointing to the memory
-    - orphan_memories: zero edges in either direction
-    - unvalidated_old: created > 60 days ago AND last_validated IS NULL
-    - stale_file_references: content mentions an absolute file path that
-      no longer exists on disk (sampled; path check gated by check_paths)
-    """
-    import os as _os
-    import re as _re
-    now = int(time.time() * 1000)
-    day_ms = 86400000
-    with get_db(db_path) as conn:
-        total = conn.execute(
-            "SELECT COUNT(*) AS c FROM structured_memory"
-        ).fetchone()["c"]
-
-        # empty_or_trivial
-        trivial = conn.execute(
-            "SELECT id FROM structured_memory WHERE length(COALESCE(content,'')) < 20 "
-            "ORDER BY id LIMIT ?",
-            (sample_size,),
-        ).fetchall()
-        trivial_count = conn.execute(
-            "SELECT COUNT(*) AS c FROM structured_memory "
-            "WHERE length(COALESCE(content,'')) < 20"
-        ).fetchone()["c"]
-
-        # duplicate_titles — group by title HAVING count > 1
-        dup_rows = conn.execute(
-            "SELECT title, COUNT(*) AS c FROM structured_memory "
-            "GROUP BY title HAVING COUNT(*) > 1 ORDER BY c DESC LIMIT ?",
-            (sample_size,),
-        ).fetchall()
-        dup_groups = [{"title": r["title"], "count": r["c"]} for r in dup_rows]
-        dup_total = conn.execute(
-            "SELECT COUNT(*) AS c FROM (SELECT title FROM structured_memory "
-            "GROUP BY title HAVING COUNT(*) > 1)"
-        ).fetchone()["c"]
-
-        # disproven_without_defeater — 'disproven' rows that have NO edge
-        # of type rebutting_defeater / undercutting_defeater pointing at them.
-        disproven = conn.execute(
-            "SELECT sm.id FROM structured_memory sm "
-            "WHERE sm.epistemic_status = 'disproven' "
-            "  AND NOT EXISTS ("
-            "    SELECT 1 FROM memory_edges e "
-            "    WHERE e.target_id = sm.id AND e.relationship IN "
-            "          ('rebutting_defeater', 'undercutting_defeater')"
-            "  ) "
-            "ORDER BY sm.id LIMIT ?",
-            (sample_size,),
-        ).fetchall()
-        disproven_count = conn.execute(
-            "SELECT COUNT(*) AS c FROM structured_memory sm "
-            "WHERE sm.epistemic_status = 'disproven' "
-            "  AND NOT EXISTS ("
-            "    SELECT 1 FROM memory_edges e "
-            "    WHERE e.target_id = sm.id AND e.relationship IN "
-            "          ('rebutting_defeater', 'undercutting_defeater')"
-            "  )"
-        ).fetchone()["c"]
-
-        # orphan_memories — zero edges in either direction
-        orphans = conn.execute(
-            "SELECT sm.id FROM structured_memory sm "
-            "WHERE NOT EXISTS (SELECT 1 FROM memory_edges e WHERE e.source_id = sm.id) "
-            "  AND NOT EXISTS (SELECT 1 FROM memory_edges e WHERE e.target_id = sm.id) "
-            "ORDER BY sm.id LIMIT ?",
-            (sample_size,),
-        ).fetchall()
-        orphan_count = conn.execute(
-            "SELECT COUNT(*) AS c FROM structured_memory sm "
-            "WHERE NOT EXISTS (SELECT 1 FROM memory_edges e WHERE e.source_id = sm.id) "
-            "  AND NOT EXISTS (SELECT 1 FROM memory_edges e WHERE e.target_id = sm.id)"
-        ).fetchone()["c"]
-
-        # unvalidated_old — older than 60 days with no last_validated
-        cutoff = now - 60 * day_ms
-        unvalidated = conn.execute(
-            "SELECT id FROM structured_memory "
-            "WHERE last_validated IS NULL AND created_at < ? "
-            "ORDER BY id LIMIT ?",
-            (cutoff, sample_size),
-        ).fetchall()
-        unvalidated_count = conn.execute(
-            "SELECT COUNT(*) AS c FROM structured_memory "
-            "WHERE last_validated IS NULL AND created_at < ?",
-            (cutoff,),
-        ).fetchone()["c"]
-
-        # stale_file_references — optional, sampled to avoid N disk stats.
-        # Scan up to 200 memories that mention absolute paths; report the
-        # first `sample_size` whose paths are missing on disk.
-        stale_refs: list[dict] = []
-        stale_ref_count = 0
-        if check_paths:
-            # Match Windows absolute paths (C:/..., C:\...) and Unix absolute paths (/foo/bar).
-            # Intentionally conservative — we do not want to flag `~/foo`, `./foo`, or
-            # relative refs, since those are evaluated against unpredictable cwds.
-            path_re = _re.compile(
-                r'(?:[A-Za-z]:[\\/][^\s\'"<>()`]+|/[^\s\'"<>()`]{2,})'
-            )
-            scanned = 0
-            candidates = conn.execute(
-                "SELECT id, content FROM structured_memory "
-                "WHERE content LIKE '%:\\%' OR content LIKE '%:/%' OR content LIKE '/%' "
-                "ORDER BY id DESC LIMIT 200"
-            ).fetchall()
-            for row in candidates:
-                scanned += 1
-                text = row["content"] or ""
-                for m in path_re.findall(text):
-                    # Strip common trailing punctuation that path_re may grab
-                    p = m.rstrip(".,;:!?")
-                    if len(p) < 3:
-                        continue
-                    try:
-                        if _os.path.isabs(p) and not _os.path.exists(p):
-                            stale_ref_count += 1
-                            if len(stale_refs) < sample_size:
-                                stale_refs.append(
-                                    {"id": row["id"], "missing_path": p}
-                                )
-                            break  # Only report one missing path per memory
-                    except (OSError, ValueError):
-                        # Windows path handling can raise ValueError on malformed input;
-                        # treat as "can't verify, skip" rather than as a stale reference.
-                        continue
-
-        return {
-            "total_memories": total,
-            "issues": {
-                "empty_or_trivial": {
-                    "count": trivial_count,
-                    "samples": [r["id"] for r in trivial],
-                },
-                "duplicate_titles": {
-                    "count": dup_total,
-                    "samples": dup_groups,
-                },
-                "disproven_without_defeater": {
-                    "count": disproven_count,
-                    "samples": [r["id"] for r in disproven],
-                },
-                "orphan_memories": {
-                    "count": orphan_count,
-                    "samples": [r["id"] for r in orphans],
-                },
-                "unvalidated_old": {
-                    "count": unvalidated_count,
-                    "samples": [r["id"] for r in unvalidated],
-                    "threshold_days": 60,
-                },
-                "stale_file_references": {
-                    "count": stale_ref_count,
-                    "samples": stale_refs,
-                    "checked": check_paths,
-                },
-            },
-        }
+    """T3.3 — scan the corpus for memory-health issues."""
+    return wizard_db_audit.memory_audit(
+        get_db,
+        sample_size=sample_size,
+        check_paths=check_paths,
+        db_path=db_path,
+    )
 
 
 def delete_memory(memory_id: int, db_path: str = None):
@@ -2263,42 +2011,12 @@ def traverse_knowledge_graph(start_id: int, depth: int = 2,
                              db_path: str = None) -> dict:
     """Traverse the knowledge graph from a starting memory node.
     Returns connected memories up to the given depth."""
-    visited = set()
-    result = {"nodes": [], "edges": []}
-
-    def _traverse(mem_id: int, current_depth: int):
-        if mem_id in visited or current_depth > depth:
-            return
-        visited.add(mem_id)
-
-        with get_db(db_path) as conn:
-            row = conn.execute(
-                "SELECT * FROM structured_memory WHERE id = ?", (mem_id,)
-            ).fetchone()
-            if not row:
-                return
-            mem = dict(row)
-            result["nodes"].append({
-                "id": mem["id"],
-                "title": mem["title"],
-                "type": mem["memory_type"],
-                "category": mem["category"],
-                "project": mem["project_scope"]
-            })
-
-            # Follow links
-            if mem.get("related_ids"):
-                links = json.loads(mem["related_ids"])
-                for link in links:
-                    result["edges"].append({
-                        "from": mem_id,
-                        "to": link["id"],
-                        "relationship": link["relationship"]
-                    })
-                    _traverse(link["id"], current_depth + 1)
-
-    _traverse(start_id, 0)
-    return result
+    return wizard_db_graph.traverse_knowledge_graph(
+        get_db,
+        start_id,
+        depth=depth,
+        db_path=db_path,
+    )
 
 
 def find_duplicate_memory(title: str, content: str, memory_type: str = None,
@@ -2422,56 +2140,39 @@ def cross_project_search(query: str, max_results: int = 10,
 def add_edge(source_id: int, target_id: int, relationship: str,
              weight: float = 1.0, db_path: str = None) -> bool:
     """Add a directed edge between two memories. Returns True if created, False if exists."""
-    if source_id == target_id:
-        return False
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        try:
-            conn.execute(
-                "INSERT INTO memory_edges (source_id, target_id, relationship, weight, created_at, last_activated) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (source_id, target_id, relationship, weight, now, now)
-            )
-            return True
-        except sqlite3.IntegrityError:
-            # Edge already exists — update weight instead
-            conn.execute(
-                "UPDATE memory_edges SET weight = MAX(weight, ?), last_activated = ? "
-                "WHERE source_id = ? AND target_id = ? AND relationship = ?",
-                (weight, now, source_id, target_id, relationship)
-            )
-            return False
+    return wizard_db_graph.add_edge(
+        get_db,
+        source_id,
+        target_id,
+        relationship,
+        weight=weight,
+        db_path=db_path,
+    )
 
 
 def add_bidirectional_edge(id1: int, id2: int, relationship: str,
                            weight: float = 1.0, db_path: str = None):
     """Add edges in both directions (symmetric relationship)."""
-    add_edge(id1, id2, relationship, weight, db_path)
-    add_edge(id2, id1, relationship, weight, db_path)
+    return wizard_db_graph.add_bidirectional_edge(
+        get_db,
+        id1,
+        id2,
+        relationship,
+        weight=weight,
+        db_path=db_path,
+    )
 
 
 def get_neighbors(memory_id: int, direction: str = "both",
                   min_weight: float = 0.0, db_path: str = None) -> list[dict]:
     """Get connected memories. direction: 'outgoing', 'incoming', or 'both'."""
-    with get_db(db_path) as conn:
-        results = []
-        if direction in ("outgoing", "both"):
-            rows = conn.execute(
-                "SELECT e.*, m.title, m.memory_type, m.category, m.confidence "
-                "FROM memory_edges e JOIN structured_memory m ON e.target_id = m.id "
-                "WHERE e.source_id = ? AND e.weight >= ? ORDER BY e.weight DESC",
-                (memory_id, min_weight)
-            ).fetchall()
-            results.extend([{**dict(r), "direction": "outgoing"} for r in rows])
-        if direction in ("incoming", "both"):
-            rows = conn.execute(
-                "SELECT e.*, m.title, m.memory_type, m.category, m.confidence "
-                "FROM memory_edges e JOIN structured_memory m ON e.source_id = m.id "
-                "WHERE e.target_id = ? AND e.weight >= ? ORDER BY e.weight DESC",
-                (memory_id, min_weight)
-            ).fetchall()
-            results.extend([{**dict(r), "direction": "incoming"} for r in rows])
-        return results
+    return wizard_db_graph.get_neighbors(
+        get_db,
+        memory_id,
+        direction=direction,
+        min_weight=min_weight,
+        db_path=db_path,
+    )
 
 
 def spreading_activation(start_ids: list[int], initial_activation: float = 1.0,
@@ -2483,70 +2184,15 @@ def spreading_activation(start_ids: list[int], initial_activation: float = 1.0,
     Returns memories sorted by activation strength.
 
     Optimized: prefetches adjacency list in 1 query (not N+1), uses deque for O(1) popleft."""
-    from collections import deque, defaultdict
-
-    if not start_ids:
-        return []
-
-    activations = {}  # memory_id -> activation level
-    to_process = deque()
-
-    # Seed initial nodes
-    for mid in start_ids:
-        activations[mid] = initial_activation
-        to_process.append((mid, initial_activation))
-
-    with get_db(db_path) as conn:
-        # Prefetch ALL edges into in-memory adjacency list (1 query, not N)
-        # We fetch edges where either endpoint is in our start set, plus 1-hop neighbors.
-        # For max_nodes=20 this is at most a few hundred edges — trivial for SQLite.
-        all_edges = conn.execute(
-            "SELECT source_id, target_id, weight FROM memory_edges "
-            "WHERE weight >= ?",
-            (min_activation,)
-        ).fetchall()
-
-        adj = defaultdict(list)  # node -> [(neighbor, weight), ...]
-        for e in all_edges:
-            adj[e["source_id"]].append((e["target_id"], e["weight"] or 1.0))
-            adj[e["target_id"]].append((e["source_id"], e["weight"] or 1.0))
-
-        # Spread activation (BFS with decay) — pure in-memory, zero DB queries
-        visited_edges = set()
-        while to_process and len(activations) < max_nodes:
-            current_id, current_activation = to_process.popleft()  # O(1) vs list.pop(0) O(n)
-            if current_activation < min_activation:
-                continue
-            for target, weight in adj.get(current_id, []):
-                edge_key = (current_id, target)
-                if edge_key in visited_edges:
-                    continue
-                visited_edges.add(edge_key)
-                spread = current_activation * decay_factor * weight
-                if spread < min_activation:
-                    continue
-                if target in activations:
-                    activations[target] = max(activations[target], spread)
-                else:
-                    activations[target] = spread
-                    to_process.append((target, spread))
-
-        # Fetch full memory data for activated nodes (1 query)
-        if not activations:
-            return []
-        placeholders = ",".join("?" for _ in activations)
-        rows = conn.execute(
-            f"SELECT * FROM structured_memory WHERE id IN ({placeholders})",
-            list(activations.keys())
-        ).fetchall()
-        results = []
-        for row in rows:
-            m = dict(row)
-            m.pop("embedding", None)
-            m["_activation"] = round(activations[m["id"]], 4)
-            results.append(m)
-        results.sort(key=lambda m: m["_activation"], reverse=True)
-        return results
+    return wizard_db_graph.spreading_activation(
+        get_db,
+        start_ids,
+        initial_activation=initial_activation,
+        decay_factor=decay_factor,
+        min_activation=min_activation,
+        max_nodes=max_nodes,
+        db_path=db_path,
+    )
 
 
 def hebbian_strengthen(memory_ids: list[int], session_id: str = None,
@@ -2557,55 +2203,19 @@ def hebbian_strengthen(memory_ids: list[int], session_id: str = None,
 
     Optimized: batch upsert via INSERT ... ON CONFLICT instead of O(n^2) individual queries.
     Uses UNIQUE(source_id, target_id, relationship) constraint on memory_edges."""
-    if len(memory_ids) < 2:
-        return 0
-    now = int(time.time() * 1000)
-
-    # Build all pairs (bidirectional)
-    pairs = []
-    for i in range(len(memory_ids)):
-        for j in range(i + 1, len(memory_ids)):
-            id1, id2 = memory_ids[i], memory_ids[j]
-            if id1 != id2:
-                pairs.append((id1, id2))
-                pairs.append((id2, id1))
-
-    if not pairs:
-        return 0
-
-    with get_db(db_path) as conn:
-        # Single executemany with ON CONFLICT — 1 round-trip instead of O(n^2)
-        conn.executemany(
-            "INSERT INTO memory_edges "
-            "(source_id, target_id, relationship, weight, created_at, last_activated, co_activation_count) "
-            "VALUES (?, ?, 'co_activated', ?, ?, ?, 1) "
-            "ON CONFLICT(source_id, target_id, relationship) DO UPDATE SET "
-            "weight = MIN(weight + ?, 5.0), "
-            "co_activation_count = co_activation_count + 1, "
-            "last_activated = ?",
-            [(s, t, strengthen_amount, now, now, strengthen_amount, now) for s, t in pairs]
-        )
-    return len(pairs)
+    return wizard_db_graph.hebbian_strengthen(
+        get_db,
+        memory_ids,
+        session_id=session_id,
+        strengthen_amount=strengthen_amount,
+        db_path=db_path,
+    )
 
 
 def memory_centrality(top_n: int = 10, db_path: str = None) -> list[dict]:
     """Find the most connected memories (highest degree centrality).
     These are the 'hub' memories that connect many concepts."""
-    with get_db(db_path) as conn:
-        rows = conn.execute(
-            "SELECT m.id, m.title, m.memory_type, m.category, m.confidence, "
-            "COUNT(DISTINCT e1.id) + COUNT(DISTINCT e2.id) as degree, "
-            "COALESCE(SUM(e1.weight), 0) + COALESCE(SUM(e2.weight), 0) as total_weight "
-            "FROM structured_memory m "
-            "LEFT JOIN memory_edges e1 ON m.id = e1.source_id "
-            "LEFT JOIN memory_edges e2 ON m.id = e2.target_id "
-            "GROUP BY m.id "
-            "HAVING degree > 0 "
-            "ORDER BY total_weight DESC "
-            "LIMIT ?",
-            (top_n,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+    return wizard_db_graph.memory_centrality(get_db, top_n=top_n, db_path=db_path)
 
 
 # ── Relation-schema induction: auto-create reusable schemas during consolidation ──
@@ -2917,33 +2527,14 @@ def sync_memory_index(index_path: str = None, db_path: str = None) -> dict:
 def wm_load(session_id: str, memory_id: int = None, content: str = None,
             relevance: float = 1.0, db_path: str = None) -> int:
     """Load an item into working memory. Enforces ~7 item limit."""
-    now = int(time.time() * 1000)
-    if not content and memory_id:
-        with get_db(db_path) as conn:
-            row = conn.execute(
-                "SELECT title, content FROM structured_memory WHERE id = ?",
-                (memory_id,)
-            ).fetchone()
-            if row:
-                content = f"{row['title']}: {row['content'][:300]}"
-    if not content:
-        return -1
-
-    with get_db(db_path) as conn:
-        cursor = conn.execute(
-            "INSERT INTO working_memory (session_id, memory_id, content, relevance, added_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (session_id, memory_id, content, relevance, now)
-        )
-        wm_id = cursor.lastrowid
-        # Enforce ~7 item limit (evict least relevant)
-        conn.execute(
-            "DELETE FROM working_memory WHERE session_id = ? AND id NOT IN "
-            "(SELECT id FROM working_memory WHERE session_id = ? "
-            "ORDER BY relevance DESC, added_at DESC LIMIT 7)",
-            (session_id, session_id)
-        )
-        return wm_id
+    return wizard_db_working_memory.wm_load(
+        get_db,
+        session_id,
+        memory_id=memory_id,
+        content=content,
+        relevance=relevance,
+        db_path=db_path,
+    )
 
 
 def wm_set(session_id: str, key: str, value: str,
@@ -2955,64 +2546,39 @@ def wm_set(session_id: str, key: str, value: str,
     Unlike wm_load, wm_set entries don't count against the 7-item eviction
     limit because they serve as infrastructure flags (idempotency, etc.).
     """
-    import json as _json
-    now = int(time.time() * 1000)
-    content_json = _json.dumps({"key": key, "value": value})
-    key_pattern = f'"key": "{key}"'
-
-    with get_db(db_path) as conn:
-        # Check for existing entry with same key
-        existing = conn.execute(
-            "SELECT id FROM working_memory "
-            "WHERE session_id = ? AND content LIKE ?",
-            (session_id, f'%{key_pattern}%')
-        ).fetchone()
-
-        if existing:
-            conn.execute(
-                "UPDATE working_memory SET content = ?, relevance = ?, added_at = ? "
-                "WHERE id = ?",
-                (content_json, relevance, now, existing["id"])
-            )
-            return existing["id"]
-        else:
-            cursor = conn.execute(
-                "INSERT INTO working_memory (session_id, memory_id, content, relevance, added_at) "
-                "VALUES (?, NULL, ?, ?, ?)",
-                (session_id, content_json, relevance, now)
-            )
-            return cursor.lastrowid
+    return wizard_db_working_memory.wm_set(
+        get_db,
+        session_id,
+        key,
+        value,
+        relevance=relevance,
+        db_path=db_path,
+    )
 
 
 def wm_get(session_id: str, db_path: str = None) -> list[dict]:
     """Get current working memory contents for a session."""
-    with get_db(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM working_memory WHERE session_id = ? "
-            "ORDER BY relevance DESC, added_at DESC",
-            (session_id,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+    return wizard_db_working_memory.wm_get(get_db, session_id, db_path=db_path)
 
 
 def wm_clear(session_id: str, db_path: str = None):
     """Clear working memory for a session."""
-    with get_db(db_path) as conn:
-        conn.execute("DELETE FROM working_memory WHERE session_id = ?",
-                     (session_id,))
+    return wizard_db_working_memory.wm_clear(get_db, session_id, db_path=db_path)
 
 
 def wm_clear_all(db_path: str = None):
     """Clear all working memory entries (e.g., at session start)."""
-    with get_db(db_path) as conn:
-        conn.execute("DELETE FROM working_memory")
+    return wizard_db_working_memory.wm_clear_all(get_db, db_path=db_path)
 
 
 def wm_update_relevance(wm_id: int, relevance: float, db_path: str = None):
     """Update relevance of a working memory item."""
-    with get_db(db_path) as conn:
-        conn.execute("UPDATE working_memory SET relevance = ? WHERE id = ?",
-                     (relevance, wm_id))
+    return wizard_db_working_memory.wm_update_relevance(
+        get_db,
+        wm_id,
+        relevance,
+        db_path=db_path,
+    )
 
 
 # ── Prolog fact store operations ────────────────────────────────────
@@ -3062,41 +2628,13 @@ def traverse_graph(start_id: int, depth: int = 2,
                    min_weight: float = 0.0, db_path: str = None) -> dict:
     """Traverse the memory graph using the edges table.
     More efficient and feature-rich than the old related_ids JSON traversal."""
-    visited = set()
-    result = {"nodes": [], "edges": []}
-
-    def _traverse(mem_id: int, current_depth: int):
-        if mem_id in visited or current_depth > depth:
-            return
-        visited.add(mem_id)
-
-        with get_db(db_path) as conn:
-            row = conn.execute(
-                "SELECT * FROM structured_memory WHERE id = ?", (mem_id,)
-            ).fetchone()
-            if not row:
-                return
-            mem = dict(row)
-            result["nodes"].append({
-                "id": mem["id"], "title": mem["title"],
-                "type": mem["memory_type"], "category": mem["category"],
-                "confidence": mem["confidence"], "project": mem["project_scope"]
-            })
-            # Follow edges (both directions)
-            edges = conn.execute(
-                "SELECT * FROM memory_edges WHERE source_id = ? AND weight >= ?",
-                (mem_id, min_weight)
-            ).fetchall()
-            for e in edges:
-                result["edges"].append({
-                    "from": e["source_id"], "to": e["target_id"],
-                    "relationship": e["relationship"],
-                    "weight": e["weight"]
-                })
-                _traverse(e["target_id"], current_depth + 1)
-
-    _traverse(start_id, 0)
-    return result
+    return wizard_db_graph.traverse_graph(
+        get_db,
+        start_id,
+        depth=depth,
+        min_weight=min_weight,
+        db_path=db_path,
+    )
 
 
 # ── Enhanced memory stats with graph metrics ─────────────────────────
@@ -4511,37 +4049,21 @@ def compute_grounded_extension(db_path: str = None) -> dict:
 
 def _ensure_tool_usage_table(db_path: str = None):
     """Create tool_usage_log table if it doesn't exist."""
-    with get_db(db_path) as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS tool_usage_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                tool_name TEXT NOT NULL,
-                context_type TEXT DEFAULT 'general',
-                success INTEGER DEFAULT 1,
-                prev_tool TEXT,
-                timestamp INTEGER NOT NULL
-            )
-        """)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tool_usage_tool "
-            "ON tool_usage_log(tool_name)")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tool_usage_prev "
-            "ON tool_usage_log(prev_tool)")
+    return wizard_db_tool_usage.ensure_tool_usage_table(get_db, db_path)
 
 
 def log_tool_usage(tool_name: str, context_type: str = "general",
                    success: bool = True, prev_tool: str = None,
                    db_path: str = None):
     """Record a tool invocation for transition graph learning."""
-    _ensure_tool_usage_table(db_path)
-    now = int(time.time() * 1000)
-    with get_db(db_path) as conn:
-        conn.execute(
-            "INSERT INTO tool_usage_log (tool_name, context_type, success, prev_tool, timestamp) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (tool_name, context_type, 1 if success else 0, prev_tool, now)
-        )
+    return wizard_db_tool_usage.log_tool_usage(
+        get_db,
+        tool_name=tool_name,
+        context_type=context_type,
+        success=success,
+        prev_tool=prev_tool,
+        db_path=db_path,
+    )
 
 
 def get_tool_transitions(last_tool: str = None, context_type: str = None,
@@ -4549,60 +4071,18 @@ def get_tool_transitions(last_tool: str = None, context_type: str = None,
     """Get tool transition probabilities from usage history.
     If last_tool given, returns tools that typically follow it.
     Returns sorted by transition probability."""
-    _ensure_tool_usage_table(db_path)
-    with get_db(db_path) as conn:
-        conditions = []
-        params = []
-
-        if last_tool:
-            conditions.append("prev_tool = ?")
-            params.append(last_tool)
-        if context_type:
-            conditions.append("context_type = ?")
-            params.append(context_type)
-
-        where = "WHERE " + " AND ".join(conditions) if conditions else ""
-
-        rows = conn.execute(
-            f"SELECT tool_name, COUNT(*) as count, "
-            f"AVG(success) as success_rate "
-            f"FROM tool_usage_log {where} "
-            f"GROUP BY tool_name HAVING count >= ? "
-            f"ORDER BY count DESC",
-            params + [min_count]
-        ).fetchall()
-
-        total = sum(r["count"] for r in rows)
-        results = []
-        for r in rows:
-            results.append({
-                "tool": r["tool_name"],
-                "count": r["count"],
-                "probability": round(r["count"] / total, 3) if total > 0 else 0,
-                "success_rate": round(r["success_rate"], 3),
-            })
-        return results
+    return wizard_db_tool_usage.get_tool_transitions(
+        get_db,
+        last_tool=last_tool,
+        context_type=context_type,
+        min_count=min_count,
+        db_path=db_path,
+    )
 
 
 def get_tool_usage_stats(db_path: str = None) -> dict:
     """Get overall tool usage statistics and top transitions."""
-    _ensure_tool_usage_table(db_path)
-    with get_db(db_path) as conn:
-        total = conn.execute("SELECT COUNT(*) as c FROM tool_usage_log").fetchone()["c"]
-        top_tools = conn.execute(
-            "SELECT tool_name, COUNT(*) as count, AVG(success) as success_rate "
-            "FROM tool_usage_log GROUP BY tool_name ORDER BY count DESC LIMIT 20"
-        ).fetchall()
-        top_transitions = conn.execute(
-            "SELECT prev_tool, tool_name, COUNT(*) as count "
-            "FROM tool_usage_log WHERE prev_tool IS NOT NULL "
-            "GROUP BY prev_tool, tool_name ORDER BY count DESC LIMIT 20"
-        ).fetchall()
-        return {
-            "total_invocations": total,
-            "top_tools": [dict(r) for r in top_tools],
-            "top_transitions": [dict(r) for r in top_transitions],
-        }
+    return wizard_db_tool_usage.get_tool_usage_stats(get_db, db_path=db_path)
 
 
 # ── Self-Healing Tool Routing ─────────────────────────────────────────
@@ -4614,60 +4094,12 @@ def get_alternative_tools(failed_tool: str, context_type: str = None,
     find next best tool. Based on arXiv 2603.01548 pattern.
 
     Returns tools sorted by expected success (probability * success_rate)."""
-    _ensure_tool_usage_table(db_path)
-    with get_db(db_path) as conn:
-        # Find what tools are typically used in the same context
-        conditions = ["tool_name != ?"]
-        params = [failed_tool]
-        if context_type:
-            conditions.append("context_type = ?")
-            params.append(context_type)
-
-        where = "WHERE " + " AND ".join(conditions)
-        rows = conn.execute(
-            f"SELECT tool_name, COUNT(*) as count, AVG(success) as success_rate "
-            f"FROM tool_usage_log {where} "
-            f"GROUP BY tool_name HAVING count >= 2 "
-            f"ORDER BY (COUNT(*) * AVG(success)) DESC LIMIT 5",
-            params
-        ).fetchall()
-
-        # Also check what tools follow the same predecessor as the failed tool
-        pred_rows = conn.execute(
-            "SELECT DISTINCT prev_tool FROM tool_usage_log WHERE tool_name = ? AND prev_tool IS NOT NULL",
-            (failed_tool,)
-        ).fetchall()
-        predecessors = [r["prev_tool"] for r in pred_rows]
-
-        alt_from_pred = []
-        for pred in predecessors[:3]:
-            alt_rows = conn.execute(
-                "SELECT tool_name, COUNT(*) as count, AVG(success) as success_rate "
-                "FROM tool_usage_log WHERE prev_tool = ? AND tool_name != ? "
-                "GROUP BY tool_name HAVING count >= 1 "
-                "ORDER BY (COUNT(*) * AVG(success)) DESC LIMIT 3",
-                (pred, failed_tool)
-            ).fetchall()
-            alt_from_pred.extend([dict(r) for r in alt_rows])
-
-        results = []
-        seen = set()
-        for r in list(rows) + alt_from_pred:
-            name = r["tool_name"] if isinstance(r, dict) else r[0]
-            if name in seen:
-                continue
-            seen.add(name)
-            count = r["count"] if isinstance(r, dict) else r[1]
-            sr = r["success_rate"] if isinstance(r, dict) else r[2]
-            results.append({
-                "tool": name,
-                "count": count,
-                "success_rate": round(float(sr), 3),
-                "expected_value": round(float(count) * float(sr), 2),
-            })
-
-        results.sort(key=lambda x: x["expected_value"], reverse=True)
-        return results[:5]
+    return wizard_db_tool_usage.get_alternative_tools(
+        get_db,
+        failed_tool=failed_tool,
+        context_type=context_type,
+        db_path=db_path,
+    )
 
 
 # ── Cross-Instance Memory Sharing ──────────────────────────────────────

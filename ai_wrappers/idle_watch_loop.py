@@ -19,6 +19,7 @@ real CLI can plug in DAB-backed callables.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -684,6 +685,43 @@ def codex_config_path() -> Path:
     return _codex_home() / "config.toml"
 
 
+def codex_history_path() -> Path:
+    return _codex_home() / "history.jsonl"
+
+
+def detect_active_codex_session_id(*, history_path: Optional[Path] = None) -> str:
+    for env_name in (
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "WIZARD_ACTIVE_CODEX_SESSION_ID",
+        "WIZARD_CODEX_SESSION_ID",
+    ):
+        value = str(os.environ.get(env_name) or "").strip()
+        if value:
+            return value
+
+    path = history_path or codex_history_path()
+    if not path.is_file():
+        return ""
+    last_id = ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    payload = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                session_id = str(payload.get("session_id") or "").strip()
+                if session_id:
+                    last_id = session_id
+    except OSError:
+        return ""
+    return last_id
+
+
 def _normalize_windows_project_key(path: str) -> str:
     normalized = os.path.abspath(path).replace("/", "\\")
     if os.name == "nt" and not normalized.startswith("\\\\?\\"):
@@ -995,8 +1033,9 @@ def run_wrapper_loop(
     ``--hwnd``, ``--mode``, or ``--help``.
     """
     normalized_loop_args = list(loop_args)
+    normalized_child_args = list(child_args)
     if loop_wants_direct_cli(normalized_loop_args):
-        if child_args:
+        if normalized_child_args:
             print(
                 "loop child commands cannot be combined with explicit attach/help args",
                 file=sys.stderr,
@@ -1004,10 +1043,20 @@ def run_wrapper_loop(
             return 2
         return run_cli(normalized_loop_args)
 
+    if normalized_child_args == ["resume"]:
+        active_session_id = detect_active_codex_session_id()
+        if not active_session_id:
+            print(
+                "could not determine the active Codex session id for `codex loop resume`; pass an explicit session id",
+                file=sys.stderr,
+            )
+            return 2
+        normalized_child_args = ["resume", active_session_id]
+
     ensure_project_trust(os.getcwd())
 
     session = _launch_pwsh_for_loop(
-        child_args,
+        normalized_child_args,
         env=env,
         command_name=command_name,
         popen_factory=popen_factory,
