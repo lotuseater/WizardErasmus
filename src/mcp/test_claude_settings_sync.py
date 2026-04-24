@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import claude_settings_sync as sync
+
+
+def _command_targets(hook: dict, suffix: str) -> bool:
+    command = str(hook.get("command") or "")
+    normalized = command.replace("/", "\\").rstrip("'\"")
+    return normalized.endswith(suffix)
 
 
 def test_sync_settings_replaces_existing_precompact_hook(tmp_path, monkeypatch):
@@ -37,11 +44,13 @@ def test_sync_settings_replaces_existing_precompact_hook(tmp_path, monkeypatch):
 
     assert backup.is_file()
     assert target == settings
-    assert hook["command"].endswith("src\\mcp\\claude_precompact_hook.py")
+    assert _command_targets(hook, "src\\mcp\\claude_precompact_hook.py")
     assert hook["timeout"] == 15
+    if os.name == "nt":
+        assert hook["shell"] == "powershell"
     assert "SessionStart" in payload["hooks"]
     assert any(
-        h["command"].endswith("src\\mcp\\grep_prefetch_hook.py")
+        _command_targets(h, "src\\mcp\\grep_prefetch_hook.py")
         for entry in payload["hooks"]["PostToolUse"]
         for h in entry.get("hooks", [])
         if isinstance(h, dict)
@@ -61,19 +70,19 @@ def test_sync_settings_adds_missing_precompact(tmp_path, monkeypatch):
     assert "PreToolUse" in payload["hooks"]
     assert "UserPromptSubmit" in payload["hooks"]
     assert any(
-        h["command"].endswith("src\\mcp\\claude_route_hint_hook.py")
+        _command_targets(h, "src\\mcp\\claude_route_hint_hook.py")
         for entry in payload["hooks"]["UserPromptSubmit"]
         for h in entry.get("hooks", [])
         if isinstance(h, dict)
     )
     assert any(
-        h["command"].endswith("src\\mcp\\skill_route_hint_hook.py")
+        _command_targets(h, "src\\mcp\\skill_route_hint_hook.py")
         for entry in payload["hooks"]["UserPromptSubmit"]
         for h in entry.get("hooks", [])
         if isinstance(h, dict)
     )
     assert any(
-        h["command"].endswith("src\\mcp\\hooks\\bash_bloat_guard_hook.py")
+        _command_targets(h, "src\\mcp\\hooks\\bash_bloat_guard_hook.py")
         for entry in payload["hooks"]["PreToolUse"]
         for h in entry.get("hooks", [])
         if isinstance(h, dict)
@@ -110,8 +119,10 @@ def test_sync_settings_updates_existing_grep_prefetch_hook(tmp_path, monkeypatch
     payload = json.loads(target.read_text(encoding="utf-8"))
     grep_hook = payload["hooks"]["PostToolUse"][0]["hooks"][0]
 
-    assert grep_hook["command"].endswith("src\\mcp\\grep_prefetch_hook.py")
+    assert _command_targets(grep_hook, "src\\mcp\\grep_prefetch_hook.py")
     assert grep_hook["timeout"] == 4
+    if os.name == "nt":
+        assert grep_hook["shell"] == "powershell"
 
 
 def test_sync_settings_dedupes_same_matcher_hooks(tmp_path, monkeypatch):
@@ -157,7 +168,9 @@ def test_sync_settings_dedupes_same_matcher_hooks(tmp_path, monkeypatch):
     assert len(bash_entries) == 1
     bloat_hooks = [
         hook for hook in bash_entries[0]["hooks"]
-        if isinstance(hook, dict) and hook["command"].endswith("src\\mcp\\hooks\\bash_bloat_guard_hook.py")
+        if isinstance(hook, dict) and _command_targets(hook, "src\\mcp\\hooks\\bash_bloat_guard_hook.py")
     ]
     assert len(bloat_hooks) == 1
     assert bloat_hooks[0]["timeout"] == 2
+    if os.name == "nt":
+        assert bloat_hooks[0]["shell"] == "powershell"

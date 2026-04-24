@@ -47,43 +47,68 @@ def _load_settings(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _command_entry(command: str, timeout: int) -> dict[str, Any]:
-    return {"type": "command", "command": command, "timeout": timeout}
+def _command_entry(command: str, timeout: int, *, shell: str | None = None) -> dict[str, Any]:
+    entry: dict[str, Any] = {"type": "command", "command": command, "timeout": timeout}
+    if shell:
+        entry["shell"] = shell
+    return entry
 
 
-def _hook_specs() -> list[tuple[str, str, str, int]]:
+def _python_hook_command(script: Path) -> tuple[str, str | None]:
+    if os.name == "nt":
+        quoted = str(script).replace("'", "''")
+        return f"& py -3.14 '{quoted}'", "powershell"
+    return f"python {script}", None
+
+
+def _hook_specs() -> list[tuple[str, str, str, int, str | None]]:
+    route_hint_command, route_hint_shell = _python_hook_command(SRC_MCP / "claude_route_hint_hook.py")
+    skill_hint_command, skill_hint_shell = _python_hook_command(SRC_MCP / "skill_route_hint_hook.py")
+    cognitive_command, cognitive_shell = _python_hook_command(SRC_MCP / "cognitive_pulse_hook.py")
+    session_start_command, session_start_shell = _python_hook_command(SRC_MCP / "session_start_hook.py")
+    bash_bloat_command, bash_bloat_shell = _python_hook_command(SRC_MCP / "hooks" / "bash_bloat_guard_hook.py")
+    pretool_cache_command, pretool_cache_shell = _python_hook_command(SRC_MCP / "hooks" / "pretool_cache_hook.py")
+    posttool_cache_command, posttool_cache_shell = _python_hook_command(SRC_MCP / "hooks" / "posttool_cache_hook.py")
+    edit_invalidate_command, edit_invalidate_shell = _python_hook_command(SRC_MCP / "hooks" / "edit_invalidate_hook.py")
+    bash_chain_command, bash_chain_shell = _python_hook_command(SRC_MCP / "bash_chain_hook.py")
+    grep_prefetch_command, grep_prefetch_shell = _python_hook_command(SRC_MCP / "grep_prefetch_hook.py")
+    precompact_command, precompact_shell = _python_hook_command(SRC_MCP / "claude_precompact_hook.py")
     return [
-        ("UserPromptSubmit", "", f"python {SRC_MCP / 'claude_route_hint_hook.py'}", 5),
-        ("UserPromptSubmit", "", f"python {SRC_MCP / 'skill_route_hint_hook.py'}", 5),
-        ("UserPromptSubmit", "", f"python {SRC_MCP / 'cognitive_pulse_hook.py'}", 8),
-        ("SessionStart", "", f"python {SRC_MCP / 'session_start_hook.py'}", 8),
+        ("UserPromptSubmit", "", route_hint_command, 5, route_hint_shell),
+        ("UserPromptSubmit", "", skill_hint_command, 5, skill_hint_shell),
+        ("UserPromptSubmit", "", cognitive_command, 8, cognitive_shell),
+        ("SessionStart", "", session_start_command, 8, session_start_shell),
         (
             "PreToolUse",
             "Bash",
-            f"python {SRC_MCP / 'hooks' / 'bash_bloat_guard_hook.py'}",
+            bash_bloat_command,
             2,
+            bash_bloat_shell,
         ),
         (
             "PreToolUse",
             "Read|Grep|Glob|Bash|mcp__wizard__project_detect|mcp__plugin_serena_serena__find_symbol|mcp__plugin_serena_serena__get_symbols_overview",
-            f"python {SRC_MCP / 'hooks' / 'pretool_cache_hook.py'}",
+            pretool_cache_command,
             2,
+            pretool_cache_shell,
         ),
         (
             "PostToolUse",
             "Read|Grep|Glob|Bash|mcp__wizard__project_detect|mcp__plugin_serena_serena__find_symbol|mcp__plugin_serena_serena__get_symbols_overview",
-            f"python {SRC_MCP / 'hooks' / 'posttool_cache_hook.py'}",
+            posttool_cache_command,
             2,
+            posttool_cache_shell,
         ),
         (
             "PostToolUse",
             "Edit|Write|MultiEdit|NotebookEdit|Bash",
-            f"python {SRC_MCP / 'hooks' / 'edit_invalidate_hook.py'}",
+            edit_invalidate_command,
             2,
+            edit_invalidate_shell,
         ),
-        ("PostToolUse", "Bash", f"python {SRC_MCP / 'bash_chain_hook.py'}", 5),
-        ("PostToolUse", "Grep", f"python {SRC_MCP / 'grep_prefetch_hook.py'}", 4),
-        ("PreCompact", "", f"python {SRC_MCP / 'claude_precompact_hook.py'}", 15),
+        ("PostToolUse", "Bash", bash_chain_command, 5, bash_chain_shell),
+        ("PostToolUse", "Grep", grep_prefetch_command, 4, grep_prefetch_shell),
+        ("PreCompact", "", precompact_command, 15, precompact_shell),
     ]
 
 
@@ -105,13 +130,20 @@ def _replaceable_existing_command(event_name: str, desired_name: str, existing_c
     return False
 
 
-def _ensure_hook_command(settings: dict[str, Any], event_name: str, matcher: str, command: str, timeout: int) -> None:
+def _ensure_hook_command(
+    settings: dict[str, Any],
+    event_name: str,
+    matcher: str,
+    command: str,
+    timeout: int,
+    shell: str | None = None,
+) -> None:
     hooks = settings.setdefault("hooks", {})
     bucket = hooks.setdefault(event_name, [])
     if not isinstance(bucket, list):
         bucket = hooks[event_name] = []
 
-    desired_entry = _command_entry(command, timeout)
+    desired_entry = _command_entry(command, timeout, shell=shell)
     desired_name = _script_basename(command)
 
     for matcher_entry in bucket:
@@ -142,8 +174,8 @@ def _ensure_hook_command(settings: dict[str, Any], event_name: str, matcher: str
 
 
 def _ensure_token_saving_hooks(settings: dict[str, Any]) -> None:
-    for event_name, matcher, command, timeout in _hook_specs():
-        _ensure_hook_command(settings, event_name, matcher, command, timeout)
+    for event_name, matcher, command, timeout, shell in _hook_specs():
+        _ensure_hook_command(settings, event_name, matcher, command, timeout, shell=shell)
 
 
 def _dedupe_hooks(settings: dict[str, Any]) -> None:
