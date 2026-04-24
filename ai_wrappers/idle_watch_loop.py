@@ -38,6 +38,8 @@ DEFAULT_PERIOD: float = 300.0  # 5 minutes — production default.
 TEST_PERIODS: Tuple[float, ...] = (2.0, 5.0, 10.0, 30.0)
 DEFAULT_NUDGE: str = "go on"
 DEFAULT_MENU_TIMEOUT: float = 60.0
+DEFAULT_PLAN_MODE_STUCK_TIMEOUT: float = 60.0
+DEFAULT_PLAN_MODE_EXIT_KEYS: str = "{ESC}"
 # How often we re-check the terminal while a menu detector is active.
 # Decoupled from ``period`` so the menu answer still fires close to the
 # 60 s mark even when the silence-nudge period is 5 min. 15 s is a
@@ -369,6 +371,8 @@ class IdleWatchLoop:
     menu_poll_period: float = DEFAULT_MENU_POLL_PERIOD
     menu_type_gap: float = 0.5  # pause between arrow-Enter and the override text
     plan_mode_prefix: str = DEFAULT_PLAN_MODE_PREFIX
+    plan_mode_stuck_timeout: float = DEFAULT_PLAN_MODE_STUCK_TIMEOUT
+    plan_mode_exit_keys: str = DEFAULT_PLAN_MODE_EXIT_KEYS
     baseline: Optional[str] = None
     nudge_count: int = 0
     menu_answer_count: int = 0
@@ -376,6 +380,7 @@ class IdleWatchLoop:
     menu_first_seen: Optional[float] = None
     _menu_snapshot: Optional[str] = None
     _declined_plan_snapshot: Optional[str] = None
+    plan_mode_first_seen: Optional[float] = None
     silence_start: Optional[float] = None
     last_event: str = "none"
     history: List[Tuple[float, str]] = field(default_factory=list)
@@ -495,6 +500,18 @@ class IdleWatchLoop:
         self.menu_first_seen = None
         self._menu_snapshot = None
 
+    def _recover_stuck_plan_mode(self, snapshot: str) -> None:
+        if self.plan_mode_exit_keys:
+            self._send_keys(self.plan_mode_exit_keys)
+            latest_snapshot = self._wait_for_snapshot_change(snapshot)
+            if latest_snapshot:
+                self.baseline = latest_snapshot
+        if self.menu_type_gap:
+            self.sleep_fn(self.menu_type_gap)
+        self.injector(self.nudge)
+        self.nudge_count += 1
+        self.plan_mode_first_seen = None
+
     def effective_poll_period(self) -> float:
         """Short poll cadence when a menu detector is wired up, else period.
 
@@ -520,6 +537,7 @@ class IdleWatchLoop:
         if not self._same_effective_snapshot(current):
             self.baseline = current
             self._refresh_menu_tracking(current)
+            self.plan_mode_first_seen = None
             self.silence_start = self.clock()
             self._record("changed")
             return "changed"
@@ -528,9 +546,23 @@ class IdleWatchLoop:
         if terminal_state == "no_codex":
             self.baseline = current
             self._refresh_menu_tracking(current)
+            self.plan_mode_first_seen = None
             self.silence_start = self.clock()
             self._record("no_codex_wait")
             return "no_codex_wait"
+        if terminal_state == "plan_mode":
+            if self.plan_mode_first_seen is None:
+                self.plan_mode_first_seen = self.clock()
+            if (self.clock() - self.plan_mode_first_seen) >= self.plan_mode_stuck_timeout:
+                self._recover_stuck_plan_mode(self.baseline or current)
+                self.baseline = self.observer()
+                self._refresh_menu_tracking(self.baseline)
+                self.silence_start = self.clock()
+                self._record("plan_mode_recovered")
+                return "plan_mode_recovered"
+            self._record("plan_mode_wait")
+            return "plan_mode_wait"
+        self.plan_mode_first_seen = None
 
         decision = self._menu_answer_due()
         if decision is not None:
@@ -689,7 +721,9 @@ def codex_history_path() -> Path:
     return _codex_home() / "history.jsonl"
 
 
-def detect_active_codex_session_id(*, history_path: Optional[Path] = None) -> str:
+def detect_active_codex_session_id(
+    *, history_path: Optional[Path] = None, allow_history_fallback: bool = True
+) -> str:
     for env_name in (
         "CODEX_THREAD_ID",
         "CODEX_SESSION_ID",
@@ -699,6 +733,9 @@ def detect_active_codex_session_id(*, history_path: Optional[Path] = None) -> st
         value = str(os.environ.get(env_name) or "").strip()
         if value:
             return value
+
+    if not allow_history_fallback:
+        return ""
 
     path = history_path or codex_history_path()
     if not path.is_file():
@@ -1008,6 +1045,8 @@ def classify_terminal_state(
     state = classify_codex_terminal_state(snapshot)
     if state in {"sandbox_setup", "trust_prompt", "permissions_prompt", "plan_prompt", "generic_question"}:
         return "question"
+    if state == "plan_mode":
+        return "plan_mode"
     if state == "no_codex":
         return "no_codex"
     if menu_detector is not None and menu_detector(snapshot) is not None:
@@ -1044,14 +1083,13 @@ def run_wrapper_loop(
         return run_cli(normalized_loop_args)
 
     if normalized_child_args == ["resume"]:
-        active_session_id = detect_active_codex_session_id()
+        active_session_id = detect_active_codex_session_id(
+            allow_history_fallback=False
+        )
         if not active_session_id:
-            print(
-                "could not determine the active Codex session id for `codex loop resume`; pass an explicit session id",
-                file=sys.stderr,
-            )
-            return 2
-        normalized_child_args = ["resume", active_session_id]
+            normalized_child_args = ["resume"]
+        else:
+            normalized_child_args = ["resume", active_session_id]
 
     ensure_project_trust(os.getcwd())
 

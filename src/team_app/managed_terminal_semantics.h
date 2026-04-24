@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,11 @@ inline bool managedTerminalNeedsRecoveryAttention(
     return managedTerminalIsPromptBlocked(snapshot) ||
            managedTerminalIsPlanMode(snapshot) ||
            (snapshot.present && !snapshot.last_no_focus_failure.empty());
+}
+
+inline bool managedTerminalTrustRecoveryEligible(
+    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    return snapshot.present && snapshot.semantic_state == "trust_prompt";
 }
 
 inline std::string managedTerminalReasonText(
@@ -105,6 +111,54 @@ inline nlohmann::json buildManagedTerminalByAgent(
             managedTerminalSnapshotForAgent(managed, agent_id));
     }
     return normalized;
+}
+
+inline std::vector<std::string> managedTerminalPromptLines(
+    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    if (!snapshot.present) {
+        return {};
+    }
+    std::vector<std::string> lines;
+    lines.push_back("managed_terminal_provider: " +
+                    (snapshot.provider.empty() ? std::string("unknown") : snapshot.provider));
+    lines.push_back("managed_terminal_state: " +
+                    (snapshot.semantic_state.empty() ? std::string("unknown")
+                                                     : snapshot.semantic_state));
+    lines.push_back(std::string("managed_terminal_attention: ") +
+                    (managedTerminalNeedsRecoveryAttention(snapshot) ? "yes" : "no"));
+    if (!snapshot.state.empty()) {
+        lines.push_back("managed_terminal_runtime_state: " + snapshot.state);
+    }
+    if (!snapshot.last_text_source.empty()) {
+        lines.push_back("managed_terminal_text_source: " + snapshot.last_text_source);
+    }
+    if (const std::string reason = managedTerminalReasonText(snapshot); !reason.empty()) {
+        lines.push_back("managed_terminal_reason: " + reason);
+    }
+    if (!snapshot.last_no_focus_failure.empty()) {
+        lines.push_back("managed_terminal_delivery_issue: " + snapshot.last_no_focus_failure);
+    }
+    return lines;
+}
+
+inline std::string managedTerminalUiHint(
+    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    if (!snapshot.present) {
+        return {};
+    }
+    std::ostringstream out;
+    out << "terminal: "
+        << (snapshot.provider.empty() ? std::string("agent") : snapshot.provider);
+    if (!snapshot.semantic_state.empty()) {
+        out << " " << snapshot.semantic_state;
+    }
+    if (const std::string reason = managedTerminalReasonText(snapshot); !reason.empty()) {
+        out << " (" << reason << ")";
+    }
+    if (!snapshot.last_no_focus_failure.empty()) {
+        out << "; delivery issue=" << snapshot.last_no_focus_failure;
+    }
+    return out.str();
 }
 
 } // namespace team_app

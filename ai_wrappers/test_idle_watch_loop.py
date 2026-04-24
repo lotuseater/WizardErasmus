@@ -19,6 +19,8 @@ from ai_wrappers.idle_watch_loop import (
     DEFAULT_MENU_TIMEOUT,
     DEFAULT_LAUNCH_TITLE_PREFIX,
     DEFAULT_NUDGE,
+    DEFAULT_PLAN_MODE_EXIT_KEYS,
+    DEFAULT_PLAN_MODE_STUCK_TIMEOUT,
     DEFAULT_PERMISSIONS_BOOTSTRAP,
     DEFAULT_PERIOD,
     GENERIC_MENU_OVERRIDE,
@@ -137,6 +139,15 @@ SANDBOX_SETUP_SNAPSHOT = """\
   3. Quit
 """
 
+PLAN_MODE_SNAPSHOT = """\
+╭──────────────────────────────────────────────╮
+│ >_ OpenAI Codex                             │
+│ Mode: Plan                                  │
+╰──────────────────────────────────────────────╯
+
+Type your message
+"""
+
 
 class FakeClock:
     def __init__(self) -> None:
@@ -200,6 +211,8 @@ def _make_loop(
 def test_default_period_and_nudge_match_spec():
     assert DEFAULT_PERIOD == 300.0
     assert DEFAULT_NUDGE == "go on"
+    assert DEFAULT_PLAN_MODE_STUCK_TIMEOUT == 60.0
+    assert DEFAULT_PLAN_MODE_EXIT_KEYS == "{ESC}"
 
 
 def test_test_periods_match_manual_matrix_values():
@@ -415,6 +428,7 @@ def test_classify_terminal_state_distinguishes_codex_shell_and_questions():
     assert classify_terminal_state("PS C:\\repo> ") == "no_codex"
     assert classify_terminal_state(TRUST_PROJECT_SNAPSHOT) == "question"
     assert classify_terminal_state(TRUST_DIRECTORY_CONTENTS_SNAPSHOT) == "question"
+    assert classify_terminal_state(PLAN_MODE_SNAPSHOT) == "plan_mode"
     assert classify_terminal_state("Codex session ready\nType your message") == "codex"
 
 
@@ -744,6 +758,31 @@ def test_menu_detector_disabled_falls_back_to_plain_nudge():
     assert len(injections) == 3
 
 
+def test_plan_mode_waits_for_stuck_timeout_before_recovery():
+    loop, _, injections = _make_loop(
+        snapshots=[PLAN_MODE_SNAPSHOT] * 20,
+        period=300.0,
+        menu_detector=default_menu_detector,
+        menu_timeout=60.0,
+    )
+    loop.run(max_ticks=4)
+    assert injections == []
+    assert loop.last_event == "plan_mode_wait"
+
+
+def test_stuck_plan_mode_sends_escape_then_go_on():
+    loop, _, injections = _make_loop(
+        snapshots=[PLAN_MODE_SNAPSHOT] * 50,
+        period=300.0,
+        menu_detector=default_menu_detector,
+        menu_timeout=60.0,
+    )
+    loop.run(max_ticks=5)
+    assert [text for _, text in injections] == ["{ESC}", DEFAULT_NUDGE]
+    assert loop.nudge_count == 1
+    assert loop.last_event == "plan_mode_recovered"
+
+
 def test_plain_shell_snapshot_blocks_injection_until_codex_is_ready():
     loop, _, injections = _make_loop(
         snapshots=["PS C:\\repo> "] * 20,
@@ -947,17 +986,26 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
 
 def test_run_wrapper_loop_resolves_bare_resume_to_active_session(monkeypatch):
     launched = {}
+    run_cli_calls = {}
     import ai_wrappers.idle_watch_loop as iwl
 
     class FakePopen:
         def __init__(self, cmd, env=None, creationflags=0):
             launched["cmd"] = list(cmd)
 
-    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(
+        iwl,
+        "run_cli",
+        lambda argv: (run_cli_calls.__setitem__("args", list(argv)), 0)[1],
+    )
     monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *args, **kwargs: True)
     monkeypatch.setattr(iwl, "wait_for_codex_session_ready", lambda *args, **kwargs: True)
     monkeypatch.setattr(iwl, "ensure_project_trust", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(iwl, "detect_active_codex_session_id", lambda: "sess-current")
+    monkeypatch.setattr(
+        iwl,
+        "detect_active_codex_session_id",
+        lambda allow_history_fallback=False: "sess-current",
+    )
     monkeypatch.setattr(iwl, "wait_for_window_hwnd", lambda *args, **kwargs: 777)
     monkeypatch.setattr(iwl.managed_terminal, "create_session", lambda **kwargs: {"session_id": "sess-1", "window_title": kwargs["window_title"]})
     monkeypatch.setattr(iwl.managed_terminal, "update_session", lambda session_id, **updates: {"session_id": session_id, **updates})
@@ -967,17 +1015,42 @@ def test_run_wrapper_loop_resolves_bare_resume_to_active_session(monkeypatch):
 
     assert rc == 0
     assert "& codex @('resume', 'sess-current')" in launched["cmd"][-1]
+    assert run_cli_calls["args"][-4:] == ["--hwnd", "777", "--session-id", "sess-1"]
 
 
-def test_run_wrapper_loop_fails_clearly_when_bare_resume_has_no_active_session(monkeypatch, capsys):
+def test_run_wrapper_loop_leaves_bare_resume_picker_when_no_active_session(monkeypatch):
     import ai_wrappers.idle_watch_loop as iwl
+    launched = {}
+    run_cli_calls = {}
 
-    monkeypatch.setattr(iwl, "detect_active_codex_session_id", lambda: "")
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            launched["cmd"] = list(cmd)
 
-    rc = run_wrapper_loop([], child_args=["resume"])
+    monkeypatch.setattr(
+        iwl,
+        "detect_active_codex_session_id",
+        lambda allow_history_fallback=False: "",
+    )
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *args, **kwargs: True)
+    monkeypatch.setattr(iwl, "wait_for_codex_session_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        iwl,
+        "run_cli",
+        lambda argv: (run_cli_calls.__setitem__("args", list(argv)), 0)[1],
+    )
+    monkeypatch.setattr(iwl, "wait_for_window_hwnd", lambda *args, **kwargs: 777)
+    monkeypatch.setattr(iwl.managed_terminal, "create_session", lambda **kwargs: {"session_id": "sess-1", "window_title": kwargs["window_title"]})
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", lambda session_id, **updates: {"session_id": session_id, **updates})
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *args, **kwargs: (lambda: "terminal", lambda _text: None, lambda _keys: None))
 
-    assert rc == 2
-    assert "could not determine the active Codex session id" in capsys.readouterr().err
+    rc = run_wrapper_loop([], child_args=["resume"], popen_factory=FakePopen, sleep_fn=lambda _s: None, clock=lambda: 0.0)
+
+    assert rc == 0
+    assert "& codex @('resume')" in launched["cmd"][-1]
+    assert "sess-current" not in launched["cmd"][-1]
+    assert run_cli_calls["args"][-4:] == ["--hwnd", "777", "--session-id", "sess-1"]
 
 
 def test_ensure_project_trust_appends_missing_project_section(tmp_path):
@@ -1045,3 +1118,17 @@ def test_detect_active_codex_session_id_returns_empty_without_source(tmp_path, m
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
     assert detect_active_codex_session_id(history_path=tmp_path / "missing.jsonl") == ""
+
+
+def test_detect_active_codex_session_id_skips_history_when_disabled(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
+    history_path = tmp_path / "history.jsonl"
+    history_path.write_text('{"session_id":"sess-2","text":"newer"}\n', encoding="utf-8")
+
+    assert (
+        detect_active_codex_session_id(
+            history_path=history_path, allow_history_fallback=False
+        )
+        == ""
+    )

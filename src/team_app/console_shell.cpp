@@ -1262,9 +1262,6 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
         }
         if (should_repair_restored_workflow) {
             stage = "repair";
-            // Restored runs need the full audit path here, not just the narrow
-            // turn-ensurer helpers. The audit reconstructs missing pending
-            // resumes and immediately kicks recovered planning/review turns.
             ctrl_.runStateConsistencyAudit(StateAuditTrigger::Transition);
         }
         if (!replay.restored_follow_up_task.empty()) {
@@ -1894,6 +1891,9 @@ std::string ConsoleShell::buildAgentAttentionSummary(const std::string& agent_id
 
     const AgentProcessSnapshot snap = agentProcessSnapshot(agent_id);
     if (snap.exists) {
+        if (snap.uses_exec_transport && !managed.present) {
+            notes.push_back("managed_terminal_missing_for_exec_session");
+        }
         if (snap.waiting_for_server_reply && snap.server_wait_ms > 0) {
             notes.push_back("request accepted by agent CLI; waiting_for_server_reply_seconds=" +
                 std::to_string(snap.server_wait_ms / 1000ULL));
@@ -3777,6 +3777,10 @@ std::string ConsoleShell::buildOversightPromptFor(const std::string& supervisor_
                 prompt << "=== " << promptIdentityForAgent(peer_id) << " ===\n";
                 prompt << "status: " << peer_status << "\n";
                 prompt << "status_reason: " << agentVisibleStatusReason(peer_id) << "\n";
+                for (const auto& line : managedTerminalPromptLines(
+                         agentManagedTerminalSnapshot(peer_id))) {
+                    prompt << line << "\n";
+                }
                 prompt << "attention: " << peer_attention << "\n";
                 prompt << "recent_transcript:\n";
                 prompt << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n\n";
@@ -3810,6 +3814,10 @@ std::string ConsoleShell::buildOversightPromptFor(const std::string& supervisor_
                    << (done ? "done" : (child ? child->status : (snap.awaiting_response ? "running" : "idle")))
                    << "\n";
             prompt << "status_reason: " << agentVisibleStatusReason(child_id) << "\n";
+            for (const auto& line : managedTerminalPromptLines(
+                     agentManagedTerminalSnapshot(child_id))) {
+                prompt << line << "\n";
+            }
             if (snap.run_ms > 0) {
                 prompt << "run_seconds: " << (snap.run_ms / 1000ULL) << "\n";
             }
@@ -3855,7 +3863,12 @@ std::string ConsoleShell::buildOversightPromptFor(const std::string& supervisor_
         << "Peer leader state:\n"
         << "=== " << promptIdentityForAgent(peer_id) << " ===\n"
         << "status: " << peer_status << "\n"
-        << "status_reason: " << agentVisibleStatusReason(peer_id) << "\n"
+        << "status_reason: " << agentVisibleStatusReason(peer_id) << "\n";
+    for (const auto& line : managedTerminalPromptLines(
+             agentManagedTerminalSnapshot(peer_id))) {
+        prompt << line << "\n";
+    }
+    prompt
         << "attention: " << peer_attention << "\n"
         << "recent_transcript:\n"
         << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n";

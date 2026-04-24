@@ -6416,12 +6416,16 @@ void TeamWorkflowController::recoverStalledAgents() {
         const auto managed = delegate_->agentManagedTerminalSnapshot(agent_id);
         const bool managed_prompt_blocked = managedTerminalIsPromptBlocked(managed);
         const bool managed_plan_mode = managedTerminalIsPlanMode(managed);
+        const bool managed_trust_prompt = managedTerminalTrustRecoveryEligible(managed);
+        const std::string managed_trust_marker =
+            managed.managed_session_id.empty() ? agent_id : managed.managed_session_id;
         if (!snap.exists || snap.is_done) {
             s_.agent_last_stall_recovery_tick.erase(agent_id);
             s_.agent_stall_output_size.erase(agent_id);
             s_.agent_stall_recovery_count.erase(agent_id);
             s_.agent_stall_recovery_scope.erase(agent_id);
             s_.agent_stall_progress_marker.erase(agent_id);
+            s_.agent_trust_recovery_marker.erase(agent_id);
             clear_soft_nudge_state();
             continue;
         }
@@ -6468,6 +6472,7 @@ void TeamWorkflowController::recoverStalledAgents() {
             s_.agent_stall_recovery_count.erase(agent_id);
             s_.agent_stall_recovery_scope.erase(agent_id);
             s_.agent_stall_progress_marker.erase(agent_id);
+            s_.agent_trust_recovery_marker.erase(agent_id);
             clear_soft_nudge_state();
             continue;
         }
@@ -6475,6 +6480,34 @@ void TeamWorkflowController::recoverStalledAgents() {
         if (hasPendingResume(agent_id)) {
             clear_soft_nudge_state();
             continue;
+        }
+
+        if (managed_trust_prompt) {
+            const auto trust_marker_it = s_.agent_trust_recovery_marker.find(agent_id);
+            const bool trust_already_requested =
+                trust_marker_it != s_.agent_trust_recovery_marker.end() &&
+                trust_marker_it->second == managed_trust_marker;
+            if (!trust_already_requested) {
+                const std::string trust_cwd =
+                    !trimCopy(s_.pending_trust_project).empty()
+                        ? s_.pending_trust_project
+                        : s_.target_project_path;
+                if (!trimCopy(trust_cwd).empty()) {
+                    s_.agent_trust_recovery_marker[agent_id] = managed_trust_marker;
+                    const bool trust_ok = delegate_->requestProjectTrust(trust_cwd);
+                    std::string label = agent->label.empty()
+                        ? displayNameForAgentIdUtf8(agent_id) : toUtf8(agent->label);
+                    delegate_->onChatLine(
+                        trust_ok ? ChatLineRole::Dim : ChatLineRole::Error,
+                        "System",
+                        (trust_ok ? "Requested project trust recovery for "
+                                  : "Trust recovery request failed for ") +
+                            label + ".");
+                    recovered_any = recovered_any || trust_ok;
+                }
+            }
+        } else {
+            s_.agent_trust_recovery_marker.erase(agent_id);
         }
 
         const bool leader_oversight_scope =

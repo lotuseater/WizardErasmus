@@ -96,6 +96,7 @@ public:
     std::vector<std::string> cleared_failed_runs;
     std::vector<std::string> started_follow_up_tasks;
     std::vector<std::string> terminal_routed_agents;
+    std::vector<std::string> trust_requests;
     std::map<std::string, bool> dispatch_result_by_agent;
     std::map<std::string, std::string> dispatch_failure_detail_by_agent;
     std::map<std::string, bool> active_turn_by_agent;
@@ -151,7 +152,10 @@ public:
         return true;
     }
 
-    bool requestProjectTrust(const std::string&) override { return true; }
+    bool requestProjectTrust(const std::string& cwd) override {
+        trust_requests.push_back(cwd);
+        return true;
+    }
 
     std::string requestAgentTranscript(const std::string& agent_id) const override {
         if (const auto it = transcript_by_agent.find(agent_id); it != transcript_by_agent.end()) {
@@ -3761,6 +3765,101 @@ TEST(TeamWorkflowControllerTest, RecoverStalledAgentsDoesNotAbortManagedPromptBl
 
     EXPECT_TRUE(delegate.nudges.empty());
     EXPECT_TRUE(delegate.aborted_agents.empty());
+}
+
+TEST(TeamWorkflowControllerTest, RecoverStalledAgentsRequestsTrustOncePerManagedTrustPromptEpisode) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.process_snapshot_by_agent["worker-1"] = {
+        .exists = true,
+        .uses_exec_transport = true,
+        .awaiting_response = false,
+        .waiting_for_server_reply = false,
+        .has_finished_run = false,
+        .completion_handled = true,
+        .backend_is_legacy_pipe = false,
+        .is_done = false,
+        .server_wait_ms = 0,
+        .idle_ms = 200000,
+        .run_ms = 500000,
+        .active_task_tag = "worker-1-task-1",
+        .meaningful_output_size = 128,
+    };
+    delegate.managed_snapshot_by_agent["worker-1"] = {
+        .present = true,
+        .managed_session_id = "managed-1",
+        .provider = "codex",
+        .semantic_state = "trust_prompt",
+        .state = "running",
+    };
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.recoverStalledAgents();
+    controller.recoverStalledAgents();
+
+    ASSERT_EQ(delegate.trust_requests.size(), 1u);
+    EXPECT_EQ(delegate.trust_requests.front(), "C:/repo/team");
+    EXPECT_TRUE(delegate.aborted_agents.empty());
+}
+
+TEST(TeamWorkflowControllerTest, RecoverStalledAgentsClearsTrustMarkerAfterPromptStateChanges) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.process_snapshot_by_agent["worker-1"] = {
+        .exists = true,
+        .uses_exec_transport = true,
+        .awaiting_response = false,
+        .waiting_for_server_reply = false,
+        .has_finished_run = false,
+        .completion_handled = true,
+        .backend_is_legacy_pipe = false,
+        .is_done = false,
+        .server_wait_ms = 0,
+        .idle_ms = 200000,
+        .run_ms = 500000,
+        .active_task_tag = "worker-1-task-1",
+        .meaningful_output_size = 128,
+    };
+    delegate.managed_snapshot_by_agent["worker-1"] = {
+        .present = true,
+        .managed_session_id = "managed-1",
+        .provider = "codex",
+        .semantic_state = "trust_prompt",
+        .state = "running",
+    };
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.recoverStalledAgents();
+    delegate.managed_snapshot_by_agent["worker-1"].semantic_state = "permissions_prompt";
+    controller.recoverStalledAgents();
+    delegate.managed_snapshot_by_agent["worker-1"] = {
+        .present = true,
+        .managed_session_id = "managed-2",
+        .provider = "codex",
+        .semantic_state = "trust_prompt",
+        .state = "running",
+    };
+    controller.recoverStalledAgents();
+
+    ASSERT_EQ(delegate.trust_requests.size(), 2u);
+    EXPECT_EQ(delegate.trust_requests[0], "C:/repo/team");
+    EXPECT_EQ(delegate.trust_requests[1], "C:/repo/team");
 }
 
 } // namespace

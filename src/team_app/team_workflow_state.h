@@ -134,6 +134,11 @@ struct TeamWorkflowState {
     std::map<std::string, int> agent_stall_recovery_count;
     std::map<std::string, std::string> agent_stall_recovery_scope;
     std::map<std::string, std::string> agent_stall_progress_marker;
+    std::map<std::string, unsigned long long> agent_last_soft_nudge_tick;
+    std::map<std::string, size_t> agent_soft_nudge_output_size;
+    std::map<std::string, int> agent_soft_nudge_count;
+    std::map<std::string, std::string> agent_soft_nudge_scope;
+    std::map<std::string, std::string> agent_soft_nudge_progress_marker;
     std::map<std::string, unsigned long long> agent_last_state_audit_recovery_tick;
     std::map<std::string, size_t> agent_state_audit_output_size;
     std::map<std::string, unsigned long long> review_recovery_next_tick;
@@ -155,6 +160,9 @@ struct TeamWorkflowState {
     // ── Network state ─────────────────────────────────────────────
     bool network_available = true;
     int network_probe_failures = 0;
+
+    // ── Managed terminal trust recovery ───────────────────────────
+    std::map<std::string, std::string> agent_trust_recovery_marker;
 };
 
 } // namespace team_app

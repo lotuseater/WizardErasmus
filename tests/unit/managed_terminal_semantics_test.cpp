@@ -48,5 +48,45 @@ TEST(ManagedTerminalSemanticsTest, BuildManagedTerminalByAgentCarriesSemanticSta
     EXPECT_EQ(entry.value("reason", std::string{}), "waiting at Codex permissions prompt");
 }
 
+TEST(ManagedTerminalSemanticsTest, TrustPromptIsTrustRecoveryEligibleAndExposesPromptLines) {
+    WorkflowDelegate::ManagedTerminalSnapshot snapshot{
+        .present = true,
+        .managed_session_id = "codex-777",
+        .provider = "codex",
+        .semantic_state = "trust_prompt",
+        .state = "running",
+        .last_text_source = "uia",
+        .last_delivery_mode = "background_success",
+    };
+
+    EXPECT_TRUE(managedTerminalTrustRecoveryEligible(snapshot));
+
+    const auto lines = managedTerminalPromptLines(snapshot);
+    ASSERT_EQ(lines.size(), 6u);
+    EXPECT_EQ(lines[0], "managed_terminal_provider: codex");
+    EXPECT_EQ(lines[1], "managed_terminal_state: trust_prompt");
+    EXPECT_EQ(lines[2], "managed_terminal_attention: yes");
+    EXPECT_EQ(lines[3], "managed_terminal_runtime_state: running");
+    EXPECT_EQ(lines[4], "managed_terminal_text_source: uia");
+    EXPECT_EQ(lines[5], "managed_terminal_reason: waiting at Codex trust prompt");
+
+    const std::string ui_hint = managedTerminalUiHint(snapshot);
+    EXPECT_NE(ui_hint.find("codex trust_prompt"), std::string::npos);
+    EXPECT_NE(ui_hint.find("waiting at Codex trust prompt"), std::string::npos);
+}
+
+TEST(ManagedTerminalSemanticsTest, PermissionsPromptNeedsAttentionButNotTrustRecovery) {
+    WorkflowDelegate::ManagedTerminalSnapshot snapshot{
+        .present = true,
+        .managed_session_id = "codex-888",
+        .provider = "codex",
+        .semantic_state = "permissions_prompt",
+        .state = "running",
+    };
+
+    EXPECT_TRUE(managedTerminalNeedsRecoveryAttention(snapshot));
+    EXPECT_FALSE(managedTerminalTrustRecoveryEligible(snapshot));
+}
+
 }  // namespace
 }  // namespace team_app

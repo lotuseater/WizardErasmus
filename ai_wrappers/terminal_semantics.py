@@ -18,6 +18,10 @@ _CODEX_PLAN_MARKER = re.compile(
     r"implement\s+this\s+plan\??",
     re.IGNORECASE,
 )
+_CODEX_PLAN_MODE_MARKER = re.compile(
+    r"(?:^|\n)[^\w\n]{0,4}\s*(?:plan\s+mode|mode:\s*plan|currently\s+in\s+plan\s+mode)\b",
+    re.IGNORECASE,
+)
 _CODEX_NUMBERED_OPTION = re.compile(r"(?:^|\n)\s*[>›]?\s*\d+\.\s+\S", re.MULTILINE)
 _CODEX_PLAIN_POWERSHELL = re.compile(
     r"(?:^|\n)\s*(?:PS [^\n>]+>|PowerShell \d|\s*Copyright \(C\))",
@@ -55,6 +59,8 @@ def classify_codex_terminal_state(snapshot: str) -> str:
         return "plan_prompt"
     if _CODEX_PERMISSION_MARKER.search(text) and _CODEX_NUMBERED_OPTION.search(text):
         return "permissions_prompt"
+    if _CODEX_PLAN_MODE_MARKER.search(text) and not _CODEX_NUMBERED_OPTION.search(text):
+        return "plan_mode"
     if _CODEX_NUMBERED_OPTION.search(text):
         return "generic_question"
     if _CODEX_PLAIN_POWERSHELL.search(text) and not _CODEX_READY_MARKER.search(text):
