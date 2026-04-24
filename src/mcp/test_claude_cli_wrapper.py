@@ -286,3 +286,62 @@ def test_diagnose_sessions_includes_managed_terminals(monkeypatch, tmp_path):
 
     assert "managed_terminals" in payload
     assert payload["managed_terminals"]
+
+
+# --- V2 routing behavior (WIZARD_CLAUDE_ROUTE_V2=1) -------------------------
+# Added 2026-04-24. Fast-Lane families: orchestration-cheap (Sonnet),
+# cheap-candidate also gets --model haiku (production only sets effort).
+
+def test_v2_off_orchestration_prompt_stays_standard(monkeypatch):
+    monkeypatch.delenv("WIZARD_CLAUDE_ROUTE_V2", raising=False)
+    prompt = "You are Wizard Erasmus. Provide a plan."
+    assert wrapper.classify_route(prompt)["class"] != "orchestration-cheap"
+
+
+def test_v2_on_orchestration_prompt_routes_to_sonnet(monkeypatch):
+    monkeypatch.setenv("WIZARD_CLAUDE_ROUTE_V2", "1")
+    monkeypatch.delenv("WIZARD_CLAUDE_ORCH_MODEL", raising=False)
+    prompt = "You are Wizard Erasmus, leading the team. Provide a concrete plan."
+    settings = wrapper.choose_route_settings(prompt)
+    assert settings["route"]["class"] == "orchestration-cheap"
+    assert settings["model"] == "sonnet"
+    assert settings["effort"] == ""
+
+
+def test_v2_on_orchestration_model_env_override(monkeypatch):
+    monkeypatch.setenv("WIZARD_CLAUDE_ROUTE_V2", "1")
+    monkeypatch.setenv("WIZARD_CLAUDE_ORCH_MODEL", "haiku")
+    settings = wrapper.choose_route_settings("You are Wizard Erasmus.")
+    assert settings["model"] == "haiku"
+
+
+def test_v2_on_continuation_also_sets_haiku(monkeypatch):
+    monkeypatch.setenv("WIZARD_CLAUDE_ROUTE_V2", "1")
+    monkeypatch.delenv("WIZARD_CLAUDE_CHEAP_CANDIDATE_MODEL", raising=False)
+    settings = wrapper.choose_route_settings("please continue")
+    assert settings["route"]["class"] == "cheap-candidate"
+    assert settings["model"] == "haiku"
+    assert settings["effort"] == "low"
+
+
+def test_v2_off_continuation_keeps_effort_only(monkeypatch):
+    monkeypatch.delenv("WIZARD_CLAUDE_ROUTE_V2", raising=False)
+    settings = wrapper.choose_route_settings("please continue")
+    assert settings["route"]["class"] == "cheap-candidate"
+    assert settings["model"] == ""
+    assert settings["effort"] == "low"
+
+
+def test_v2_on_continuation_model_env_override(monkeypatch):
+    monkeypatch.setenv("WIZARD_CLAUDE_ROUTE_V2", "1")
+    monkeypatch.setenv("WIZARD_CLAUDE_CHEAP_CANDIDATE_MODEL", "sonnet")
+    settings = wrapper.choose_route_settings("please continue")
+    assert settings["model"] == "sonnet"
+
+
+def test_v2_on_deep_still_wins_over_orchestration(monkeypatch):
+    monkeypatch.setenv("WIZARD_CLAUDE_ROUTE_V2", "1")
+    # Deep keywords (debug) must win even when the prompt has an
+    # orchestrator opening.
+    prompt = "You are Wizard Erasmus. Please debug the scheduler race."
+    assert wrapper.classify_route(prompt)["class"] == "deep"

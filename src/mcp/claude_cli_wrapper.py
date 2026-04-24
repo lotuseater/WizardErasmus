@@ -44,7 +44,27 @@ DEEP_PATTERNS = (
     re.compile(r"\brefactor\b", re.IGNORECASE),
     re.compile(r"\bdesign\b", re.IGNORECASE),
 )
+# V2: Team-App orchestrator prompts account for ~21% of local Claude spend on
+# Opus 4.7 per the 2026-04-24 audit. These are long templated worker
+# instructions — structural rather than reasoning-heavy — and are safe to drop
+# to Sonnet. Detected only when WIZARD_CLAUDE_ROUTE_V2=1; classification looks
+# at the opening characters so keywords buried deep in templates don't match.
+ORCHESTRATOR_PATTERNS = (
+    re.compile(r"^\s*You\s+are\s+(?:Wizard\s+Erasmus|Fenrus|Erana|a\s+worker|worker-\d)", re.IGNORECASE),
+    re.compile(r"^\s*(?:Peer\s+supervision\s+note|Fenrus\s+reviewed|Team\s+App\s+could\s+not)", re.IGNORECASE),
+    re.compile(r"\bWORKER_COUNT:\s*<\d", re.IGNORECASE),
+    re.compile(r"\bsub-?workers?\s+you\s+(?:spawn|launch|create)", re.IGNORECASE),
+)
 CLAUDE_COMMANDS = {"config", "doctor", "mcp", "install", "update", "auth", "help", "agents"}
+
+
+def _v2_enabled() -> bool:
+    """V2 routing behaviors fire only when WIZARD_CLAUDE_ROUTE_V2=1.
+
+    Kept deliberately narrow — a single env var so the master kill-switch
+    is a one-flip revert. Default off; opt in via env.
+    """
+    return (os.environ.get("WIZARD_CLAUDE_ROUTE_V2") or "").strip() == "1"
 
 
 def _register_managed_session(command_name: str, child_args: list[str], env: dict[str, str]) -> dict[str, Any]:
@@ -210,6 +230,10 @@ def classify_route(prompt: str) -> dict[str, Any]:
         return {"class": "standard", "reasons": ["no explicit prompt"]}
     if any(pattern.search(stripped) for pattern in DEEP_PATTERNS):
         return {"class": "deep", "reasons": ["deep-keyword"]}
+    # V2: orchestration detection runs before safe-cheap so long templated
+    # prompts don't fall into safe-cheap via keywords buried in the body.
+    if _v2_enabled() and any(p.search(stripped[:500]) for p in ORCHESTRATOR_PATTERNS):
+        return {"class": "orchestration-cheap", "reasons": ["team-app-orchestration"]}
     if any(pattern.search(stripped) for pattern in SAFE_CHEAP_PATTERNS):
         return {"class": "safe-cheap", "reasons": ["safe-cheap-pattern"]}
     if any(pattern.search(stripped) for pattern in CHEAP_CANDIDATE_PATTERNS):
@@ -227,6 +251,16 @@ def _settings_from_route(route: dict[str, Any], *, source: str, hint: dict[str, 
         effort = "low"
     elif route_class == "cheap-candidate":
         effort = "low"
+        # V2: continuation prompts ("go on", "continue") are 6.9% of local
+        # spend and today stay on Opus because only --effort changed. With
+        # the V2 gate on, also downshift the model — Haiku with the running
+        # cache context is plenty for a "keep going" ack.
+        if _v2_enabled():
+            model = (os.environ.get("WIZARD_CLAUDE_CHEAP_CANDIDATE_MODEL") or "haiku").strip()
+    elif route_class == "orchestration-cheap":
+        # V2: Team-App orchestration — drop to Sonnet by default (safer than
+        # Haiku for the longer structured prompts). Opt-out via env var.
+        model = (os.environ.get("WIZARD_CLAUDE_ORCH_MODEL") or "sonnet").strip()
     return {
         "route": route,
         "model": model,
