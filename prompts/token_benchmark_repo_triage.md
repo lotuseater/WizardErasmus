@@ -6,6 +6,8 @@ Rules:
 - Do not run builds or tests.
 - Prefer targeted search and short reads over whole-file reads where possible.
 - Keep the answer to at most 6 flat bullets.
+- Produce one compact final report, not phased narration.
+- Avoid multi-step framing like `first`, `next`, `to start`, or `then I would`.
 
 Task:
 

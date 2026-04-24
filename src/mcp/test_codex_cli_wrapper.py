@@ -155,6 +155,36 @@ def test_turn_request_injects_auto_continue_for_normal_prompt():
     assert text_item["text"].endswith("please add tests for the parser")
 
 
+def test_parse_wrapper_args_accepts_permission_mode():
+    profile, permission_mode, forwarded = codex_cli_wrapper._parse_wrapper_args(
+        ["--wizard-profile", "compact", "--wizard-permission-mode", "guarded", "exec", "-"]
+    )
+    assert profile == "compact"
+    assert permission_mode == "guarded"
+    assert forwarded == ["exec", "-"]
+
+
+def test_apply_wrapper_profile_defaults_to_full_permissions():
+    env_updates = codex_cli_wrapper._apply_wrapper_profile("full", "full_permissions")
+    assert env_updates["WIZARD_CODEX_PROFILE"] == "full"
+    assert env_updates["WIZARD_CODEX_PERMISSION_MODE"] == "full_permissions"
+    assert env_updates["WIZARD_CODEX_STOP_HOOKS"] == ""
+    assert env_updates["WIZARD_CODEX_STOP_HOOK_MAX_AUTO_STEERS"] == "0"
+
+
+def test_inject_permission_mode_cli_args_full_permissions(monkeypatch):
+    monkeypatch.setenv("WIZARD_CODEX_PERMISSION_MODE", "full_permissions")
+    rewritten = codex_cli_wrapper._inject_permission_mode_cli_args(["exec", "--json", "-"])
+    assert rewritten[:4] == ["--ask-for-approval", "never", "--sandbox", "danger-full-access"]
+
+
+def test_enabled_stop_hooks_disabled_in_full_permissions(monkeypatch):
+    monkeypatch.setenv("WIZARD_CODEX_PERMISSION_MODE", "full_permissions")
+    monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "premature_stop,caveat_hedge")
+    assert codex_cli_wrapper.enabled_stop_hooks() == []
+    assert codex_cli_wrapper.stop_hook_max_auto_steers() == 0
+
+
 def test_turn_request_orders_preflight_before_continuation(monkeypatch):
     monkeypatch.delenv("WIZARD_CODEX_DISABLE_PREFLIGHT", raising=False)
     state = codex_cli_wrapper.ProxyState()
@@ -639,6 +669,7 @@ def test_build_windows_command_leaves_exe_direct(monkeypatch):
 
 
 def test_handle_server_message_runs_stop_hook_and_auto_steers(monkeypatch):
+    monkeypatch.setenv("WIZARD_CODEX_PERMISSION_MODE", "guarded")
     monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "caveat_hedge")
     monkeypatch.setenv("WIZARD_CODEX_STOP_HOOK_MAX_AUTO_STEERS", "1")
     state = codex_cli_wrapper.ProxyState()
@@ -901,6 +932,7 @@ def test_handle_diag_routing_prints_json():
 
 
 def test_handle_server_message_respects_stop_hook_auto_steer_limit(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_CODEX_PERMISSION_MODE", "guarded")
     monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "caveat_hedge")
     monkeypatch.setenv("WIZARD_CODEX_STOP_HOOK_MAX_AUTO_STEERS", "0")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
@@ -930,6 +962,7 @@ def test_handle_server_message_respects_stop_hook_auto_steer_limit(monkeypatch, 
 
 
 def test_handle_server_message_passes_recent_prompts_to_premature_stop(monkeypatch):
+    monkeypatch.setenv("WIZARD_CODEX_PERMISSION_MODE", "guarded")
     monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "premature_stop")
     state = codex_cli_wrapper.ProxyState()
     state.set_thread_cwd("thread-prompts", r"c:\repo")
@@ -991,6 +1024,7 @@ def test_handle_server_message_passes_recent_prompts_to_premature_stop(monkeypat
 
 
 def test_run_exec_with_stop_hooks_resumes_once(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_CODEX_PERMISSION_MODE", "guarded")
     monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "caveat_hedge")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     calls = []

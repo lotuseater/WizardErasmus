@@ -141,6 +141,7 @@ Stop hook blocked your previous draft because it ended with hedge/punt language 
 - Re-check the repo/runtime state, execute the next concrete implementation or verification step, and only stop when you have a real completed outcome or a real external blocker.
 </codex-stop-hook>"""
 PROFILE_NAMES = {"full", "compact", "minimal", "long-session"}
+PERMISSION_MODES = {"full_permissions", "guarded"}
 ROUTING_CLASS_ORDER = ("safe-cheap", "cheap-candidate", "standard", "deep")
 CODEX_TOP_LEVEL_COMMANDS = {
     "exec",
@@ -213,6 +214,13 @@ def _current_profile() -> str:
     return "full"
 
 
+def _current_permission_mode() -> str:
+    raw = (os.environ.get("WIZARD_CODEX_PERMISSION_MODE") or "full_permissions").strip().lower()
+    if raw in PERMISSION_MODES:
+        return raw
+    return "full_permissions"
+
+
 def _profile_prefers_compact_resume() -> bool:
     return _current_profile() in {"compact", "minimal", "long-session"}
 
@@ -223,6 +231,10 @@ def _profile_allows_optional_context() -> bool:
 
 def _profile_name_for_payload() -> str:
     return _current_profile()
+
+
+def _permission_mode_for_payload() -> str:
+    return _current_permission_mode()
 
 
 def _default_codex_reasoning_effort(route_class: str) -> str:
@@ -387,6 +399,8 @@ def _hook_script_path(name: str) -> Path:
 
 
 def enabled_stop_hooks() -> list[str]:
+    if _current_permission_mode() == "full_permissions":
+        return []
     raw = os.environ.get("WIZARD_CODEX_STOP_HOOKS", "").strip()
     if not raw:
         return []
@@ -405,6 +419,8 @@ def enabled_stop_hooks() -> list[str]:
 
 
 def stop_hook_max_auto_steers() -> int:
+    if _current_permission_mode() == "full_permissions":
+        return 0
     raw = os.environ.get("WIZARD_CODEX_STOP_HOOK_MAX_AUTO_STEERS", "1").strip()
     try:
         value = int(raw)
@@ -2008,8 +2024,9 @@ def _build_windows_command(real_executable: Path, args: list[str]) -> list[str]:
     return ["cmd.exe", "/d", "/c", subprocess.list2cmdline(command)]
 
 
-def _parse_wrapper_args(argv: list[str]) -> tuple[str | None, list[str]]:
+def _parse_wrapper_args(argv: list[str]) -> tuple[str | None, str | None, list[str]]:
     profile: str | None = None
+    permission_mode: str | None = None
     forwarded: list[str] = []
     index = 0
     while index < len(argv):
@@ -2022,16 +2039,54 @@ def _parse_wrapper_args(argv: list[str]) -> tuple[str | None, list[str]]:
             profile = arg.split("=", 1)[1].strip().lower()
             index += 1
             continue
+        if arg == "--wizard-permission-mode" and index + 1 < len(argv):
+            permission_mode = argv[index + 1].strip().lower()
+            index += 2
+            continue
+        if arg.startswith("--wizard-permission-mode="):
+            permission_mode = arg.split("=", 1)[1].strip().lower()
+            index += 1
+            continue
         forwarded.append(arg)
         index += 1
-    return profile, forwarded
+    return profile, permission_mode, forwarded
 
 
-def _apply_wrapper_profile(profile: str | None) -> dict[str, str]:
+def _apply_wrapper_profile(profile: str | None, permission_mode: str | None = None) -> dict[str, str]:
     normalized = (profile or _current_profile()).strip().lower()
     if normalized not in PROFILE_NAMES:
         normalized = "full"
-    return {"WIZARD_CODEX_PROFILE": normalized}
+    normalized_permission_mode = (permission_mode or _current_permission_mode()).strip().lower()
+    if normalized_permission_mode not in PERMISSION_MODES:
+        normalized_permission_mode = "full_permissions"
+    env_updates = {
+        "WIZARD_CODEX_PROFILE": normalized,
+        "WIZARD_CODEX_PERMISSION_MODE": normalized_permission_mode,
+    }
+    if normalized_permission_mode == "full_permissions":
+        # Full-permissions mode is meant to minimize wrapper-induced churn.
+        env_updates["WIZARD_CODEX_STOP_HOOK_MAX_AUTO_STEERS"] = "0"
+        env_updates["WIZARD_CODEX_STOP_HOOKS"] = ""
+    return env_updates
+
+
+def _permission_mode_cli_settings(permission_mode: str) -> tuple[str, str]:
+    if permission_mode == "guarded":
+        return "workspace-write", "on-request"
+    return "danger-full-access", "never"
+
+
+def _inject_permission_mode_cli_args(args: list[str]) -> list[str]:
+    rewritten = list(args)
+    if not rewritten or rewritten[0] == "help" or any(arg in {"-h", "--help"} for arg in rewritten):
+        return rewritten
+    permission_mode = _current_permission_mode()
+    sandbox_mode, approval_policy = _permission_mode_cli_settings(permission_mode)
+    if not _has_cli_option(rewritten, {"-s", "--sandbox"}):
+        rewritten = ["--sandbox", sandbox_mode, *rewritten]
+    if not _has_cli_option(rewritten, {"-a", "--ask-for-approval"}):
+        rewritten = ["--ask-for-approval", approval_policy, *rewritten]
+    return rewritten
 
 
 def _split_exec_output_option(args: list[str]) -> tuple[list[str], str]:
@@ -2562,8 +2617,8 @@ def forward_cli(real_executable: Path, args: list[str], *, env_updates: dict[str
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(argv if argv is not None else sys.argv[1:])
-    wrapper_profile, argv = _parse_wrapper_args(raw_argv)
-    env_updates = _apply_wrapper_profile(wrapper_profile)
+    wrapper_profile, permission_mode, argv = _parse_wrapper_args(raw_argv)
+    env_updates = _apply_wrapper_profile(wrapper_profile, permission_mode)
 
     diag_status = _handle_diag(argv)
     if diag_status >= 0:
@@ -2595,6 +2650,7 @@ def main(argv: list[str] | None = None) -> int:
             return _run_loop(loop_args, child_args=child_args, env=child_env)
 
     real_executable = resolve_real_codex_executable()
+    argv = _inject_permission_mode_cli_args(argv)
 
     if argv and argv[0] == "app-server":
         os.environ.update(env_updates)

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,12 +19,15 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCENARIO = REPO_ROOT / "prompts" / "token_benchmark_repo_triage.md"
 DEFAULT_ARTIFACT_DIR = REPO_ROOT / "artifacts" / "token_benchmarks"
-POLICY_SIGNAL_FRAGMENTS = (
+COMMAND_POLICY_FRAGMENTS = (
     "rejected: blocked by policy",
+)
+STOP_HOOK_FRAGMENTS = (
     "hook block",
     "stop blocked",
     "wizard-codex] hook block",
 )
+PERMISSION_MODES = {"full_permissions", "guarded"}
 
 
 def _build_windows_command(command: str) -> list[str]:
@@ -112,10 +116,59 @@ def normalize_token_usage(usage: dict[str, Any] | None) -> dict[str, int]:
     }
 
 
-def detect_policy_interference(stderr_text: str) -> tuple[bool, list[str]]:
+def classify_policy_interference(stderr_text: str) -> dict[str, Any]:
     lowered = stderr_text.lower()
-    hits = [fragment for fragment in POLICY_SIGNAL_FRAGMENTS if fragment in lowered]
-    return bool(hits), hits
+    command_hits = [fragment for fragment in COMMAND_POLICY_FRAGMENTS if fragment in lowered]
+    stop_hook_hits = [fragment for fragment in STOP_HOOK_FRAGMENTS if fragment in lowered]
+    reasons: list[str] = []
+    if command_hits:
+        reasons.append("command_policy")
+    if stop_hook_hits:
+        reasons.append("stop_hook")
+    combined_hits = [*command_hits]
+    for hit in stop_hook_hits:
+        if hit not in combined_hits:
+            combined_hits.append(hit)
+    return {
+        "policy_interference_detected": bool(combined_hits),
+        "command_policy_interference_detected": bool(command_hits),
+        "stop_hook_interference_detected": bool(stop_hook_hits),
+        "stderr_policy_signals": combined_hits,
+        "policy_interference_reasons": reasons,
+    }
+
+
+def detect_policy_interference(stderr_text: str) -> tuple[bool, list[str]]:
+    classified = classify_policy_interference(stderr_text)
+    return bool(classified["policy_interference_detected"]), list(classified["stderr_policy_signals"])
+
+
+def resolve_permission_mode(explicit: str = "") -> str:
+    raw = (explicit or os.environ.get("WIZARD_CODEX_PERMISSION_MODE") or "full_permissions").strip().lower()
+    if raw in PERMISSION_MODES:
+        return raw
+    return "full_permissions"
+
+
+def permission_mode_settings(permission_mode: str) -> tuple[str, str]:
+    if permission_mode == "guarded":
+        return "workspace-write", "on-request"
+    return "danger-full-access", "never"
+
+
+def read_codex_config_settings() -> dict[str, str]:
+    config_path = Path.home() / ".codex" / "config.toml"
+    if not config_path.exists():
+        return {"sandbox_mode": "", "approval_policy": "", "native_hook_profile": ""}
+    try:
+        parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"sandbox_mode": "", "approval_policy": "", "native_hook_profile": ""}
+    return {
+        "sandbox_mode": str(parsed.get("sandbox_mode", "") or ""),
+        "approval_policy": str(parsed.get("approval_policy", "") or ""),
+        "native_hook_profile": str(parsed.get("native_hook_profile", "") or ""),
+    }
 
 
 def benchmark_valid(result: dict[str, Any]) -> bool:
@@ -138,9 +191,17 @@ def run_benchmark(
     codex_command: str,
     timeout_seconds: int,
     repo_root: Path,
+    permission_mode: str,
 ) -> dict[str, Any]:
     prompt_text = scenario_path.read_text(encoding="utf-8")
-    invocation = _build_windows_command(codex_command) + ["exec", "--json", "-"]
+    sandbox_mode, approval_policy = permission_mode_settings(permission_mode)
+    invocation = _build_windows_command(codex_command) + [
+        "--wizard-permission-mode",
+        permission_mode,
+        "exec",
+        "--json",
+        "-",
+    ]
     started = time.time()
     completed = subprocess.run(
         invocation,
@@ -155,7 +216,11 @@ def run_benchmark(
     thread_id, last_message, token_usage = parse_jsonl_events(completed.stdout or "")
     normalized = normalize_token_usage(token_usage)
     stderr_text = (completed.stderr or "")[:4000]
-    policy_interference, policy_signals = detect_policy_interference(stderr_text)
+    policy = classify_policy_interference(stderr_text)
+    config_settings = read_codex_config_settings()
+    stop_hooks_active = permission_mode != "full_permissions" and bool(
+        (os.environ.get("WIZARD_CODEX_STOP_HOOKS") or "").strip()
+    )
     result = {
         "label": label,
         "scenario_path": str(scenario_path),
@@ -164,11 +229,16 @@ def run_benchmark(
         "duration_seconds": duration,
         "cwd": str(repo_root),
         "codex_command": codex_command,
+        "permission_mode": permission_mode,
+        "sandbox_mode": sandbox_mode or config_settings.get("sandbox_mode", ""),
+        "approval_policy": approval_policy or config_settings.get("approval_policy", ""),
+        "stop_hooks_active": stop_hooks_active,
+        "wrapper_profile": str(os.environ.get("WIZARD_CODEX_PROFILE", "") or ""),
+        "native_hook_profile": config_settings.get("native_hook_profile", ""),
         "thread_id": thread_id,
         "exit_code": completed.returncode,
         "benchmark_valid": completed.returncode == 0 and bool(token_usage),
-        "policy_interference_detected": policy_interference,
-        "stderr_policy_signals": policy_signals,
+        **policy,
         "token_usage_raw": token_usage,
         "token_usage": normalized,
         "assistant_summary": last_message[:2000],
@@ -197,6 +267,13 @@ def compare_results(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
         "after_valid": benchmark_valid(after),
         "before_policy_interference": policy_interference(before),
         "after_policy_interference": policy_interference(after),
+        "before_command_policy_interference": bool(before.get("command_policy_interference_detected", False)),
+        "after_command_policy_interference": bool(after.get("command_policy_interference_detected", False)),
+        "before_stop_hook_interference": bool(before.get("stop_hook_interference_detected", False)),
+        "after_stop_hook_interference": bool(after.get("stop_hook_interference_detected", False)),
+        "before_permission_mode": str(before.get("permission_mode", "") or ""),
+        "after_permission_mode": str(after.get("permission_mode", "") or ""),
+        "same_scenario_sha256": str(before.get("scenario_sha256", "") or "") == str(after.get("scenario_sha256", "") or ""),
         "before": before_usage,
         "after": after_usage,
         "before_total_observed_tokens": before_total_observed,
@@ -215,8 +292,15 @@ def render_compare_markdown(report: dict[str, Any]) -> str:
         f"- after: `{report['after_label']}`",
         f"- before valid: `{report['before_valid']}`",
         f"- after valid: `{report['after_valid']}`",
+        f"- same scenario sha256: `{report['same_scenario_sha256']}`",
+        f"- before permission mode: `{report['before_permission_mode']}`",
+        f"- after permission mode: `{report['after_permission_mode']}`",
         f"- before policy interference: `{report['before_policy_interference']}`",
         f"- after policy interference: `{report['after_policy_interference']}`",
+        f"- before command policy interference: `{report['before_command_policy_interference']}`",
+        f"- after command policy interference: `{report['after_command_policy_interference']}`",
+        f"- before stop-hook interference: `{report['before_stop_hook_interference']}`",
+        f"- after stop-hook interference: `{report['after_stop_hook_interference']}`",
         "",
         "| Metric | Before | After | Delta |",
         "|---|---:|---:|---:|",
@@ -234,9 +318,12 @@ def render_compare_markdown(report: dict[str, Any]) -> str:
     lines.extend([
         "",
         "Notes:",
+        "- Compare like-for-like only when `same_scenario_sha256=true`.",
         "- `input_tokens` may already include cached input tokens depending on the upstream usage schema.",
         "- `total_observed_tokens` is the safer comparison metric in this repo: `input_tokens + output_tokens`.",
         "- `legacy_total_known_tokens` is retained only for backward comparison with older saved artifacts.",
+        "- `command_policy_interference` means command execution was rejected or rewritten by approval/sandbox policy.",
+        "- `stop_hook_interference` means the wrapper stop-hook layer forced extra continuation or recovery work.",
         "",
     ])
     return "\n".join(lines)
@@ -250,6 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--label", required=True)
     run_parser.add_argument("--scenario", default=str(DEFAULT_SCENARIO))
     run_parser.add_argument("--codex-command", default="codex")
+    run_parser.add_argument("--wizard-permission-mode", default="")
     run_parser.add_argument("--timeout-seconds", type=int, default=300)
     run_parser.add_argument("--output", default="")
 
@@ -271,6 +359,7 @@ def main(argv: list[str] | None = None) -> int:
             codex_command=args.codex_command,
             timeout_seconds=args.timeout_seconds,
             repo_root=REPO_ROOT,
+            permission_mode=resolve_permission_mode(args.wizard_permission_mode),
         )
         output_path = Path(args.output) if args.output else DEFAULT_ARTIFACT_DIR / f"live_codex_{args.label}.json"
         output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -46,8 +46,21 @@ Use this to measure a real Codex run on a fixed read-only benchmark task:
 py -3 scripts/benchmark_codex_token_usage.py run --label before_refactor --scenario prompts/token_benchmark_repo_triage.md
 ```
 
+The wrapper now supports explicit permission-mode benchmarking:
+
+```powershell
+py -3 scripts/benchmark_codex_token_usage.py run --label full_permissions_canary --wizard-permission-mode full_permissions
+py -3 scripts/benchmark_codex_token_usage.py run --label guarded_canary --wizard-permission-mode guarded
+```
+
 The script saves JSON results under `artifacts/token_benchmarks/`.
-Each result also records whether wrapper or policy interference was detected in stderr so noisy runs can be identified before comparing them.
+Each result records:
+
+- `permission_mode`, `sandbox_mode`, and `approval_policy`
+- `wrapper_profile` and `native_hook_profile`
+- `command_policy_interference_detected`
+- `stop_hook_interference_detected`
+- `policy_interference_reasons`
 
 To compare runs:
 
@@ -60,18 +73,20 @@ py -3 scripts/benchmark_codex_token_usage.py compare ^
 
 Interpretation:
 
-- Prefer a valid run with `policy_interference_detected=false`.
-- If all available runs are policy-interfered, treat the live benchmark as directional and rely on the deterministic effective-mode report for the cleaner structural comparison.
+- Prefer a valid run with both `command_policy_interference_detected=false` and `stop_hook_interference_detected=false`.
+- If all available runs are interfered, treat the live benchmark as directional and rely on the deterministic effective-mode report for the cleaner structural comparison.
 - Use `total_observed_tokens` as the main cross-run comparison metric.
 - `legacy_total_known_tokens` is kept only for backward comparison with older artifacts. It is a repo-local proxy that may double-count cached input if the upstream usage schema already includes cached tokens inside `input_tokens`.
+- Compare only runs with the same `scenario_sha256`.
+- Full permissions is not automatically cheaper. In this repo, the clean `guarded` run on the revised prompt was substantially cheaper than the clean `full_permissions` run because the looser mode allowed broader recursive probing and more timeout/error churn.
 
-Policy interference means the benchmarked Codex run did not execute as a clean read-only repo grounding pass. The wrapper or hook layer changed the path by:
+Interference means the benchmarked Codex run did not execute as a clean read-only repo grounding pass.
 
-- blocking or rejecting specific shell/tool commands
-- forcing continuation via stop hooks
-- injecting extra retries or recovery behavior that would not happen in a clean benchmark lane
+`command_policy_interference` means approval or sandbox policy rejected a command path.
 
-The benchmark script marks this when stderr contains policy/hook signals such as `rejected: blocked by policy`, `hook block`, or `stop blocked`.
+`stop_hook_interference` means the wrapper stop-hook layer forced extra continuation or recovery behavior after the model had already produced a draft.
+
+The script derives these flags from stderr signals such as `rejected: blocked by policy`, `hook block`, or `stop blocked`.
 
 ## Search Surface
 
