@@ -156,6 +156,20 @@ public:
         bool likely_transient = false;
     };
 
+    // Snapshot of the managed terminal sidecar, when the latest runtime session
+    // can be joined to one. Used to distinguish semantic terminal states such as
+    // plan mode or trust/permissions prompts from ordinary stalled execution.
+    struct ManagedTerminalSnapshot {
+        bool present = false;
+        std::string managed_session_id;
+        std::string provider;
+        std::string semantic_state;
+        std::string state;
+        std::string last_text_source;
+        std::string last_delivery_mode;
+        std::string last_no_focus_failure;
+    };
+
     // Returns the agent ids whose latest process uses exec transport.
     // Used by restoreMissingPendingResumeState to scan for failed runs.
     virtual std::vector<std::string> activeExecAgentIds() const = 0;
@@ -171,6 +185,12 @@ public:
 
     // Inspect the failed run record for an agent's latest process.
     virtual AgentFailedRunSnapshot agentFailedRunSnapshot(const std::string& agent_id) const = 0;
+
+    // Inspect the managed terminal sidecar joined to the agent's latest process.
+    [[nodiscard]] virtual ManagedTerminalSnapshot agentManagedTerminalSnapshot(
+        const std::string&) const {
+        return {};
+    }
 
     // Clear the failed-run record for an agent's latest process.
     virtual std::string getAgentLatestError(const std::string& agent_id) const = 0;

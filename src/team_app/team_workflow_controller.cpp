@@ -110,6 +110,17 @@ std::optional<int> parseLeadingInteger(std::string_view text) {
     }
 }
 
+bool isManagedPromptBlockedState(std::string_view state) {
+    return state == "trust_prompt" ||
+           state == "sandbox_setup" ||
+           state == "permissions_prompt" ||
+           state == "generic_question";
+}
+
+bool isManagedPlanModeState(std::string_view state) {
+    return state == "plan_mode";
+}
+
 std::string stripCommandTokenDecorationsLocal(std::string value) {
     value = trimCopy(std::move(value));
     while (!value.empty() &&
@@ -6412,6 +6423,11 @@ void TeamWorkflowController::recoverStalledAgents() {
             s_.agent_soft_nudge_progress_marker.erase(agent_id);
         };
         auto snap = delegate_->agentProcessSnapshot(agent_id);
+        const auto managed = delegate_->agentManagedTerminalSnapshot(agent_id);
+        const bool managed_prompt_blocked =
+            managed.present && isManagedPromptBlockedState(managed.semantic_state);
+        const bool managed_plan_mode =
+            managed.present && isManagedPlanModeState(managed.semantic_state);
         if (!snap.exists || snap.is_done) {
             s_.agent_last_stall_recovery_tick.erase(agent_id);
             s_.agent_stall_output_size.erase(agent_id);
@@ -6504,7 +6520,7 @@ void TeamWorkflowController::recoverStalledAgents() {
             }
         }
 
-        if (!snap.awaiting_response) {
+        if (!snap.awaiting_response && !managed_prompt_blocked && !managed_plan_mode) {
             const std::size_t output_size = snap.meaningful_output_size;
             auto size_it = s_.agent_stall_output_size.find(agent_id);
             auto soft_nudge_size_it = s_.agent_soft_nudge_output_size.find(agent_id);
@@ -6539,7 +6555,9 @@ void TeamWorkflowController::recoverStalledAgents() {
         }
         const double cpu_percent = delegate_->agentCpuUsagePercent(agent_id);
         bool stalled = false;
-        if (server_waiting) {
+        if (managed_prompt_blocked || managed_plan_mode) {
+            stalled = false;
+        } else if (server_waiting) {
             stalled = idle_ms >= idle_threshold_ms &&
                 server_wait_ms >= effective_server_wait_threshold_ms;
         } else {
@@ -6547,10 +6565,12 @@ void TeamWorkflowController::recoverStalledAgents() {
                 run_ms >= runtime_threshold_ms &&
                 cpu_percent <= max_cpu_percent;
         }
-        const bool soft_nudge_due = !server_waiting &&
+        const bool soft_nudge_due =
+            !managed_prompt_blocked &&
+            !server_waiting &&
             idle_ms >= soft_nudge_idle_ms &&
             run_ms >= soft_nudge_runtime_ms &&
-            cpu_percent <= max_cpu_percent;
+            (managed_plan_mode || cpu_percent <= max_cpu_percent);
         if (server_waiting &&
             server_wait_ms >= artifact_recovery_server_wait_ms &&
             isPrimaryWorkerId(agent_id) &&
@@ -6616,8 +6636,13 @@ void TeamWorkflowController::recoverStalledAgents() {
             if (soft_nudge_count < max_soft_nudges_without_progress &&
                 !soft_nudge_cooldown_active) {
                 std::ostringstream nudge_reason;
-                nudge_reason << "soft nudger after " << (idle_ms / 1000ULL)
-                             << "s without meaningful output";
+                if (managed_plan_mode) {
+                    nudge_reason << "managed terminal stayed in plan mode for "
+                                 << (idle_ms / 1000ULL) << "s";
+                } else {
+                    nudge_reason << "soft nudger after " << (idle_ms / 1000ULL)
+                                 << "s without meaningful output";
+                }
                 if (delegate_->nudgeStalledAgent(
                         agent_id,
                         "go on",

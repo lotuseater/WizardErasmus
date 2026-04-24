@@ -106,6 +106,7 @@ public:
     std::string summaryTextUtf8() const override;
     nlohmann::json buildSessionPreviewSnapshot() const override;
     nlohmann::json buildTerminalSnapshots() const override;
+    nlohmann::json buildManagedTerminalSnapshot() const override;
     [[nodiscard]] std::string runtimeModeLabel() const override;
     void queueTeamCreation(const std::string& task) override;
     void selectAgentForAutomation(const std::string& agent_id,
@@ -204,6 +205,8 @@ public:
                                     const std::string& agent_id) const override;
     AgentProcessSnapshot agentProcessSnapshot(const std::string& agent_id) const override;
     AgentFailedRunSnapshot agentFailedRunSnapshot(const std::string& agent_id) const override;
+    ManagedTerminalSnapshot agentManagedTerminalSnapshot(
+        const std::string& agent_id) const override;
     std::string getAgentLatestError(const std::string& agent_id) const override;
     void clearAgentFailedRun(const std::string& agent_id) override;
     bool abortStalledAgent(const std::string& agent_id,
@@ -679,6 +682,7 @@ private:
     bool console_pending_snapshot_dirty_ = false;
     bool console_pending_chat_dirty_ = false;
     bool console_pending_terminals_dirty_ = false;
+    bool console_pending_managed_terminals_dirty_ = false;
     bool console_pending_summary_dirty_ = false;
     bool console_force_ui_apply_ = false;
     bool console_runtime_launch_inflight_ = false;
@@ -764,10 +768,12 @@ private:
     std::string console_last_snapshot_payload_;
     std::string console_last_chat_payload_;
     std::string console_last_terminals_payload_;
+    std::string console_last_managed_terminals_payload_;
     std::string console_last_summary_text_;
     std::string console_snapshot_rev_;
     std::string console_chat_rev_;
     std::string console_terminals_rev_;
+    std::string console_managed_terminals_rev_;
     std::string console_summary_rev_;
     std::string console_last_inspect_error_;
     std::string console_last_inspect_status_;
@@ -787,6 +793,7 @@ private:
     nlohmann::json console_pending_snapshot_;
     nlohmann::json console_pending_chat_;
     nlohmann::json console_pending_terminals_;
+    nlohmann::json console_pending_managed_terminals_;
     std::string console_pending_summary_text_;
     unsigned long long console_last_ui_apply_tick_ = 0;
     unsigned long long console_last_successful_sync_tick_ = 0;

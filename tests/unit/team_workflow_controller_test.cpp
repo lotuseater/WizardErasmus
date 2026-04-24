@@ -102,6 +102,7 @@ public:
     std::map<std::string, std::vector<std::string>> active_tags_by_agent;
     std::map<std::string, AgentProcessSnapshot> process_snapshot_by_agent;
     std::map<std::string, AgentFailedRunSnapshot> failed_run_by_agent;
+    std::map<std::string, ManagedTerminalSnapshot> managed_snapshot_by_agent;
     std::map<std::string, std::string> derived_status_by_agent;
     std::map<std::string, std::string> transcript_by_agent;
     std::map<std::string, std::string> model_by_agent;
@@ -252,6 +253,15 @@ public:
 
     AgentFailedRunSnapshot agentFailedRunSnapshot(const std::string& agent_id) const override {
         if (const auto it = failed_run_by_agent.find(agent_id); it != failed_run_by_agent.end()) {
+            return it->second;
+        }
+        return {};
+    }
+
+    ManagedTerminalSnapshot agentManagedTerminalSnapshot(
+        const std::string& agent_id) const override {
+        if (const auto it = managed_snapshot_by_agent.find(agent_id);
+            it != managed_snapshot_by_agent.end()) {
             return it->second;
         }
         return {};
@@ -3667,6 +3677,90 @@ TEST(TeamWorkflowControllerTest, RecoverStalledAgentsFallsBackToWatchdogAfterSof
     ASSERT_EQ(delegate.aborted_agents.size(), 1u);
     EXPECT_EQ(delegate.aborted_agents[0].first, "worker-1");
     EXPECT_EQ(wf.agent_stall_recovery_count["worker-1"], 1);
+}
+
+TEST(TeamWorkflowControllerTest, RecoverStalledAgentsSoftNudgesManagedPlanModeWithoutAwaitingResponse) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.process_snapshot_by_agent["worker-1"] = {
+        .exists = true,
+        .uses_exec_transport = true,
+        .awaiting_response = false,
+        .waiting_for_server_reply = false,
+        .has_finished_run = false,
+        .completion_handled = true,
+        .backend_is_legacy_pipe = false,
+        .is_done = false,
+        .server_wait_ms = 0,
+        .idle_ms = 70000,
+        .run_ms = 70000,
+        .active_task_tag = "worker-1-task-1",
+        .meaningful_output_size = 128,
+    };
+    delegate.managed_snapshot_by_agent["worker-1"] = {
+        .present = true,
+        .managed_session_id = "managed-1",
+        .provider = "codex",
+        .semantic_state = "plan_mode",
+        .state = "running",
+    };
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.recoverStalledAgents();
+
+    ASSERT_EQ(delegate.nudges.size(), 1u);
+    EXPECT_EQ(delegate.nudges[0].agent_id, "worker-1");
+    EXPECT_EQ(delegate.nudges[0].prompt, "go on");
+    EXPECT_TRUE(delegate.aborted_agents.empty());
+}
+
+TEST(TeamWorkflowControllerTest, RecoverStalledAgentsDoesNotAbortManagedPromptBlockedSession) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.process_snapshot_by_agent["worker-1"] = {
+        .exists = true,
+        .uses_exec_transport = true,
+        .awaiting_response = false,
+        .waiting_for_server_reply = false,
+        .has_finished_run = false,
+        .completion_handled = true,
+        .backend_is_legacy_pipe = false,
+        .is_done = false,
+        .server_wait_ms = 0,
+        .idle_ms = 200000,
+        .run_ms = 500000,
+        .active_task_tag = "worker-1-task-1",
+        .meaningful_output_size = 128,
+    };
+    delegate.managed_snapshot_by_agent["worker-1"] = {
+        .present = true,
+        .managed_session_id = "managed-1",
+        .provider = "codex",
+        .semantic_state = "permissions_prompt",
+        .state = "running",
+    };
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.recoverStalledAgents();
+
+    EXPECT_TRUE(delegate.nudges.empty());
+    EXPECT_TRUE(delegate.aborted_agents.empty());
 }
 
 } // namespace

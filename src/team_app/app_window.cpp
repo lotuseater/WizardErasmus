@@ -4,6 +4,7 @@
 #include "console_snapshot_merge.h"
 #include "launch_profile_utils.h"
 #include "local_environment_note.h"
+#include "managed_terminal_registry.h"
 #include "platform_utils.h"
 #include "review_attention_utils.h"
 #include "task_project_path.h"
@@ -93,6 +94,53 @@ constexpr unsigned long long kSidebarArtFrameMs = 1400ULL;
 constexpr unsigned long long kDefaultConsoleInspectTimeoutMs = 5000ULL;
 constexpr std::string_view kActiveAwaitingResponseReason =
     "executing current turn; waiting on agent response";
+
+team_app::WorkflowDelegate::ManagedTerminalSnapshot managedTerminalSnapshotForAgent(
+    const nlohmann::json& managed,
+    const std::string& agent_id) {
+    team_app::WorkflowDelegate::ManagedTerminalSnapshot snapshot;
+    if (agent_id.empty() || !managed.is_array()) {
+        return snapshot;
+    }
+    for (const auto& entry : managed) {
+        if (!entry.is_object() || entry.value("agent_id", std::string{}) != agent_id) {
+            continue;
+        }
+        snapshot.present = true;
+        snapshot.managed_session_id = entry.value("managed_session_id", std::string{});
+        snapshot.provider = entry.value("provider", std::string{});
+        snapshot.semantic_state = entry.value("semantic_state", std::string{});
+        snapshot.state = entry.value("state", std::string{});
+        snapshot.last_text_source = entry.value("last_text_source", std::string{});
+        snapshot.last_delivery_mode = entry.value("last_delivery_mode", std::string{});
+        snapshot.last_no_focus_failure = entry.value("last_no_focus_failure", std::string{});
+        break;
+    }
+    return snapshot;
+}
+
+std::string managedTerminalReasonText(
+    const team_app::WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    const std::string provider = snapshot.provider.empty() ? "agent" : snapshot.provider;
+    const std::string provider_label =
+        provider == "codex" ? "Codex" : (provider == "claude" ? "Claude" : provider);
+    if (snapshot.semantic_state == "trust_prompt") {
+        return "waiting at " + provider_label + " trust prompt";
+    }
+    if (snapshot.semantic_state == "sandbox_setup") {
+        return "waiting at " + provider_label + " sandbox setup prompt";
+    }
+    if (snapshot.semantic_state == "permissions_prompt") {
+        return "waiting at " + provider_label + " permissions prompt";
+    }
+    if (snapshot.semantic_state == "generic_question") {
+        return "awaiting " + provider_label + " terminal question/approval";
+    }
+    if (snapshot.semantic_state == "plan_mode") {
+        return "stuck in " + provider_label + " plan mode";
+    }
+    return {};
+}
 
 std::string utf8PathString(const std::filesystem::path& path) {
     const std::u8string value = path.u8string();
@@ -6392,6 +6440,11 @@ std::string AppWindow::buildAgentStatusReason(const std::string& agent_id) const
     if (hasPendingResume(agent_id)) {
         return buildAgentAttentionSummary(agent_id);
     }
+    const ManagedTerminalSnapshot managed = agentManagedTerminalSnapshot(agent_id);
+    if (const std::string managed_reason = managedTerminalReasonText(managed);
+        !managed_reason.empty()) {
+        return managed_reason;
+    }
 
     std::string approval_state = buildApprovalState(agent_id);
     auto review_it = wf_.completion_review_states.find(agent_id);
@@ -6548,6 +6601,14 @@ std::string AppWindow::buildAgentStatusReason(const std::string& agent_id) const
 
 std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) const {
     std::vector<std::string> notes;
+    const ManagedTerminalSnapshot managed = agentManagedTerminalSnapshot(agent_id);
+    if (const std::string managed_reason = managedTerminalReasonText(managed);
+        !managed_reason.empty()) {
+        notes.push_back(managed_reason);
+        if (!managed.last_no_focus_failure.empty()) {
+            notes.push_back("managed_terminal_delivery_issue=" + managed.last_no_focus_failure);
+        }
+    }
     auto pending_it = wf_.pending_agent_resumes.find(agent_id);
     if (pending_it != wf_.pending_agent_resumes.end()) {
         const PendingResume& pending = pending_it->second;
@@ -8430,6 +8491,7 @@ void AppWindow::initializeConsoleWrapperMode() {
     console_last_snapshot_payload_.clear();
     console_last_chat_payload_.clear();
     console_last_terminals_payload_.clear();
+    console_last_managed_terminals_payload_.clear();
     console_last_summary_text_.clear();
     console_last_applied_profile_payload_.clear();
     console_profile_sync_payload_.clear();
@@ -8445,10 +8507,12 @@ void AppWindow::initializeConsoleWrapperMode() {
     console_pending_snapshot_ = nlohmann::json::object();
     console_pending_chat_ = nlohmann::json::array();
     console_pending_terminals_ = nlohmann::json::object();
+    console_pending_managed_terminals_ = nlohmann::json::array();
     console_pending_summary_text_.clear();
     console_pending_snapshot_dirty_ = false;
     console_pending_chat_dirty_ = false;
     console_pending_terminals_dirty_ = false;
+    console_pending_managed_terminals_dirty_ = false;
     console_pending_summary_dirty_ = false;
     console_wrapper_instance_id_ =
         automation_prefix_ + "_" + std::to_string(currentProcessIdPortable()) + "_" +
@@ -8870,6 +8934,7 @@ void AppWindow::startConsoleInspectRequest() {
         {"chat_rev", console_chat_rev_},
         {"summary_rev", console_summary_rev_},
         {"terminals_rev", console_terminals_rev_},
+        {"managed_terminals_rev", console_managed_terminals_rev_},
     };
     if (include_terminals && !selected_terminal_id.empty()) {
         inspect_request["terminal_agent_id"] = selected_terminal_id;
@@ -9057,6 +9122,20 @@ void AppWindow::applyConsoleInspectPayload(const nlohmann::json& payload) {
         }
     }
 
+    if (const auto it = payload.find("managed_terminals_rev");
+        it != payload.end() && it->is_string()) {
+        console_managed_terminals_rev_ = it->get<std::string>();
+    }
+    const auto managed_it = payload.find("managed_terminals");
+    if (managed_it != payload.end() && managed_it->is_array()) {
+        const std::string managed_payload = managed_it->dump();
+        if (managed_payload != console_last_managed_terminals_payload_) {
+            console_last_managed_terminals_payload_ = managed_payload;
+            console_pending_managed_terminals_ = *managed_it;
+            console_pending_managed_terminals_dirty_ = true;
+        }
+    }
+
     if (const auto it = payload.find("summary_rev");
         it != payload.end() && it->is_string()) {
         console_summary_rev_ = it->get<std::string>();
@@ -9086,6 +9165,7 @@ void AppWindow::flushPendingConsoleUiState(bool force) {
         console_pending_snapshot_dirty_ ||
         console_pending_chat_dirty_ ||
         console_pending_terminals_dirty_ ||
+        console_pending_managed_terminals_dirty_ ||
         console_pending_summary_dirty_;
     if (!has_pending) {
         return;
@@ -9126,6 +9206,12 @@ void AppWindow::flushPendingConsoleUiState(bool force) {
     if (console_pending_terminals_dirty_) {
         applyConsoleTerminalSnapshots(console_pending_terminals_);
         console_pending_terminals_dirty_ = false;
+        if (slice_console_updates || automationCommandPending()) {
+            return;
+        }
+    }
+    if (console_pending_managed_terminals_dirty_) {
+        console_pending_managed_terminals_dirty_ = false;
         if (slice_console_updates || automationCommandPending()) {
             return;
         }
@@ -12248,6 +12334,11 @@ AppWindow::agentFailedRunSnapshot(const std::string& agent_id) const {
     return snap;
 }
 
+WorkflowDelegate::ManagedTerminalSnapshot
+AppWindow::agentManagedTerminalSnapshot(const std::string& agent_id) const {
+    return managedTerminalSnapshotForAgent(buildManagedTerminalSnapshot(), agent_id);
+}
+
 std::string AppWindow::getAgentLatestError(const std::string& agent_id) const {
     AgentProcess* proc = latestProcessForAgent(agent_id);
     if (!proc) {
@@ -12902,6 +12993,25 @@ nlohmann::json AppWindow::buildTerminalSnapshots() const {
         };
     append(wf_.tree_agents);
     return terminals;
+}
+
+nlohmann::json AppWindow::buildManagedTerminalSnapshot() const {
+    if (console_wrapper_mode_) {
+        return console_pending_managed_terminals_dirty_ || console_last_managed_terminals_payload_.empty()
+            ? console_pending_managed_terminals_
+            : nlohmann::json::parse(console_last_managed_terminals_payload_, nullptr, false);
+    }
+    if (!runtime_host_) {
+        return nlohmann::json::array();
+    }
+    std::vector<team_app::runtime::SessionSnapshot> sessions;
+    for (auto* session : runtime_host_->allSessions()) {
+        if (!session) {
+            continue;
+        }
+        sessions.push_back(session->snapshot());
+    }
+    return team_app::buildManagedTerminalSnapshot(sessions);
 }
 
 void AppWindow::queueTeamCreation(const std::string& task) {
