@@ -26,7 +26,7 @@ public:
     std::string nextTag(const std::string& prefix);
 
     // ── Prompt routing (moved from AppWindow in Step 5c) ─────────
-    void routePromptToAgent(const std::string& agent_id,
+    bool routePromptToAgent(const std::string& agent_id,
                             const std::string& prompt,
                             bool add_chat_notice,
                             const std::string& tag_prefix);
@@ -168,6 +168,10 @@ private:
     void acceptCompletedResultWithoutReview(const std::string& subject_id,
                                             const std::string& reason,
                                             const std::string& schedule_reason);
+    bool maybeAcceptLightweightCreativeContribution(const std::string& subject_id,
+                                                    const std::string& response,
+                                                    const std::string& reason,
+                                                    const std::string& schedule_reason);
     void appendFollowUpItem(const std::string& source,
                             const std::string& mode,
                             const std::string& scope_kind,

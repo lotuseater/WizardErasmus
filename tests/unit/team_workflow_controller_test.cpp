@@ -935,6 +935,50 @@ TEST(TeamWorkflowControllerTest, RedirectGuardDoesNotResetOnInstructionTextAlone
               std::string::npos);
 }
 
+TEST(TeamWorkflowControllerTest,
+     ApplySupervisorDirectivesClearsStaleCompletionReviewBeforeRedirect) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising", {
+            makeAgent("worker-1", "Worker 1", "worker", "awaiting_review"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+    };
+    wf.last_completed_response["worker-1"] =
+        "I was counting the tram stops when the moon asked whether I had a spare ticket.";
+    wf.completion_review_states["worker-1"] = CompletionReviewState{
+        .primary_reviewer = "fenrus",
+        .active_review_round = 1,
+    };
+    team_app::ReviewGate gate;
+    gate.id = "review-gate-stale";
+    gate.scope_id = "worker-1";
+    gate.stage = "completion";
+    gate.blocking_reviewer = "fenrus";
+    gate.active = true;
+    gate.decision = "pending";
+    wf.review_gates[gate.id] = gate;
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+    const std::vector<std::string> allowed_targets = {"worker-1"};
+
+    const int applied = controller.applySupervisorDirectives(
+        "erasmus",
+        "worker-1: REDIRECT | Return only the exact single line now.",
+        &allowed_targets);
+
+    EXPECT_EQ(applied, 1);
+    EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
+    EXPECT_FALSE(wf.review_gates.contains("review-gate-stale"));
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches.front().agent_id, "worker-1");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.front().tag, "worker-1-redirect"));
+}
+
 TEST(TeamWorkflowControllerTest, FinishWorkerSubplanReviewCanLaunchDirectWorkerExecution) {
     TeamWorkflowState wf;
     wf.phase = Phase::Execution;
@@ -1455,6 +1499,116 @@ TEST(TeamWorkflowControllerTest, StartCompletionReviewWaitsWhenReviewerAlreadyHa
     ASSERT_TRUE(wf.completion_review_states.contains("worker-1"));
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "awaiting_review");
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "reviewing");
+}
+
+TEST(TeamWorkflowControllerTest,
+     StartCompletionReviewKeepsReviewerPausedWhenDispatchDidNotQueueATurn) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.cli_preset_label = "Codex";
+    wf.trust_status = "prompt_required";
+    wf.current_task_utf8 = "Write one line, then have Fenrus review it.";
+    wf.target_project_path = "C:/repo/team";
+    wf.active_worker_count = 1;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+    wf.worker_subplan_states["worker-1"].assignment = "Own the first line.";
+    wf.worker_subplan_states["worker-1"].plan = "EXECUTION_MODE: DIRECT\n- Write line 1.";
+    wf.last_completed_response["worker-1"] = "A concrete completed line for review.";
+
+    MockWorkflowDelegate delegate;
+    delegate.default_dispatch_result = false;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.startCompletionReview("worker-1");
+
+    ASSERT_TRUE(wf.pending_agent_resumes.contains("fenrus"));
+    ASSERT_TRUE(wf.completion_review_states.contains("worker-1"));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "awaiting_review");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "paused");
+}
+
+TEST(TeamWorkflowControllerTest,
+     HandleCompletedPromptAcceptsLightweightCreativeContributionWithoutReview) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "please write a simple surprising talk, each worker from a different perspective adds a line in text in turn";
+    wf.target_project_path = "C:/repo/team";
+    wf.active_worker_count = 3;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+    wf.worker_subplan_states["worker-1"].assignment =
+        "Perspective: skeptical commuter. Add exactly one line to the surprising talk.";
+    wf.worker_subplan_states["worker-1"].plan =
+        "EXECUTION_MODE: DIRECT\nOutput: line 1 from a skeptical commuter perspective.";
+
+    Workstream ws;
+    ws.id = "workstream-1";
+    ws.agent_id = "worker-1";
+    ws.meta.status = "working";
+    wf.workstreams[ws.id] = ws;
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "worker-1",
+        "worker-1-task-1",
+        "I was counting the tram stops when the moon asked whether I had a spare ticket.");
+
+    EXPECT_TRUE(wf.worker_finished["worker-1"]);
+    EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
+    EXPECT_EQ(wf.last_completed_response["worker-1"],
+              "I was counting the tram stops when the moon asked whether I had a spare ticket.");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "done");
+    EXPECT_TRUE(wf.workstreams["workstream-1"].accepted);
+}
+
+TEST(TeamWorkflowControllerTest,
+     HandleCompletedPromptRetriesLightweightCreativeContributionWhenReplyIsIntentText) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "please write a simple surprising talk, each worker from a different perspective adds a line in text in turn";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+    wf.worker_subplan_states["worker-1"].assignment =
+        "Perspective: skeptical commuter. Add exactly one line to the surprising talk.";
+    wf.worker_subplan_states["worker-1"].plan =
+        "EXECUTION_MODE: DIRECT\nOutput: line 1 from a skeptical commuter perspective.";
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "worker-1",
+        "worker-1-task-1",
+        "I'm checking the tone first, then I'll write the line from the commuter perspective.");
+
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "worker-1");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "worker-1-creative-retry-1"));
+    EXPECT_NE(delegate.dispatches.back().prompt.find("Return only the single concrete line"), std::string::npos);
+    EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "working");
 }
 
 TEST(TeamWorkflowControllerTest,
@@ -2114,7 +2268,7 @@ TEST(TeamWorkflowControllerTest,
     ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
     ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "fenrus"), nullptr);
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "planning");
-    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "reviewing");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "paused");
 }
 
 TEST(TeamWorkflowControllerTest,
@@ -2311,6 +2465,77 @@ TEST(TeamWorkflowControllerTest, ClearCompletionReviewTrackingRemovesSubjectScop
     EXPECT_TRUE(recovered);
     EXPECT_FALSE(wf.completion_review_states.contains("worker-9"));
     EXPECT_FALSE(wf.review_gates.contains("review-gate-fallback"));
+}
+
+TEST(TeamWorkflowControllerTest,
+     EnsureCompletionReviewActiveDoesNotFlipSubjectToReviewingWithoutEffectiveReviewerTurn) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.cli_preset_label = "Codex";
+    wf.trust_status = "prompt_required";
+    wf.tree_agents = {
+        makeAgent("fenrus", "Fenrus", "leader", "awaiting_review"),
+        makeAgent("worker-1", "Worker 1", "worker", "awaiting_review"),
+    };
+    wf.last_completed_response["worker-1"] = "A concrete completed line for review.";
+    wf.completion_review_states["worker-1"] = CompletionReviewState{
+        .primary_reviewer = "fenrus",
+        .active_review_round = 1,
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.default_dispatch_result = false;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.ensureCompletionReviewActive("worker-1");
+
+    EXPECT_FALSE(recovered);
+    ASSERT_TRUE(wf.pending_agent_resumes.contains("fenrus"));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "awaiting_review");
+    EXPECT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "reviewing");
+}
+
+TEST(TeamWorkflowControllerTest,
+     EnsureCompletionReviewActiveAcceptsConcreteLightweightCreativeContribution) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "please write a simple surprising talk, each worker from a different perspective adds a line in text in turn";
+    wf.target_project_path = "C:/repo/team";
+    wf.active_worker_count = 2;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+        makeAgent("worker-1", "Worker 1", "worker", "awaiting_review"),
+    };
+    wf.last_completed_response["worker-1"] =
+        "Perspective: skeptical commuter\n"
+        "I was counting the tram stops when the moon asked whether I had a spare ticket.";
+    wf.completion_review_states["worker-1"] = CompletionReviewState{
+        .primary_reviewer = "fenrus",
+        .active_review_round = 1,
+    };
+
+    Workstream ws;
+    ws.id = "workstream-1";
+    ws.agent_id = "worker-1";
+    ws.meta.status = "reviewing";
+    wf.workstreams[ws.id] = ws;
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.ensureCompletionReviewActive("worker-1");
+
+    EXPECT_TRUE(recovered);
+    EXPECT_TRUE(wf.worker_finished["worker-1"]);
+    EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "done");
+    EXPECT_TRUE(wf.workstreams["workstream-1"].accepted);
 }
 
 TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateRecoversExecAndLegacyTurns) {

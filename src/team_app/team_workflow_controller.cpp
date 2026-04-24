@@ -24,12 +24,30 @@ using namespace team_app;
 namespace {
 
 bool isExplicitSerialSharedFileContributionTask(const TeamWorkflowState& state);
+bool looksLikeOperationalInProgressReply(const std::string& response);
+std::string withReviewRoundTag(const std::string& prefix, int round);
 
 struct SharedFileProgressSnapshot {
     std::filesystem::path file_path;
     int non_empty_line_count = 0;
     std::string last_non_empty_line;
 };
+
+std::string trimMatchingQuotesLocal(std::string value) {
+    value = trimCopy(std::move(value));
+    if (value.size() >= 2) {
+        const char first = value.front();
+        const char last = value.back();
+        const bool matching =
+            (first == '"' && last == '"') ||
+            (first == '\'' && last == '\'') ||
+            (first == '`' && last == '`');
+        if (matching) {
+            value = trimCopy(value.substr(1, value.size() - 2));
+        }
+    }
+    return value;
+}
 
 // State audit constants (Step 5e — moved from app_window.cpp).
 constexpr unsigned long long kStateAuditIdleMs = 60000;
@@ -507,6 +525,139 @@ bool isExplicitSerialSharedFileContributionTask(const TeamWorkflowState& state) 
         }
     }
     return marker_hits >= 2;
+}
+
+bool isLightweightCreativeTurnTakingTask(const TeamWorkflowState& state,
+                                         const std::string& subject_id = {}) {
+    std::string corpus = state.current_task_utf8 + "\n" + state.erasmus_plan;
+    if (!subject_id.empty()) {
+        if (auto it = state.worker_subplan_states.find(subject_id); it != state.worker_subplan_states.end()) {
+            corpus += "\n" + it->second.assignment + "\n" + it->second.plan;
+        }
+    }
+    const std::string lower = toLowerCopy(corpus);
+    int marker_hits = 0;
+    static const std::vector<std::string> kCreativeMarkers = {
+        "different perspective",
+        "different perspectives",
+        "adds a line in text in turn",
+        "write line 1 of the talk",
+        "write line 2",
+        "write line 3",
+        "output: line",
+        "perspective:",
+        "surprising talk",
+        "turn-taking contributions",
+    };
+    for (const auto& marker : kCreativeMarkers) {
+        if (lower.find(marker) != std::string::npos) {
+            ++marker_hits;
+        }
+    }
+    return marker_hits >= 2 &&
+           !isExactCommandOperationalTask(state) &&
+           !isExplicitSerialSharedFileContributionTask(state);
+}
+
+std::optional<std::string> extractConcreteCreativeContribution(const std::string& response) {
+    if (looksLikeOperationalInProgressReply(response) || looksLikeTrivialOpeningResponse(response)) {
+        return std::nullopt;
+    }
+    std::istringstream stream(response);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(stream, line)) {
+        line = trimCopy(line);
+        if (!line.empty()) {
+            lines.push_back(line);
+        }
+    }
+    if (lines.empty()) {
+        return std::nullopt;
+    }
+
+    auto looks_like_meta = [](const std::string& candidate) {
+        const std::string lower = toLowerCopy(candidate);
+        static const std::vector<std::string> kMetaPrefixes = {
+            "i'm ", "i am ", "i’ll ", "i'll ", "assignment:", "output:", "perspective:",
+            "dependencies:", "current ", "review ", "previous ", "[team app]", "worker ",
+        };
+        for (const auto& prefix : kMetaPrefixes) {
+            if (startsWith(lower, prefix)) {
+                return true;
+            }
+        }
+        return lower.find("producing the single required artifact") != std::string::npos ||
+               lower.find("staying inside the assigned lane") != std::string::npos ||
+               lower.find("grounded in an everyday scene") != std::string::npos ||
+               lower.find("i'm checking") != std::string::npos;
+    };
+
+    for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+        std::string candidate = trimMatchingQuotesLocal(*it);
+        if (candidate.size() < 16 || looks_like_meta(candidate)) {
+            continue;
+        }
+        bool has_alpha = std::any_of(candidate.begin(), candidate.end(), [](unsigned char ch) {
+            return std::isalpha(ch) != 0;
+        });
+        if (!has_alpha) {
+            continue;
+        }
+        return candidate;
+    }
+    return std::nullopt;
+}
+
+std::string activeCompletionReviewerForSubject(const TeamWorkflowState& state,
+                                               const std::string& subject_id) {
+    auto it = state.completion_review_states.find(subject_id);
+    if (it == state.completion_review_states.end()) {
+        return {};
+    }
+    const CompletionReviewState& review = it->second;
+    if (!review.primary_review_complete) {
+        return review.primary_reviewer;
+    }
+    if (!review.primary_wants_revision &&
+        !review.secondary_reviewer.empty() &&
+        !review.secondary_review_complete) {
+        return review.secondary_reviewer;
+    }
+    return {};
+}
+
+std::string activeCompletionReviewTagForSubject(const TeamWorkflowState& state,
+                                                const std::string& subject_id) {
+    auto it = state.completion_review_states.find(subject_id);
+    if (it == state.completion_review_states.end()) {
+        return {};
+    }
+    const std::string reviewer_id = activeCompletionReviewerForSubject(state, subject_id);
+    if (reviewer_id.empty()) {
+        return {};
+    }
+    const int round = std::max(1, it->second.active_review_round > 0
+                                      ? it->second.active_review_round
+                                      : it->second.review_round + 1);
+    return withReviewRoundTag(subject_id + "-review-by-" + reviewer_id, round);
+}
+
+bool completionReviewHasEffectiveReviewerTurn(const TeamWorkflowState& state,
+                                              const WorkflowDelegate* delegate,
+                                              const std::string& subject_id) {
+    if (!delegate) {
+        return false;
+    }
+    const std::string reviewer_id = activeCompletionReviewerForSubject(state, subject_id);
+    if (reviewer_id.empty()) {
+        return false;
+    }
+    const std::string review_tag = activeCompletionReviewTagForSubject(state, subject_id);
+    if (!review_tag.empty() && delegate->agentHasTagActiveOrQueued(reviewer_id, review_tag)) {
+        return true;
+    }
+    return delegate->agentHasActiveOrPendingTurn(reviewer_id);
 }
 
 bool hasHexRun(const std::string& text, std::size_t min_run) {
@@ -1525,6 +1676,9 @@ std::string TeamWorkflowController::leaderBaselineStatus(const std::string& lead
     if (!isLeaderId(leader_id)) {
         return "waiting";
     }
+    if (hasPendingResume(leader_id)) {
+        return "paused";
+    }
 
     switch (s_.phase) {
     case Phase::Planning:
@@ -1555,13 +1709,16 @@ std::string TeamWorkflowController::leaderBaselineStatus(const std::string& lead
             if (finished) {
                 continue;
             }
-            if (!state.primary_review_complete && state.primary_reviewer == leader_id) {
+            if (!state.primary_review_complete &&
+                state.primary_reviewer == leader_id &&
+                completionReviewHasEffectiveReviewerTurn(s_, delegate_, subject_id)) {
                 return "reviewing";
             }
             if (state.primary_review_complete &&
                 !state.primary_wants_revision &&
                 !state.secondary_review_complete &&
-                state.secondary_reviewer == leader_id) {
+                state.secondary_reviewer == leader_id &&
+                completionReviewHasEffectiveReviewerTurn(s_, delegate_, subject_id)) {
                 return "reviewing";
             }
         }
@@ -2805,6 +2962,30 @@ bool TeamWorkflowController::promoteExactCommandArtifactAcceptanceIfReady(
     return true;
 }
 
+bool TeamWorkflowController::maybeAcceptLightweightCreativeContribution(
+    const std::string& subject_id,
+    const std::string& response,
+    const std::string& reason,
+    const std::string& schedule_reason) {
+    if (!isLightweightCreativeTurnTakingTask(s_, subject_id)) {
+        return false;
+    }
+    auto contribution = extractConcreteCreativeContribution(response);
+    if (!contribution) {
+        return false;
+    }
+    s_.last_completed_response[subject_id] = *contribution;
+    if (delegate_) {
+        delegate_->onChatLine(
+            ChatLineRole::Dim,
+            "System",
+            displayNameForAgentIdUtf8(subject_id) +
+                " returned a concrete owned creative contribution, so Team App accepted that lane without a blocking per-worker completion review.");
+    }
+    acceptCompletedResultWithoutReview(subject_id, reason, schedule_reason);
+    return true;
+}
+
 void TeamWorkflowController::onSubworkersDone(const std::string& worker_id) {
     auto it = s_.worker_subplan_states.find(worker_id);
     if (it == s_.worker_subplan_states.end() || it->second.synthesis_started) {
@@ -3116,19 +3297,28 @@ void TeamWorkflowController::startCompletionReview(const std::string& subject_id
         }
     }
 
-    if (!delegate_->agentHasActiveOrPendingTurn(state.primary_reviewer)) {
+    const bool reviewer_already_busy = delegate_->agentHasActiveOrPendingTurn(state.primary_reviewer);
+    bool review_dispatched = false;
+    if (!reviewer_already_busy) {
         std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.primary_reviewer, &state);
-        routePromptToAgent(
+        review_dispatched = routePromptToAgent(
             state.primary_reviewer,
             prompt,
             false,
             withReviewRoundTag(subject_id + "-review-by-" + state.primary_reviewer, state.active_review_round));
     }
     updateAgentStatus(subject_id, "awaiting_review");
-    if (isSubworkerId(subject_id)) {
-        updateAgentStatus(state.primary_reviewer, "reviewing_subworkers");
-    } else if (isLeaderId(state.primary_reviewer)) {
-        updateAgentStatus(state.primary_reviewer, "reviewing");
+    const bool effective_reviewer_turn =
+        review_dispatched || reviewer_already_busy ||
+        completionReviewHasEffectiveReviewerTurn(s_, delegate_, subject_id);
+    if (effective_reviewer_turn) {
+        if (isSubworkerId(subject_id)) {
+            updateAgentStatus(state.primary_reviewer, "reviewing_subworkers");
+        } else if (isLeaderId(state.primary_reviewer)) {
+            updateAgentStatus(state.primary_reviewer, "reviewing");
+        }
+    } else if (hasPendingResume(state.primary_reviewer)) {
+        updateAgentStatus(state.primary_reviewer, "paused");
     }
     markRelevantSupervisorsDirty(subject_id);
     rebuildInspectionState();
@@ -3136,11 +3326,11 @@ void TeamWorkflowController::startCompletionReview(const std::string& subject_id
 
 // ── Prompt routing (Step 5c) ───────────────────────────────────
 
-void TeamWorkflowController::routePromptToAgent(
+bool TeamWorkflowController::routePromptToAgent(
     const std::string& agent_id, const std::string& prompt,
     bool add_chat_notice, const std::string& tag_prefix) {
     if (agent_id.empty() || trimCopy(prompt).empty() || !delegate_) {
-        return;
+        return false;
     }
 
     const TreeAgent* agent = findTreeAgent(s_.tree_agents, agent_id);
@@ -3222,7 +3412,7 @@ void TeamWorkflowController::routePromptToAgent(
                 std::string label = agent ? toUtf8(agent->label) : displayNameForAgentIdUtf8(agent_id);
                 delegate_->onChatLine(ChatLineRole::Error, "System",
                     label + " paused before " + cli + " could start. " + detail);
-                return;
+                return false;
             }
         }
     }
@@ -3276,6 +3466,7 @@ void TeamWorkflowController::routePromptToAgent(
         std::string label = agent ? toUtf8(agent->label) : displayNameForAgentIdUtf8(agent_id);
         delegate_->onChatLine(ChatLineRole::Dim, "System", "Routed prompt to " + label + ".");
     }
+    return true;
 }
 
 // ── Completed prompt dispatch (Step 5c) ────────────────────────
@@ -3756,6 +3947,49 @@ void TeamWorkflowController::handleCompletedPrompt(
                 return;
             }
         }
+        if (maybeAcceptLightweightCreativeContribution(
+                base_id,
+                completion_response,
+                "Team App accepted the worker's concrete creative contribution without a blocking per-worker completion review",
+                "lightweight_creative_accepted")) {
+            return;
+        }
+        if (isLightweightCreativeTurnTakingTask(s_, base_id)) {
+            const int retry_count = s_.worker_redirects_without_progress[base_id];
+            if (retry_count < kMaxRedirectsWithoutProgress) {
+                delegate_->onChatLine(
+                    ChatLineRole::Error,
+                    "System",
+                    displayNameForAgentIdUtf8(base_id) +
+                        " returned narration or intent text instead of the owned line. Re-running that creative lane before review.");
+                std::string retry_prompt =
+                    "Return only the single concrete line or short contribution you directly own for this turn. "
+                    "Do not explain what you will do, do not narrate process, and do not include plan text. "
+                    "Write the actual line now.";
+                routePromptToAgent(
+                    base_id,
+                    retry_prompt,
+                    false,
+                    base_id + "-creative-retry-" + std::to_string(retry_count + 1));
+                ++s_.worker_redirects_without_progress[base_id];
+                updateWorkerLaneState(s_, base_id, [&](WorkerSubplanState::LaneStateSnapshot& lane_state) {
+                    lane_state.current_round = std::min(3, std::max(2, lane_state.current_round + 1));
+                    lane_state.round_objective = laneRoundObjectiveFor(lane_state.current_round);
+                    lane_state.convergence_status = "needs_rework";
+                    lane_state.open_blocker =
+                        "Previous reply described intent instead of returning the owned creative contribution.";
+                });
+                if (hasPendingResume(base_id)) {
+                    updateAgentStatus(base_id, "paused");
+                    syncWorkstreamStatus(base_id, "paused", "creative retry paused before the runtime could start");
+                } else {
+                    updateAgentStatus(base_id, "working");
+                    syncWorkstreamStatus(base_id, "working", "worker is re-running because the owned creative contribution was not returned");
+                }
+                rebuildInspectionState();
+                return;
+            }
+        }
         delegate_->requestEranaCommentary(
             base_id + "-review",
             promptIdentityForAgent(base_id) + " completed result under leader review",
@@ -4109,6 +4343,17 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
         clearCompletionReviewTracking(s_, subject_id);
         return true;
     }
+    if (maybeAcceptLightweightCreativeContribution(
+            subject_id,
+            s_.last_completed_response[subject_id],
+            "State audit accepted a concrete creative contribution and cleared the stale completion review",
+            "lightweight_creative_accepted")) {
+        delegate_->onStateAuditIssue(
+            "Recovered Lightweight Creative Contribution",
+            "Accepted `" + subject_id +
+                "` because its completion review was stale but the worker had already returned a concrete owned creative contribution.");
+        return true;
+    }
 
     // Exponential cooldown to avoid burning tokens on repeated recovery dispatches.
     // Backoff: 5s → 15s → 30s → 60s → 120s (capped).
@@ -4276,17 +4521,19 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
         if (!review_already_dispatched && !hasPendingResume(state.primary_reviewer)) {
             std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.primary_reviewer, &state);
             if (!prompt.empty()) {
-                routePromptToAgent(
+                const bool dispatched = routePromptToAgent(
                     state.primary_reviewer,
                     prompt,
                     false,
                     review_tag);
-                updateAgentStatus(subject_id, "reviewing");
-                delegate_->onStateAuditIssue(
-                    "Recovered Missing Completion Review Turn",
-                    "Reconstructed the primary completion review turn for `" + subject_id + "` on reviewer `" + state.primary_reviewer + "`.");
-                bump_cooldown();
-                return true;
+                updateAgentStatus(subject_id, "awaiting_review");
+                if (dispatched || completionReviewHasEffectiveReviewerTurn(s_, delegate_, subject_id)) {
+                    delegate_->onStateAuditIssue(
+                        "Recovered Missing Completion Review Turn",
+                        "Reconstructed the primary completion review turn for `" + subject_id + "` on reviewer `" + state.primary_reviewer + "`.");
+                    bump_cooldown();
+                    return true;
+                }
             }
         }
         if (isSubworkerId(subject_id) || state.secondary_reviewer.empty()) {
@@ -4314,17 +4561,19 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
             if (!review_already_dispatched && !hasPendingResume(state.secondary_reviewer)) {
                 std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.secondary_reviewer, &state);
                 if (!prompt.empty()) {
-                    routePromptToAgent(
+                    const bool dispatched = routePromptToAgent(
                         state.secondary_reviewer,
                         prompt,
                         false,
                         review_tag);
-                    updateAgentStatus(subject_id, "reviewing");
-                    delegate_->onStateAuditIssue(
-                        "Recovered Missing Completion Review Turn",
-                        "Reconstructed the secondary completion review turn for `" + subject_id + "` on reviewer `" + state.secondary_reviewer + "`.");
-                    bump_cooldown();
-                    return true;
+                    updateAgentStatus(subject_id, "awaiting_review");
+                    if (dispatched || completionReviewHasEffectiveReviewerTurn(s_, delegate_, subject_id)) {
+                        delegate_->onStateAuditIssue(
+                            "Recovered Missing Completion Review Turn",
+                            "Reconstructed the secondary completion review turn for `" + subject_id + "` on reviewer `" + state.secondary_reviewer + "`.");
+                        bump_cooldown();
+                        return true;
+                    }
                 }
             }
             if (!state.primary_review_complete || state.primary_wants_revision) {
@@ -4497,6 +4746,18 @@ bool TeamWorkflowController::ensureCriticalReviewTurnsActive() {
         missing_reviews.push_back(subject_id);
     }
     for (const auto& subject_id : missing_reviews) {
+        if (maybeAcceptLightweightCreativeContribution(
+                subject_id,
+                s_.last_completed_response[subject_id],
+                "State audit accepted a concrete creative contribution without opening a blocking per-worker completion review",
+                "lightweight_creative_accepted")) {
+            delegate_->onStateAuditIssue(
+                "Recovered Lightweight Creative Approval Flow",
+                "Accepted `" + subject_id +
+                    "` because a concrete creative contribution already existed and no separate completion review was needed.");
+            changed = true;
+            continue;
+        }
         startCompletionReview(subject_id);
         delegate_->onStateAuditIssue(
             "Recovered Missing Approval Flow",
@@ -5578,12 +5839,19 @@ int TeamWorkflowController::applySupervisorDirectives(const std::string& supervi
         }
         if (s_.completion_review_states.contains(directive.worker_id) &&
             !delegate_->agentHasActiveOrPendingTurn(directive.worker_id)) {
-            delegate_->onChatLine(ChatLineRole::Dim, "System",
-                displayNameForAgentIdUtf8(supervisor_id) + " wanted to redirect " +
-                    displayNameForAgentIdUtf8(directive.worker_id) +
-                    " but it is awaiting completion review.",
-                true);
-            continue;
+            if (completionReviewHasEffectiveReviewerTurn(s_, delegate_, directive.worker_id)) {
+                delegate_->onChatLine(ChatLineRole::Dim, "System",
+                    displayNameForAgentIdUtf8(supervisor_id) + " wanted to redirect " +
+                        displayNameForAgentIdUtf8(directive.worker_id) +
+                        " but it is awaiting completion review.",
+                    true);
+                continue;
+            }
+            clearCompletionReviewTracking(s_, directive.worker_id);
+            delegate_->onStateAuditIssue(
+                "Cleared Stale Completion Review For Supervisor Redirect",
+                "Removed stale completion review ownership from `" + directive.worker_id +
+                    "` because " + supervisor_id + " needed to redirect the lane and no effective reviewer turn existed.");
         }
 
         std::string label = displayNameForAgentIdUtf8(directive.worker_id);
