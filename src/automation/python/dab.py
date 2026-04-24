@@ -162,6 +162,14 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
+OPEN_EXISTING = 3
+ATTACH_PARENT_PROCESS = 0xFFFFFFFF
+
 # Determine actual DPI awareness level the process ended up with.
 # SetProcessDpiAwareness can silently fail if already set by runtime/manifest.
 _PROCESS_DPI_AWARENESS = -1  # unknown
@@ -217,6 +225,72 @@ class INPUT(ctypes.Structure):
         ("type", ctypes.wintypes.DWORD),
         ("union", INPUT_UNION),
     ]
+
+
+class _KEY_EVENT_UNION(ctypes.Union):
+    _fields_ = [
+        ("UnicodeChar", ctypes.wintypes.WCHAR),
+        ("AsciiChar", ctypes.c_char),
+    ]
+
+
+class KEY_EVENT_RECORD(ctypes.Structure):
+    _fields_ = [
+        ("bKeyDown", ctypes.wintypes.BOOL),
+        ("wRepeatCount", ctypes.wintypes.WORD),
+        ("wVirtualKeyCode", ctypes.wintypes.WORD),
+        ("wVirtualScanCode", ctypes.wintypes.WORD),
+        ("uChar", _KEY_EVENT_UNION),
+        ("dwControlKeyState", ctypes.wintypes.DWORD),
+    ]
+
+
+class _INPUT_RECORD_EVENT(ctypes.Union):
+    _fields_ = [
+        ("KeyEvent", KEY_EVENT_RECORD),
+    ]
+
+
+class INPUT_RECORD(ctypes.Structure):
+    _fields_ = [
+        ("EventType", ctypes.wintypes.WORD),
+        ("Event", _INPUT_RECORD_EVENT),
+    ]
+
+
+KEY_EVENT = 0x0001
+LEFT_CTRL_PRESSED = 0x0008
+RIGHT_CTRL_PRESSED = 0x0004
+SHIFT_PRESSED = 0x0010
+LEFT_ALT_PRESSED = 0x0002
+RIGHT_ALT_PRESSED = 0x0001
+
+
+kernel32.AttachConsole.argtypes = [ctypes.wintypes.DWORD]
+kernel32.AttachConsole.restype = ctypes.wintypes.BOOL
+kernel32.FreeConsole.argtypes = []
+kernel32.FreeConsole.restype = ctypes.wintypes.BOOL
+kernel32.CreateFileW.argtypes = [
+    ctypes.wintypes.LPCWSTR,
+    ctypes.wintypes.DWORD,
+    ctypes.wintypes.DWORD,
+    ctypes.c_void_p,
+    ctypes.wintypes.DWORD,
+    ctypes.wintypes.DWORD,
+    ctypes.wintypes.HANDLE,
+]
+kernel32.CreateFileW.restype = ctypes.wintypes.HANDLE
+kernel32.WriteConsoleInputW.argtypes = [
+    ctypes.wintypes.HANDLE,
+    ctypes.POINTER(INPUT_RECORD),
+    ctypes.wintypes.DWORD,
+    ctypes.POINTER(ctypes.wintypes.DWORD),
+]
+kernel32.WriteConsoleInputW.restype = ctypes.wintypes.BOOL
+kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
+user32.VkKeyScanW.argtypes = [ctypes.wintypes.WCHAR]
+user32.VkKeyScanW.restype = ctypes.c_short
 
 
 def _virtual_screen():
@@ -1899,6 +1973,137 @@ def _sendinput_keys(keys):
         time.sleep(0.02)
 
 
+def _modifier_state_for_vk(vk):
+    if vk == 0x11:
+        return LEFT_CTRL_PRESSED
+    if vk == 0x10:
+        return SHIFT_PRESSED
+    if vk == 0x12:
+        return LEFT_ALT_PRESSED
+    return 0
+
+
+def _make_console_key_event(*, key_down, vk=0, char="", control_state=0):
+    record = INPUT_RECORD()
+    record.EventType = KEY_EVENT
+    record.Event.KeyEvent.bKeyDown = 1 if key_down else 0
+    record.Event.KeyEvent.wRepeatCount = 1
+    record.Event.KeyEvent.wVirtualKeyCode = int(vk)
+    record.Event.KeyEvent.wVirtualScanCode = 0
+    record.Event.KeyEvent.uChar.UnicodeChar = char or "\x00"
+    record.Event.KeyEvent.dwControlKeyState = int(control_state)
+    return record
+
+
+def _console_records_for_keys(keys):
+    records = []
+    parts = keys.split()
+    for part in parts:
+        modifiers, vk, chars = _parse_key_combo(part)
+        control_state = 0
+        for modifier in modifiers:
+            control_state |= _modifier_state_for_vk(modifier)
+            records.append(_make_console_key_event(key_down=True, vk=modifier, control_state=control_state))
+        if vk is not None:
+            records.append(_make_console_key_event(key_down=True, vk=vk, control_state=control_state))
+            records.append(_make_console_key_event(key_down=False, vk=vk, control_state=control_state))
+        elif chars:
+            for ch in chars:
+                records.append(_make_console_key_event(key_down=True, char=ch, control_state=control_state))
+                records.append(_make_console_key_event(key_down=False, char=ch, control_state=control_state))
+        for modifier in reversed(modifiers):
+            records.append(_make_console_key_event(key_down=False, vk=modifier, control_state=control_state))
+    return records
+
+
+def _console_records_for_text(text):
+    records = []
+    for ch in str(text):
+        vk_scan = int(user32.VkKeyScanW(ch))
+        if vk_scan == -1:
+            records.append(_make_console_key_event(key_down=True, char=ch))
+            records.append(_make_console_key_event(key_down=False, char=ch))
+            continue
+        vk = vk_scan & 0xFF
+        shift_flags = (vk_scan >> 8) & 0xFF
+        control_state = 0
+        modifiers = []
+        if shift_flags & 0x01:
+            modifiers.append(0x10)
+        if shift_flags & 0x02:
+            modifiers.append(0x11)
+        if shift_flags & 0x04:
+            modifiers.append(0x12)
+        for modifier in modifiers:
+            control_state |= _modifier_state_for_vk(modifier)
+            records.append(_make_console_key_event(key_down=True, vk=modifier, control_state=control_state))
+        records.append(_make_console_key_event(key_down=True, vk=vk, char=ch, control_state=control_state))
+        records.append(_make_console_key_event(key_down=False, vk=vk, char=ch, control_state=control_state))
+        for modifier in reversed(modifiers):
+            records.append(_make_console_key_event(key_down=False, vk=modifier, control_state=control_state))
+    return records
+
+
+def _with_attached_console(pid, callback):
+    pid = int(pid)
+    kernel32.FreeConsole()
+    if not kernel32.AttachConsole(pid):
+        raise RuntimeError(f"AttachConsole({pid}) failed: {ctypes.GetLastError()}")
+    handle = kernel32.CreateFileW(
+        "CONIN$",
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        OPEN_EXISTING,
+        0,
+        None,
+    )
+    if handle in (0, INVALID_HANDLE_VALUE):
+        kernel32.FreeConsole()
+        raise RuntimeError(f"CreateFileW(CONIN$) failed: {ctypes.GetLastError()}")
+    try:
+        return callback(handle)
+    finally:
+        kernel32.CloseHandle(handle)
+        kernel32.FreeConsole()
+
+
+def _write_console_input(pid, records):
+    if not records:
+        return {"status": "ok", "written": 0}
+
+    def writer(handle):
+        array_type = INPUT_RECORD * len(records)
+        payload = array_type(*records)
+        written = ctypes.wintypes.DWORD()
+        ok = kernel32.WriteConsoleInputW(handle, payload, len(records), ctypes.byref(written))
+        if not ok:
+            raise RuntimeError(f"WriteConsoleInputW failed: {ctypes.GetLastError()}")
+        return {"status": "ok", "written": int(written.value)}
+
+    return _with_attached_console(pid, writer)
+
+
+def cmd_console_text(pid, text):
+    """Inject literal text into a console input buffer without focusing its window."""
+    try:
+        records = _console_records_for_text(text)
+        result = _write_console_input(pid, records)
+        j({"status": "ok", "method": "writeconsoleinput", "pid": int(pid), **result})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def cmd_console_keys(pid, keys):
+    """Inject console key events without focusing the console window."""
+    try:
+        records = _console_records_for_keys(str(keys))
+        result = _write_console_input(pid, records)
+        j({"status": "ok", "method": "writeconsoleinput", "pid": int(pid), **result})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
 def cmd_find_child(hwnd, class_pattern):
     """Find child windows matching a class name pattern (regex).
     Returns the first match — useful for quickly finding Chrome_RenderWidgetHostHWND.
@@ -3272,6 +3477,8 @@ def main():
         "get_pixel":       (cmd_get_pixel, 3),
         # Background text
         "post_text":       (cmd_post_text, 2),
+        "console_text":    (cmd_console_text, 2),
+        "console_keys":    (cmd_console_keys, 2),
         # Element waiting
         "wait_element":    (cmd_wait_element, [2, 3]),
         # OCR

@@ -84,6 +84,14 @@ def dab_post_keys(hwnd: int, keys: str) -> Dict:
     return run_dab("post_keys", hwnd, keys)
 
 
+def dab_console_text(pid: int, text: str) -> Dict:
+    return run_dab("console_text", pid, text)
+
+
+def dab_console_keys(pid: int, keys: str) -> Dict:
+    return run_dab("console_keys", pid, keys)
+
+
 def dab_focus(hwnd: int) -> Dict:
     return run_dab("focus", hwnd)
 
@@ -155,10 +163,20 @@ def _inject_text_with_fallback(
     text: str,
     *,
     observer: Optional[Callable[[], str]] = None,
+    console_pid: int | None = None,
     allow_focus_fallback: bool = True,
 ) -> str:
     before = observer() if observer is not None else None
+    if console_pid:
+        dab_console_text(int(console_pid), text)
+        time.sleep(0.1)
+        dab_console_text(int(console_pid), "\r")
+        time.sleep(0.05)
+        dab_console_keys(int(console_pid), "{ENTER}")
+        if _background_change_verified(observer, before):
+            return "console_success"
     dab_post_text(hwnd, text)
+    time.sleep(0.1)
     dab_post_keys(hwnd, "{ENTER}")
     if _background_change_verified(observer, before):
         return "background_success"
@@ -175,9 +193,14 @@ def _press_keys_with_fallback(
     keys: str,
     *,
     observer: Optional[Callable[[], str]] = None,
+    console_pid: int | None = None,
     allow_focus_fallback: bool = True,
 ) -> str:
     before = observer() if observer is not None else None
+    if console_pid:
+        dab_console_keys(int(console_pid), keys)
+        if _background_change_verified(observer, before):
+            return "console_success"
     dab_post_keys(hwnd, keys)
     if _background_change_verified(observer, before):
         return "background_success"
@@ -221,10 +244,13 @@ def build_dab_injector(
     """
 
     def injector(text: str) -> None:
+        session = managed_terminal.load_session(session_id) if session_id else None
+        console_pid = int(session.get("process_pid") or 0) if session else 0
         delivery_mode = _inject_text_with_fallback(
             hwnd,
             text,
             observer=observer,
+            console_pid=console_pid or None,
             allow_focus_fallback=allow_focus_fallback,
         )
         if session_id:
@@ -247,10 +273,13 @@ def build_dab_press_keys(
     """Try no-focus keys first, then fall back to focused SendInput."""
 
     def press(keys: str) -> None:
+        session = managed_terminal.load_session(session_id) if session_id else None
+        console_pid = int(session.get("process_pid") or 0) if session else 0
         delivery_mode = _press_keys_with_fallback(
             hwnd,
             keys,
             observer=observer,
+            console_pid=console_pid or None,
             allow_focus_fallback=allow_focus_fallback,
         )
         if session_id:
@@ -343,7 +372,12 @@ def terminal_write_input(
     if target_hwnd is None:
         return {"status": "error", "msg": "managed terminal session has no hwnd", "session": session}
     observer = build_dab_observer(int(target_hwnd))
-    delivery_mode = _inject_text_with_fallback(int(target_hwnd), text, observer=observer)
+    delivery_mode = _inject_text_with_fallback(
+        int(target_hwnd),
+        text,
+        observer=observer,
+        console_pid=int(session.get("process_pid") or 0) or None,
+    )
     managed_terminal.update_session(
         str(session["session_id"]),
         last_delivery_mode=delivery_mode,
@@ -373,7 +407,12 @@ def terminal_send_keys(
     if target_hwnd is None:
         return {"status": "error", "msg": "managed terminal session has no hwnd", "session": session}
     observer = build_dab_observer(int(target_hwnd))
-    delivery_mode = _press_keys_with_fallback(int(target_hwnd), keys, observer=observer)
+    delivery_mode = _press_keys_with_fallback(
+        int(target_hwnd),
+        keys,
+        observer=observer,
+        console_pid=int(session.get("process_pid") or 0) or None,
+    )
     managed_terminal.update_session(
         str(session["session_id"]),
         last_delivery_mode=delivery_mode,

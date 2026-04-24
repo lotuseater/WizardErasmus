@@ -96,6 +96,7 @@ def create_session(
         "capabilities": list(capabilities),
         "managed": True,
         "hwnd": None,
+        "process_pid": None,
         "state": "launched",
         "semantic_adapter": semantic_adapter or provider,
         "last_delivery_mode": "",

@@ -444,7 +444,24 @@ class IdleWatchLoop:
         else:
             self.injector(keys)
 
+    def _wait_for_snapshot_change(
+        self,
+        previous_snapshot: str,
+        *,
+        timeout: float = 2.0,
+        poll_period: float = 0.1,
+    ) -> str:
+        deadline = self.clock() + timeout
+        latest = previous_snapshot
+        while self.clock() < deadline:
+            self.sleep_fn(poll_period)
+            latest = self.observer()
+            if latest != previous_snapshot:
+                return latest
+        return latest
+
     def _apply_menu_decision(self, decision: MenuDecision, snapshot: Optional[str] = None) -> None:
+        current_snapshot = snapshot or (self.baseline or "")
         if decision.kind == "plan":
             if self.plan_menu_answer_count == 0:
                 down_presses = 1            # move from "Yes" to "No"
@@ -462,12 +479,15 @@ class IdleWatchLoop:
             navigation = ["{DOWN}"] * down_presses
         else:
             override = decision.override_text
-            navigation = _menu_navigation_keys(snapshot or (self.baseline or ""), decision)
+            navigation = _menu_navigation_keys(current_snapshot, decision)
 
         for key in navigation:
             self._send_keys(key)
         self._send_keys("{ENTER}")
         if override:
+            latest_snapshot = self._wait_for_snapshot_change(current_snapshot)
+            if latest_snapshot:
+                self.baseline = latest_snapshot
             self.sleep_fn(self.menu_type_gap)
             self.injector(override)
         self.menu_answer_count += 1
@@ -782,10 +802,19 @@ def _launch_pwsh_for_loop(
     popen_kwargs = {"env": env}
     if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-    launcher(
+    proc = launcher(
         ["pwsh", "-NoLogo", "-NoExit", "-Command", launch_script],
         **popen_kwargs,
     )
+    updated = managed_terminal.update_session(
+        str(session["session_id"]),
+        process_pid=int(getattr(proc, "pid", 0) or 0),
+        state="launch_requested",
+    )
+    if isinstance(updated, dict):
+        merged = dict(session)
+        merged.update(updated)
+        return merged
     return session
 
 

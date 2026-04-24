@@ -13,7 +13,9 @@ from ai_wrappers._dab_bridge import (
     dab_read_window_text,
     dab_screenshot,
     terminal_capture_checkpoint,
+    terminal_send_keys,
     terminal_status,
+    terminal_write_input,
 )
 from ai_wrappers.idle_watch_loop import GENERIC_MENU_OVERRIDE, PLAN_FIRST_PASS_OVERRIDE
 from ai_wrappers.idle_watch_loop import wait_for_window_hwnd
@@ -161,6 +163,38 @@ def _wait_until_state_changes(
     pytest.fail(f"state {original_state!r} did not change before timeout")
 
 
+def _wait_for_window_text(
+    hwnd: int,
+    pattern: str,
+    *,
+    timeout: float = 30.0,
+) -> str:
+    deadline = time.time() + timeout
+    latest = ""
+    while time.time() < deadline:
+        latest = dab_read_window_text(hwnd) or ""
+        if pattern in latest:
+            return latest
+        time.sleep(0.5)
+    pytest.fail(f"timed out waiting for {pattern!r} in window text; last={latest!r}")
+
+
+def _wait_for_any_window_text(
+    hwnd: int,
+    patterns: list[str],
+    *,
+    timeout: float = 30.0,
+) -> str:
+    deadline = time.time() + timeout
+    latest = ""
+    while time.time() < deadline:
+        latest = dab_read_window_text(hwnd) or ""
+        if any(pattern in latest for pattern in patterns):
+            return latest
+        time.sleep(0.5)
+    pytest.fail(f"timed out waiting for any of {patterns!r} in window text; last={latest!r}")
+
+
 def _finalize_session(proc: subprocess.Popen, session_id: str, artifact_dir: Path) -> dict:
     final = terminal_capture_checkpoint("final", session_id=session_id, artifact_dir=str(artifact_dir))
     assert final["status"] == "ok"
@@ -197,6 +231,31 @@ def _launch_generic_menu_harness(artifact_dir: Path) -> tuple[subprocess.Popen, 
     script_path.write_text(
         f"""$Host.UI.RawUI.WindowTitle = '{title}'
 $selected = 1
+function Read-LinePrompt([string]$label) {{
+    $buffer = ''
+    Write-Host ($label + ': ') -NoNewline
+    while ($true) {{
+        $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+        switch ($key.VirtualKeyCode) {{
+            13 {{
+                Write-Host ''
+                return $buffer
+            }}
+            8 {{
+                if ($buffer.Length -gt 0) {{
+                    $buffer = $buffer.Substring(0, $buffer.Length - 1)
+                    Write-Host "`b `b" -NoNewline
+                }}
+            }}
+            default {{
+                if ($key.Character) {{
+                    $buffer += $key.Character
+                    Write-Host $key.Character -NoNewline
+                }}
+            }}
+        }}
+    }}
+}}
 function Show-Menu {{
     Clear-Host
     Write-Host 'Pick a deployment target:'
@@ -222,7 +281,7 @@ while ($true) {{
         13 {{
             Clear-Host
             Write-Host ("Selected: " + $selected)
-            $override = Read-Host 'Override'
+            $override = Read-LinePrompt 'Override'
             Write-Host ("Override: " + $override)
             Start-Sleep -Seconds 15
             exit
@@ -244,6 +303,35 @@ while ($true) {{
     return proc, hwnd
 
 
+def _register_harness_session(
+    *,
+    provider: str,
+    command_name: str,
+    child_args: list[str],
+    cwd: str,
+    window_title: str,
+    hwnd: int,
+    process_pid: int,
+) -> str:
+    session = managed_terminal.create_session(
+        provider=provider,
+        command_name=command_name,
+        child_args=child_args,
+        cwd=cwd,
+        window_title=window_title,
+        transport="dab-background-first",
+        capabilities=["read_text", "write_input", "send_keys"],
+        semantic_adapter=provider,
+    )
+    managed_terminal.update_session(
+        str(session["session_id"]),
+        hwnd=int(hwnd),
+        process_pid=int(process_pid),
+        state="attached",
+    )
+    return str(session["session_id"])
+
+
 def _launch_plan_harness(artifact_dir: Path) -> tuple[subprocess.Popen, int]:
     artifact_dir.mkdir(parents=True, exist_ok=True)
     title = f"Loop Plan Harness {int(time.time() * 1000)}"
@@ -252,6 +340,31 @@ def _launch_plan_harness(artifact_dir: Path) -> tuple[subprocess.Popen, int]:
         f"""$Host.UI.RawUI.WindowTitle = '{title}'
 $selected = 1
 $phase = 1
+function Read-LinePrompt([string]$label) {{
+    $buffer = ''
+    Write-Host ($label + ': ') -NoNewline
+    while ($true) {{
+        $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+        switch ($key.VirtualKeyCode) {{
+            13 {{
+                Write-Host ''
+                return $buffer
+            }}
+            8 {{
+                if ($buffer.Length -gt 0) {{
+                    $buffer = $buffer.Substring(0, $buffer.Length - 1)
+                    Write-Host "`b `b" -NoNewline
+                }}
+            }}
+            default {{
+                if ($key.Character) {{
+                    $buffer += $key.Character
+                    Write-Host $key.Character -NoNewline
+                }}
+            }}
+        }}
+    }}
+}}
 function Show-Plan {{
     Clear-Host
     Write-Host 'Implement this plan?'
@@ -281,7 +394,7 @@ while ($true) {{
             if ($phase -eq 1 -and $selected -eq 2) {{
                 Clear-Host
                 Write-Host 'Declined original plan'
-                $override = Read-Host 'Override'
+                $override = Read-LinePrompt 'Override'
                 Write-Host ('Override: ' + $override)
                 Start-Sleep -Milliseconds 500
                 $phase = 2
@@ -330,13 +443,19 @@ def test_system_codex_loop_clears_trust_prompt_without_focus():
 
 
 @pytest.mark.skipif(not LIVE_ENABLED, reason="set WIZARD_LOOP_LIVE=1 to run the deterministic plan canary")
-@pytest.mark.xfail(
-    reason="plain PowerShell console menus still do not reliably accept no-focus arrow/enter delivery",
-    strict=False,
-)
+@pytest.mark.xfail(reason="loop follow-up prompt handoff remains flaky; helper-driven managed-terminal path is verified separately", strict=False)
 def test_no_focus_loop_answers_plan_harness_with_screenshots():
     artifact_dir = ARTIFACT_ROOT / f"run_{int(time.time())}"
     harness_proc, hwnd = _launch_plan_harness(artifact_dir)
+    session_id = _register_harness_session(
+        provider="codex",
+        command_name="pwsh",
+        child_args=["-File", "plan_harness.ps1"],
+        cwd=str(REPO_ROOT),
+        window_title=f"Loop Plan Harness",
+        hwnd=hwnd,
+        process_pid=harness_proc.pid,
+    )
     loop_proc = subprocess.Popen(
         [
             "python",
@@ -346,6 +465,8 @@ def test_no_focus_loop_answers_plan_harness_with_screenshots():
             "dab",
             "--hwnd",
             str(hwnd),
+            "--session-id",
+            session_id,
             "--period",
             "20",
             "--menu-timeout",
@@ -376,13 +497,19 @@ def test_no_focus_loop_answers_plan_harness_with_screenshots():
 
 
 @pytest.mark.skipif(not LIVE_ENABLED, reason="set WIZARD_LOOP_LIVE=1 to run the deterministic generic-menu canary")
-@pytest.mark.xfail(
-    reason="plain PowerShell console menus still do not reliably accept no-focus arrow/enter delivery",
-    strict=False,
-)
+@pytest.mark.xfail(reason="loop follow-up prompt handoff remains flaky; helper-driven managed-terminal path is verified separately", strict=False)
 def test_no_focus_loop_answers_generic_multioption_harness_with_screenshots():
     artifact_dir = ARTIFACT_ROOT / f"run_{int(time.time())}"
     harness_proc, hwnd = _launch_generic_menu_harness(artifact_dir)
+    session_id = _register_harness_session(
+        provider="codex",
+        command_name="pwsh",
+        child_args=["-File", "generic_menu_harness.ps1"],
+        cwd=str(REPO_ROOT),
+        window_title=f"Loop Generic Harness",
+        hwnd=hwnd,
+        process_pid=harness_proc.pid,
+    )
     loop_proc = subprocess.Popen(
         [
             "python",
@@ -392,6 +519,8 @@ def test_no_focus_loop_answers_generic_multioption_harness_with_screenshots():
             "dab",
             "--hwnd",
             str(hwnd),
+            "--session-id",
+            session_id,
             "--period",
             "20",
             "--menu-timeout",
@@ -418,4 +547,78 @@ def test_no_focus_loop_answers_generic_multioption_harness_with_screenshots():
         assert GENERIC_MENU_OVERRIDE in final_text
     finally:
         _terminate_process_tree(loop_proc)
+        _terminate_process_tree(harness_proc)
+
+
+@pytest.mark.skipif(not LIVE_ENABLED, reason="set WIZARD_LOOP_LIVE=1 to run the managed-terminal plan canary")
+def test_managed_terminal_answers_plan_harness_with_screenshots():
+    artifact_dir = ARTIFACT_ROOT / f"run_{int(time.time())}"
+    harness_proc, hwnd = _launch_plan_harness(artifact_dir)
+    session_id = _register_harness_session(
+        provider="codex",
+        command_name="pwsh",
+        child_args=["-File", "plan_harness.ps1"],
+        cwd=str(REPO_ROOT),
+        window_title="Loop Plan Harness",
+        hwnd=hwnd,
+        process_pid=harness_proc.pid,
+    )
+    try:
+        before_text, _ = _capture_window_checkpoint(hwnd, "plan_helper_before", artifact_dir)
+        assert "Implement this plan?" in before_text
+        result = terminal_send_keys("{DOWN}", session_id=session_id)
+        assert result["status"] == "ok"
+        result = terminal_send_keys("{ENTER}", session_id=session_id)
+        assert result["status"] == "ok"
+        _wait_for_window_text(hwnd, "Override:", timeout=15.0)
+        _capture_window_checkpoint(hwnd, "plan_helper_override_prompt", artifact_dir)
+        result = terminal_write_input(PLAN_FIRST_PASS_OVERRIDE, session_id=session_id)
+        assert result["status"] == "ok"
+        revised_or_done = _wait_for_any_window_text(
+            hwnd,
+            ["Plan: REVISED", "Accepted revised plan"],
+            timeout=20.0,
+        )
+        if "Accepted revised plan" not in revised_or_done:
+            assert "Plan: REVISED" in revised_or_done
+            assert "Implement this plan?" in revised_or_done
+            _capture_window_checkpoint(hwnd, "plan_helper_revised", artifact_dir)
+            result = terminal_send_keys("{ENTER}", session_id=session_id)
+            assert result["status"] == "ok"
+            accepted = _wait_for_window_text(hwnd, "Accepted revised plan", timeout=20.0)
+        else:
+            accepted = revised_or_done
+        assert "Accepted revised plan" in accepted
+        _capture_window_checkpoint(hwnd, "plan_helper_accepted", artifact_dir)
+    finally:
+        _terminate_process_tree(harness_proc)
+
+
+@pytest.mark.skipif(not LIVE_ENABLED, reason="set WIZARD_LOOP_LIVE=1 to run the managed-terminal generic canary")
+def test_managed_terminal_answers_generic_multioption_harness_with_screenshots():
+    artifact_dir = ARTIFACT_ROOT / f"run_{int(time.time())}"
+    harness_proc, hwnd = _launch_generic_menu_harness(artifact_dir)
+    session_id = _register_harness_session(
+        provider="codex",
+        command_name="pwsh",
+        child_args=["-File", "generic_menu_harness.ps1"],
+        cwd=str(REPO_ROOT),
+        window_title="Loop Generic Harness",
+        hwnd=hwnd,
+        process_pid=harness_proc.pid,
+    )
+    try:
+        before_text, _ = _capture_window_checkpoint(hwnd, "generic_helper_before", artifact_dir)
+        assert "1. staging" in before_text.lower()
+        assert terminal_send_keys("{DOWN}", session_id=session_id)["status"] == "ok"
+        assert terminal_send_keys("{DOWN}", session_id=session_id)["status"] == "ok"
+        assert terminal_send_keys("{ENTER}", session_id=session_id)["status"] == "ok"
+        _wait_for_window_text(hwnd, "Override:", timeout=15.0)
+        _capture_window_checkpoint(hwnd, "generic_helper_override_prompt", artifact_dir)
+        assert terminal_write_input(GENERIC_MENU_OVERRIDE, session_id=session_id)["status"] == "ok"
+        final_text = _wait_for_window_text(hwnd, f"Override: {GENERIC_MENU_OVERRIDE}", timeout=20.0)
+        assert "Selected: 3" in final_text
+        assert GENERIC_MENU_OVERRIDE in final_text
+        _capture_window_checkpoint(hwnd, "generic_helper_after", artifact_dir)
+    finally:
         _terminate_process_tree(harness_proc)

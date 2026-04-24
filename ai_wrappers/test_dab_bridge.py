@@ -61,6 +61,36 @@ def test_build_dab_injector_prefers_background_when_observer_changes(monkeypatch
     assert calls == [("post_text", "/permissions"), ("post_keys", "{ENTER}")]
 
 
+def test_build_dab_injector_prefers_console_input_for_managed_session(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Console",
+        transport="dab-background-first",
+        capabilities=["write_input"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
+    calls: list[tuple[str, str]] = []
+    snapshots = iter(["before", "after"])
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_console_text", lambda pid, text: calls.append(("console_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: calls.append(("console_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_text", lambda hwnd, text: calls.append(("post_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: calls.append(("post_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: calls.append(("focus", "")) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_type_text", lambda hwnd, text: calls.append(("type_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_send_keys", lambda hwnd, keys: calls.append(("send_keys", keys)) or {"status": "ok"})
+
+    injector = dab_bridge.build_dab_injector(99, observer=lambda: next(snapshots), session_id=str(session["session_id"]))
+    injector("/permissions")
+
+    assert calls == [("console_text", "/permissions"), ("console_text", "\r"), ("console_keys", "{ENTER}")]
+
+
 def test_build_dab_injector_falls_back_to_focus_when_background_does_not_change(monkeypatch):
     calls: list[tuple[str, str]] = []
 
@@ -146,8 +176,10 @@ def test_terminal_write_input_updates_delivery_mode(monkeypatch, tmp_path):
         transport="dab-background-first",
         capabilities=["write_input"],
     )
-    managed_terminal.update_session(str(session["session_id"]), hwnd=88)
+    managed_terminal.update_session(str(session["session_id"]), hwnd=88, process_pid=5001)
     monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_console_text", lambda pid, text: {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: {"status": "ok"})
     monkeypatch.setattr(dab_bridge, "dab_post_text", lambda hwnd, text: {"status": "ok"})
     monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: {"status": "ok"})
     monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: {"status": "ok"})
@@ -158,7 +190,7 @@ def test_terminal_write_input_updates_delivery_mode(monkeypatch, tmp_path):
     result = dab_bridge.terminal_write_input("go on", session_id=str(session["session_id"]))
 
     assert result["status"] == "ok"
-    assert result["delivery_mode"] in {"background_success", "background_failed_fallback_focus"}
+    assert result["delivery_mode"] in {"console_success", "background_success", "background_failed_fallback_focus"}
 
 
 def test_terminal_write_input_records_no_focus_failure(monkeypatch, tmp_path):
