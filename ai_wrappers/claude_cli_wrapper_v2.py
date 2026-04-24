@@ -11,15 +11,20 @@ import sqlite3
 import subprocess
 import sys
 import time
-import task_family_store
 from pathlib import Path
 from typing import Any
 
 _HERE = Path(__file__).resolve()
 _REPO_ROOT = _HERE.parents[1]
+# src/mcp must be importable so task_family_store resolves when this wrapper
+# is invoked from outside src/mcp/ (e.g. via the ai_wrappers/ staging copy).
+_SRC_MCP = _REPO_ROOT / "src" / "mcp"
+if str(_SRC_MCP) not in sys.path:
+    sys.path.insert(0, str(_SRC_MCP))
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import task_family_store  # noqa: E402 — path insert above is required first
 from ai_wrappers import managed_terminal
 from claude_route_hints import hint_is_valid, load_latest_route_hint
 from claude_chain_packets import load_latest_chain_packet
