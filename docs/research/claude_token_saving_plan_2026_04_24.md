@@ -168,3 +168,64 @@ Ordering rule: E1 ships first (already running in Team App, now pinned as defaul
 - Changing Codex routing (separate wrapper, separate doc). The analyzer can optionally also produce a Codex table, but interventions for Codex belong in a different plan file.
 - Changing `effortLevel: "xhigh"` in global settings. That is a blunt lever; we want per-task routing instead.
 - Any change to the MCP server's model-selection for sub-agents — agents like Explore/Plan use their own model config.
+
+---
+
+## Phase G — Testing and rollout of Phase B interventions (Skills / scripts / hooks)
+
+_Added 2026-04-25. Runs after Phases A–F (model/effort routing) finishes burn-in and the token-savings numbers stabilize._
+
+Phases A–F only cover the **model-downshift** lever. Phase B's taxonomy identified four interventions that are strictly better than model-downshift because they replace Claude turns with deterministic code — zero tokens, faster, reproducible. This phase tests and rolls them out.
+
+Why deferred until now: each intervention requires a per-intervention A/B plus a quality gate that wasn't feasible to wire up in parallel with the routing rollout. By running them after routing stabilizes, we also get a cleaner signal on whether the intervention displaces real tokens vs savings that were already captured by model-downshift.
+
+### Candidates in priority order
+
+Pulled from `docs/research/claude_repetitive_tasks_stats_2026_04_24.md` § Phase B — Intervention taxonomy. Ordered by concentrated savings × reversibility:
+
+1. **Commit-message generator script (`scripts/generate_commit_msg.py` + PreToolUse:Bash hook).** Today `commit_message` family is 5.3% of observed spend (1.93 M tokens, 4,544 turns). For ~80% of diffs (small, single-concern, one file family), a deterministic script using `git diff --stat` + `git log -5 --format=%s` + a verb-mapping table produces a conventional-commit message without Claude. Claude intervenes only when the script returns a low-confidence result.
+2. **Team-App orchestration template replacement (`src/team_app/team_prompt_builder.cpp`).** Orchestrator prompts are 21.4% of spend. Many of the micro-prompts (`<<leader-note-*:BEGIN/END>>` wrappers, `WORKER_COUNT: <N>` status reports, plan-gate acknowledgments) are pure template work done by Claude. Move the template work into the C++ prompt builder so Claude only sees content that actually needs reasoning.
+3. **Test/build error summarizer hook (`src/mcp/error_recall_hook.py` extension).** Today the hook recalls past errors but still hands the raw output to Claude. Extend it to run `parse_build_errors` + a deterministic summary template and inject the structured summary via `hookSpecificOutput`, so Claude consumes a short structured card instead of raw build logs.
+4. **New `/summarize-diff` and `/test-failure-triage` Skills under `.claude/skills/`.** Two bounded Skills that force a compact deterministic format for two common free-form requests, cutting output tokens by 40–60% in spot-checks.
+
+### Rollout methodology (same rigor as Phases C–E)
+
+For each candidate:
+
+- **G.1 — Implementation behind a feature flag.** New env var `WIZARD_TOKEN_G_<NAME>=1` per candidate. Default off. Code lands but dormant.
+- **G.2 — Assertion-driven A/B.** Extend `scripts/benchmark_claude_token_usage.py` with assertion rows per candidate. Minimum gates:
+  - `commit_message`: "generated message mentions the changed file or module", "verb is one of {add,fix,refactor,docs,test,chore,feat}".
+  - `orchestration_template`: "emitted `WORKER_COUNT:` line", "markers correctly matched/closed".
+  - `error_summarizer`: "mentions the first error code from the input", "word count ≤ 150".
+  - `summarize-diff` / `test-failure-triage`: "preserves file names from the input", "doesn't hallucinate a file that wasn't in the diff".
+  Quality gate: assertion-pass rate ≥ baseline. Token gate: drop ≥ 30% (stricter than Phase C because these are deterministic replacements).
+- **G.3 — Gated rollout identical to Phase D.** Activate in Team App first (3-session burn-in with the specific env var on), then PowerShell profile (2 work days), then system-wide. Each candidate ships independently — no coupling.
+- **G.4 — Measurement stays hot.** Re-run `analyze_claude_transcripts.py` weekly for 4 weeks. Watch:
+  - Total-observed drops per family vs predicted.
+  - Any new `<synthetic>` or `unclassified` spike (would indicate the hook is mangling prompts).
+  - Assertion-pass rate stays at gate.
+- **G.5 — Per-candidate rollback entry in `docs/ROLLBACK_CLAUDE_ROUTE_V2.md`.** Each `WIZARD_TOKEN_G_<NAME>=0` gets its own L1 row. Full git revert per candidate remains the L4 fallback.
+
+### Exit criteria for Phase G
+
+Phase G is done when:
+
+- At least 2 of the 4 candidates are shipped default-on with a measured 30%+ token reduction on their family in production for ≥ 2 weeks of real use.
+- No candidate has produced a regression severe enough to warrant kill-switch activation more than once.
+- Total-observed tokens in the daily re-run of `analyze_claude_transcripts.py` show a sustained drop of ≥ 15% vs pre-Phase-A baseline (combining A–F and G effects).
+
+### Known risks for Phase G
+
+- **Skill discovery gap.** New Skills only fire when Claude chooses to invoke them. If the routing hint hook doesn't strongly suggest the Skill for matching families, adoption is patchy. Mitigation: structural promotion per the CLAUDE.md "structural over advisory" lesson — the hook writes the Skill invocation directly for `ship`-verdict families.
+- **Template replacement drift.** Team-App template work moved to C++ will drift from what Claude would have produced. The Team App must emit the *same* wrapper tokens the rest of the pipeline consumes; the parity test `src/team_app/test_team_app.py` must gain template-string assertions before any template-path ships.
+- **Deterministic-script false negatives.** Commit-msg script will sometimes produce a clearly wrong message (misclassified renames, binary-only diffs). Budget one "escape hatch": the script emits an explicit `LOW_CONFIDENCE` marker that the PreToolUse hook treats as a signal to hand control back to Claude.
+
+### Estimated impact (conservative)
+
+If all four candidates ship cleanly, combined with Phases A–F, the audit's 36.2 M observed-token baseline should drop by:
+
+- **Phase D/E (model routing): 15–25%** — orchestration→Sonnet and continuation→Haiku, weighted by how often the wrapper actually fires.
+- **Phase G (deterministic replacement): additional 10–18%** — commit-msg script + template replacement alone are 1.9M + 7.8M × template-fraction.
+- **Combined target: 30–40% reduction** vs pre-2026-04-24 spend, with no quality regression.
+
+These are directional; the weekly re-run of the analyzer provides the real numbers.
