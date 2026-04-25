@@ -18,18 +18,51 @@ To re-enable later:
 setx WIZARD_CLAUDE_ROUTE_V2 1
 ```
 
+### Phase G kill-switches (added 2026-04-25)
+
+Each Phase G item carries its own env-var gate, independent of `WIZARD_CLAUDE_ROUTE_V2`. Flip any one to `0` (or unset) to disable just that item without touching the routing layer:
+
+```powershell
+# Disable individual Phase G items:
+setx WIZARD_TOKEN_G_ERROR_TRIAGE 0          # G1 — error pre-summarizer hook
+setx WIZARD_TOKEN_G_COMMIT_SCRIPT 0         # G6 — commit-message script + hook
+setx WIZARD_TOKEN_G_SUMMARIZE_DIFF_SKILL 0  # G2 — summarize-diff Skill
+setx WIZARD_TOKEN_G_TEST_TRIAGE_SKILL 0     # G3 — test-failure-triage Skill
+setx WIZARD_TOKEN_G_VERIFIED_COMMIT_SKILL 0 # G4 — verified-commit Skill
+setx WIZARD_TEAM_APP_FENRUS_BYPASS 0        # G5 — Fenrus plan-review C++ bypass
+
+# Disable EVERY Phase G item at once (one shell, then open a new shell):
+@('WIZARD_TOKEN_G_ERROR_TRIAGE','WIZARD_TOKEN_G_COMMIT_SCRIPT',
+  'WIZARD_TOKEN_G_SUMMARIZE_DIFF_SKILL','WIZARD_TOKEN_G_TEST_TRIAGE_SKILL',
+  'WIZARD_TOKEN_G_VERIFIED_COMMIT_SKILL','WIZARD_TEAM_APP_FENRUS_BYPASS') |
+  ForEach-Object { setx $_ 0 | Out-Null }
+```
+
+All Phase G items default to off — they're committed but dormant until each gate is set to `1`. So an inverse "stop everything" via `setx ... 0` is functionally equivalent to *un*setting the variable entirely.
+
+To list current state across all gates:
+
+```powershell
+'WIZARD_CLAUDE_ROUTE_V2','WIZARD_TOKEN_G_ERROR_TRIAGE','WIZARD_TOKEN_G_COMMIT_SCRIPT',
+'WIZARD_TOKEN_G_SUMMARIZE_DIFF_SKILL','WIZARD_TOKEN_G_TEST_TRIAGE_SKILL',
+'WIZARD_TOKEN_G_VERIFIED_COMMIT_SKILL','WIZARD_TEAM_APP_FENRUS_BYPASS' |
+  ForEach-Object { "$_ = $([Environment]::GetEnvironmentVariable($_, 'User'))" }
+```
+
 ---
 
 ## Layers of what got installed
 
-The rollout is four independent layers — pick the highest one that's causing pain and revert just that.
+The rollout is six independent layers — pick the highest one that's causing pain and revert just that.
 
 | Layer | What it is | Where it lives | Effect if you remove only this layer |
 |---|---|---|---|
-| L1 — env gate | `WIZARD_CLAUDE_ROUTE_V2=1` | Shell env var (or `setx`-persistent) | All V2 routing off; wrappers exist but behave like production did before 2026-04-24. |
+| L1 — routing env gate | `WIZARD_CLAUDE_ROUTE_V2=1` | Shell env var (or `setx`-persistent) | All V2 routing off; wrappers exist but behave like production did before 2026-04-24. |
+| L1g — Phase G env gates | `WIZARD_TOKEN_G_*` and `WIZARD_TEAM_APP_FENRUS_BYPASS` | Shell env vars | Each item independently disabled. See "Phase G kill-switches" above. Hooks, scripts, Skills stay installed but go dormant. |
 | L2 — PowerShell profile | `function claude { py -3.14 <wrapper>.py @args }` | `$PROFILE.CurrentUserAllHosts` (both pwsh 7+ and PS 5.1) | Bare `claude` in pwsh goes straight to `claude.exe`. No wrapper. Team-App sessions unaffected. |
-| L3 — Stage 2 shim | `C:\Users\Oleh\bin\claude.cmd` | `~/bin` | Shim file gone. (Currently this shim rarely fires because Machine-PATH `claude.exe` takes precedence — removing it is near-cosmetic.) |
-| L4 — code | `src/mcp/claude_cli_wrapper.py` V2 patterns + helper | Committed to master | Wrapper logic reverts. All downstream consumers (Team App, shim, profile) go back to pre-change behavior. |
+| L3 — Stage 2 shim | `C:\Users\Oleh\bin\claude.cmd` | `~/bin` (now position 1 on Machine PATH) | Shim file gone. cmd.exe / git-bash / npm again invoke `claude.exe` directly. |
+| L4 — Phase G hooks/Skills | settings.json hook entries + skills/ dir + .claude/commands/ | Repo + ~/.claude/settings.json | Hooks unwire (delete settings.json entries). Skill files stay or delete. Each is its own filesystem object. |
+| L5 — code | `src/mcp/claude_cli_wrapper.py` V2 patterns + Phase G hooks/scripts | Committed to master | Wrapper + hook + script logic reverts. Full git revert per below. |
 
 ---
 
@@ -95,9 +128,27 @@ Verify: `where.exe claude` should list `C:\Users\Oleh\.local\bin\claude.exe` (an
 
 ---
 
-## L4 — Full git revert of the rollout commits
+## L4 — Remove Phase G hooks/Skills (file-level, no code revert)
 
-If layers L1–L3 aren't enough (unlikely), revert the code changes:
+If a specific Phase G hook misbehaves, you can excise it without a code revert:
+
+**G1 (error_triage_hook)** — open `~/.claude/settings.json`, remove the entry that runs `error_triage_hook.py` from the PostToolUse `Bash|smart_build|smart_test` matcher block. The hook code stays in the repo but never fires.
+
+**G6 (commit_msg_hook)** — same: remove the `commit_msg_hook.py` entry from the PreToolUse:Bash matcher block in `~/.claude/settings.json`. The script and hook code stay.
+
+**G2/G3/G4 (Skills)** — `WIZARD_TOKEN_G_*_SKILL=0` is the soft-disable. To delete entirely:
+```powershell
+Remove-Item -Recurse 'C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus\skills\summarize-diff'
+Remove-Item -Recurse 'C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus\skills\test-failure-triage'
+Remove-Item -Recurse 'C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus\skills\verified-commit'
+```
+The `/verified-commit` legacy slash command at `.claude/commands/verified-commit.md` still works after this.
+
+**G5 (Fenrus bypass)** — `WIZARD_TEAM_APP_FENRUS_BYPASS=0` is the soft-disable; the C++ branch stays compiled in but never executes. To remove entirely, revert commit `e805821` (or the equivalent hash for `feat(team-app): G5 Fenrus plan-review C++ bypass`).
+
+## L5 — Full git revert of the rollout commits
+
+If layers L1–L4 aren't enough (unlikely), revert the code changes:
 
 ```bash
 cd C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus
@@ -109,16 +160,23 @@ cd C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus
 #   4d44eb7  feat(wrappers): claude_v2.cmd shim
 #   84c1c44  test(wrappers): end-to-end integration
 #   8e2e993  feat(wrappers): promote V2 to production
-#   <plus commits added for Stage 1/Stage 2 PS scripts and rollback doc>
+#   d8c15aa  feat(wrappers): system-wide V2 rollout (PS profile + claude.cmd shim + ROLLBACK doc)
+#   4d6c3e1  feat(scheduling): G0 weekly Claude transcript analyzer task
+#   d0a7282  feat(mcp): G6 deterministic commit-message generator + PreToolUse hook
+#   0cca986  feat(mcp): G1 error_triage_hook structural pre-summarizer
+#   5cc164e  feat(skills): G2/G3/G4 summarize-diff, test-failure-triage, verified-commit
+#   e805821  feat(team-app): G5 Fenrus plan-review C++ bypass under env gate
 
 # Safest: revert newest to oldest, one at a time.
 git log --oneline master --since=2026-04-24 | head
 git revert <hash-of-E1-commit>   # e.g. 8e2e993
 git push origin master
 
-# To revert EVERYTHING back to just before the audit:
-git revert --no-commit 8e2e993 84c1c44 4d44eb7 d7fd1f3 ddefb8e 699f87d
-git commit -m "revert: roll back Claude token routing V2 stack"
+# To revert EVERYTHING (Phase A–F + Phase G) back to just before the audit:
+git revert --no-commit \
+  e805821 5cc164e 0cca986 d0a7282 4d6c3e1 \
+  d8c15aa 8e2e993 84c1c44 4d44eb7 d7fd1f3 ddefb8e 699f87d
+git commit -m "revert: roll back Claude token routing V2 stack + Phase G"
 git push origin master
 ```
 
@@ -167,10 +225,20 @@ If all four look right, the system is back where you wanted it.
 ## Emergency "Claude is broken and I can't use it" nuclear reset
 
 ```powershell
-setx WIZARD_CLAUDE_ROUTE_V2 0
+# Disable every gate (routing + Phase G):
+@('WIZARD_CLAUDE_ROUTE_V2','WIZARD_TOKEN_G_ERROR_TRIAGE','WIZARD_TOKEN_G_COMMIT_SCRIPT',
+  'WIZARD_TOKEN_G_SUMMARIZE_DIFF_SKILL','WIZARD_TOKEN_G_TEST_TRIAGE_SKILL',
+  'WIZARD_TOKEN_G_VERIFIED_COMMIT_SKILL','WIZARD_TEAM_APP_FENRUS_BYPASS') |
+  ForEach-Object { setx $_ 0 | Out-Null }
+
+# Remove the shim and PS profile function:
 Remove-Item C:\Users\Oleh\bin\claude.cmd -Force -ErrorAction SilentlyContinue
 pwsh -File C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus\ai_wrappers\shortcuts\uninstall_claude_profile.ps1
 pwsh -File C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus\ai_wrappers\shortcuts\uninstall_claude_profile.ps1 -TargetProfile "C:\Users\Oleh\Documents\WindowsPowerShell\profile.ps1"
+
+# Stop the weekly analyzer scheduled task:
+pwsh -File C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus\ai_wrappers\shortcuts\uninstall_weekly_analyzer_task.ps1
+
 # Open a NEW pwsh:
 claude --version
 ```
