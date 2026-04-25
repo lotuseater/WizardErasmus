@@ -158,6 +158,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             tests/unit/team_app_shared_compile_guard_test.cpp
             tests/unit/team_app_team_types_test.cpp
             tests/unit/team_prompt_builder_test.cpp
+            tests/unit/team_fenrus_bypass_test.cpp
             tests/unit/team_shell_presentation_test.cpp
             tests/unit/team_shell_preview_test.cpp
             tests/unit/task_project_path_test.cpp

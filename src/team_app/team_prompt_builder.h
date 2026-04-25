@@ -41,4 +41,17 @@ std::string buildValidationReworkPrompt(const TeamWorkflowState& wf,
 std::string buildOptionalEranaAdvisory(const TeamWorkflowState& wf,
                                        const std::vector<std::string>& scopes);
 
+// Phase G G5 — Fenrus plan-review bypass.
+// Returns true when WIZARD_TEAM_APP_FENRUS_BYPASS=1 in the process env.
+// Default off. The single env var is the master kill-switch.
+bool isFenrusBypassEnabled();
+
+// Returns true when the plan body is structurally well-formed enough that
+// the Fenrus DECISION: EXECUTE/REVISE round-trip can be safely skipped:
+//   - contains a single ``WORKER_COUNT: <N>`` line with 1 <= N <= 7
+//   - contains at least ``Worker 1:`` (case-insensitive)
+//   - does NOT contain unresolved ``TODO:`` or ``FIXME:`` markers in the body
+// All three must hold; any failure means the existing Claude round-trip runs.
+bool isPlanStructurallyValid(const std::string& plan);
+
 } // namespace team_app

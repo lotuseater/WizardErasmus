@@ -5,6 +5,7 @@
 #include "team_types.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <sstream>
 #include <string>
 
@@ -196,9 +197,10 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
         "Do not switch to solo or peer composition in Full mode. "
         "Provide exactly that many non-overlapping worker assignments using headings `Worker 1` through `Worker 7` only as needed. "
         "If the task already names worker-specific commands, output paths, or ownership, preserve that mapping exactly instead of redistributing the work. "
+        "If the user explicitly wants different workers, perspectives, voices, or turn-taking contributions, preserve that structure even when the execution is intentionally serial. "
         "Prefer one worker for narrow or sequential tasks so Erasmus can keep the global picture while Worker 1 stays deep in execution context. "
         "Use more workers only when the decomposition is real and the extra coordination cost is justified. "
-        "If one worker depends on another, name that explicitly inside the worker section with a `Dependencies: <Worker-X>` line instead of pretending the work is fully parallel. "
+        "If one worker depends on another, name that explicitly inside the worker section with a `Dependencies:` line that references the upstream lane, for example `Worker-1` or `Worker 1`, instead of pretending the work is fully parallel. "
         "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
         "Do not keep exploring once you can name the execution shape; push deeper investigation into the later execution step. "
         + operational_guidance
@@ -228,6 +230,7 @@ std::string buildPlanRevisionPrompt(const TeamWorkflowState& wf) {
         "Fenrus reviewed your plan and requested revisions. "
         "Adjust the plan accordingly, keep a concrete worker split, and preserve an explicit `WORKER_COUNT: <1-7>` line. "
         "If the task is narrower or more sequential than your first draft assumed, reduce the worker count instead of padding the plan with weak lanes. "
+        "But if the user explicitly requested different workers, perspectives, voices, or turn-taking contributions, keep that intentional structure unless it is plainly redundant. "
         "If the Local environment note names a fixable repo or runtime blocker, fold that fix into one worker's owned execution scope and verification instead of returning another discovery-only plan.\n\n"
         + operational_guidance +
         "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
@@ -300,7 +303,8 @@ std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
         "You are the sole blocking reviewer for this plan. Erasmus is the execution manager, but you hold the authority to approve or block the implementation structure. "
         "Check whether `WORKER_COUNT` matches the actual number of worker sections and whether the split is justified by real parallelism. "
         "If the task is mostly sequential, prefer fewer workers instead of decorative parallelism. "
-        "Verify that worker dependencies are explicitly named with `Dependencies: <Worker-X>` if one lane depends on another. "
+        "But when the user explicitly asks for different workers, perspectives, speakers, roles, or turn-taking contributions, that intentional structure can still be justified even if the execution is serial. Do not collapse that kind of user-requested staging just because later workers depend on earlier output. "
+        "Verify that worker dependencies are explicitly named with a `Dependencies:` line if one lane depends on another; accept either `Worker-1` or `Worker 1` notation when the referenced lane is unambiguous. "
         "If the plan already gives clear ownership for a fixable repo or runtime defect, prefer DECISION: EXECUTE and let execution fix it. Request DECISION: REVISE only when ownership or verification for that blocker is still missing. "
         "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
         + operational_guidance
@@ -617,6 +621,91 @@ std::string buildOptionalEranaAdvisory(const TeamWorkflowState& wf,
                "Adopt it only if it improves the work; if you do adopt it, mention that briefly in your next response.";
     }
     return out.str();
+}
+
+namespace {
+
+bool envFlagOne(const char* name) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr) return false;
+    std::string v(raw);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r' || v.back() == '\n')) v.pop_back();
+    return v == "1";
+}
+
+} // namespace
+
+bool isFenrusBypassEnabled() {
+    return envFlagOne("WIZARD_TEAM_APP_FENRUS_BYPASS");
+}
+
+bool isPlanStructurallyValid(const std::string& plan) {
+    if (plan.empty()) return false;
+
+    // Reject unresolved markers in the plan body.
+    auto containsCaseSensitive = [](const std::string& haystack, const std::string& needle) -> bool {
+        return haystack.find(needle) != std::string::npos;
+    };
+    if (containsCaseSensitive(plan, "TODO:") || containsCaseSensitive(plan, "FIXME:")) {
+        return false;
+    }
+
+    // WORKER_COUNT: <1-7> on a single line.
+    bool worker_count_ok = false;
+    {
+        std::size_t pos = 0;
+        while (pos < plan.size()) {
+            std::size_t nl = plan.find('\n', pos);
+            std::string line = plan.substr(pos, (nl == std::string::npos ? plan.size() : nl) - pos);
+            // Trim leading whitespace.
+            std::size_t i = 0;
+            while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+            if (i + 14 <= line.size() && line.compare(i, 14, "WORKER_COUNT: ") == 0) {
+                std::size_t j = i + 14;
+                // Skip optional opening '<' for placeholder forms; reject those.
+                if (j < line.size() && (line[j] == '<' || line[j] == '?')) return false;
+                // Read digits.
+                int n = 0;
+                bool any_digit = false;
+                while (j < line.size() && line[j] >= '0' && line[j] <= '9') {
+                    n = n * 10 + (line[j] - '0');
+                    any_digit = true;
+                    ++j;
+                    if (n > 99) return false;
+                }
+                if (any_digit && n >= 1 && n <= 7) {
+                    worker_count_ok = true;
+                    break;
+                }
+                return false;
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+    }
+    if (!worker_count_ok) return false;
+
+    // Worker 1: marker (case-insensitive, allow "Worker-1:" too).
+    auto containsCaseInsensitive = [](const std::string& haystack, const std::string& needle) -> bool {
+        if (needle.size() > haystack.size()) return false;
+        for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+            bool match = true;
+            for (std::size_t k = 0; k < needle.size(); ++k) {
+                char a = haystack[i + k];
+                char b = needle[k];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+                if (a != b) { match = false; break; }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+    if (!(containsCaseInsensitive(plan, "Worker 1:") || containsCaseInsensitive(plan, "Worker-1:"))) {
+        return false;
+    }
+
+    return true;
 }
 
 } // namespace team_app

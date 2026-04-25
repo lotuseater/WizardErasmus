@@ -3763,6 +3763,22 @@ void TeamWorkflowController::handleCompletedPrompt(
             startsWith(tag, "erasmus-adjust") ? "revised-plan" : "initial-plan",
             startsWith(tag, "erasmus-adjust") ? "Erasmus revised plan" : "Erasmus initial plan",
             response);
+        // Phase G G5 — Fenrus plan-review bypass. When the gate is on AND
+        // the plan passes structural checks, synthesize Fenrus's
+        // DECISION: EXECUTE response in C++ instead of paying for a full
+        // Claude round-trip. The synthesized response feeds the same
+        // handler that processes a real Fenrus reply (this method itself,
+        // tag-routed below at the "fenrus-review" branch), so all
+        // downstream state transitions stay consistent.
+        if (team_app::isFenrusBypassEnabled() && team_app::isPlanStructurallyValid(s_.erasmus_plan)) {
+            updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+            handleCompletedPrompt(
+                "fenrus",
+                "fenrus-review",
+                "DECISION: EXECUTE\n\n[Synthetic Fenrus bypass: plan structurally valid; "
+                "WIZARD_TEAM_APP_FENRUS_BYPASS=1.]");
+            return;
+        }
         std::string review_prompt = buildFenrusPlanReviewPrompt(s_);
         routePromptToAgent("fenrus", review_prompt, false, "fenrus-review");
         updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
