@@ -1113,6 +1113,11 @@ bool ConsoleShell::dispatchTerminalInput(const std::string& agent_id,
     if (!session) {
         return false;
     }
+    auto action_snapshot = terminalControlSnapshotForAgent(agent_id);
+    action_snapshot.terminal_control_mode =
+        session->usesExecTransport() ? "queued_turn" : "stdin";
+    action_snapshot.terminal_writable = !session->isDone();
+    action_snapshot.terminal_live = !session->isDone();
     if (!session->usesExecTransport()) {
         auto result = session->sendInput(text, true);
         team_app::recordTerminalControlAction(last_terminal_control_action_by_agent_,
@@ -1120,7 +1125,7 @@ bool ConsoleShell::dispatchTerminalInput(const std::string& agent_id,
                                               "operator",
                                               text,
                                               result.ok() ? "sent" : "send_failed",
-                                              terminalControlSnapshotForAgent(agent_id),
+                                              action_snapshot,
                                               steadyTickMs());
         return result.ok();
     }
@@ -1130,7 +1135,7 @@ bool ConsoleShell::dispatchTerminalInput(const std::string& agent_id,
                                           "operator",
                                           text,
                                           result.ok() ? "queued" : "queue_failed",
-                                          terminalControlSnapshotForAgent(agent_id),
+                                          action_snapshot,
                                           steadyTickMs());
     return result.ok();
 }
@@ -2242,10 +2247,13 @@ std::string ConsoleShell::buildSnapshotJson() {
         session_profiles[agent->id] = serializeLaunchProfile(profile);
         active_providers[agent->id] = providerNameForAgent(agent->id, profile);
     }
+    const nlohmann::json managed_terminals = buildManagedTerminalSnapshot();
     nlohmann::json managed_terminal_by_agent = buildManagedTerminalByAgentPayload(
         agent_ids,
-        buildManagedTerminalSnapshot(),
-        [&](const std::string& agent_id) { return terminalControlSnapshotForAgent(agent_id); },
+        managed_terminals,
+        [&](const std::string& agent_id) {
+            return terminalControlSnapshotForAgent(agent_id, managed_terminals);
+        },
         last_terminal_control_action_by_agent_);
 
     std::function<void(const TreeAgent&)> append_tree_children =
@@ -2439,10 +2447,13 @@ std::string ConsoleShell::buildLightweightSnapshotJson() {
         statuses[agent->id] = agentDerivedVisibleStatus(agent->id);
         reasons[agent->id] = agentVisibleStatusReason(agent->id);
     }
+    const nlohmann::json managed_terminals = buildManagedTerminalSnapshot();
     nlohmann::json managed_terminal_by_agent = buildManagedTerminalByAgentPayload(
         agent_ids,
-        buildManagedTerminalSnapshot(),
-        [&](const std::string& agent_id) { return terminalControlSnapshotForAgent(agent_id); },
+        managed_terminals,
+        [&](const std::string& agent_id) {
+            return terminalControlSnapshotForAgent(agent_id, managed_terminals);
+        },
         last_terminal_control_action_by_agent_);
     std::function<void(const TreeAgent&)> append_tree_children =
         [&](const TreeAgent& agent) {
@@ -2582,7 +2593,11 @@ nlohmann::json ConsoleShell::buildManagedTerminalSnapshot() const {
         }
         sessions.push_back(session->snapshot());
     }
-    return team_app::buildManagedTerminalSnapshot(sessions);
+    return team_app::buildManagedTerminalSnapshot(
+        sessions,
+        [this](std::string_view session_id) {
+            return ctrl_.resolveAgentIdForProcess(std::string(session_id));
+        });
 }
 
 void ConsoleShell::queueTeamCreation(const std::string& task) {
@@ -2610,6 +2625,12 @@ void ConsoleShell::sendTerminalForAutomation(const std::string& agent_id,
     runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
     const bool uses_exec = session && session->usesExecTransport();
     const bool ok = dispatchTerminalInput(agent_id, text);
+    auto action_snapshot = terminalControlSnapshotForAgent(agent_id);
+    if (session) {
+        action_snapshot.terminal_control_mode = uses_exec ? "queued_turn" : "stdin";
+        action_snapshot.terminal_writable = !session->isDone();
+        action_snapshot.terminal_live = !session->isDone();
+    }
     team_app::recordTerminalControlAction(last_terminal_control_action_by_agent_,
                                           agent_id,
                                           "automation",
@@ -2617,7 +2638,7 @@ void ConsoleShell::sendTerminalForAutomation(const std::string& agent_id,
                                           ok ? (uses_exec ? "queued" : "sent")
                                              : (uses_exec ? "queue_failed"
                                                           : "send_failed"),
-                                          terminalControlSnapshotForAgent(agent_id),
+                                          action_snapshot,
                                           steadyTickMs());
 }
 
@@ -3474,11 +3495,17 @@ ConsoleShell::agentManagedTerminalSnapshot(const std::string& agent_id) const {
 
 WorkflowDelegate::ManagedTerminalSnapshot
 ConsoleShell::terminalControlSnapshotForAgent(const std::string& agent_id) const {
+    return terminalControlSnapshotForAgent(agent_id, buildManagedTerminalSnapshot());
+}
+
+WorkflowDelegate::ManagedTerminalSnapshot
+ConsoleShell::terminalControlSnapshotForAgent(const std::string& agent_id,
+                                              const nlohmann::json& managed_snapshot) const {
     if (trimCopy(agent_id).empty()) {
         return {};
     }
     runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
-    return mergeTerminalControlSnapshot(agentManagedTerminalSnapshot(agent_id),
+    return mergeTerminalControlSnapshot(managedTerminalSnapshotForAgent(managed_snapshot, agent_id),
                                         providerNameForAgent(agent_id,
                                                              resolvedProfileForAgent(agent_id)),
                                         session != nullptr,
@@ -3542,14 +3569,18 @@ std::string ConsoleShell::agentDerivedVisibleStatus(const std::string& agent_id)
     }
     const TreeAgent* tree_agent = findTreeAgent(wf_->tree_agents, agent_id);
     if (isLeaderId(agent_id)) {
+        const std::string baseline = ctrl_.leaderBaselineStatus(agent_id);
         if (!host_) {
-            return ctrl_.leaderBaselineStatus(agent_id);
+            return baseline;
         }
         runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
         if (session && session->awaitingResponse()) {
+            if (wf_->run_mode == TeamRunMode::Full || wf_->phase != Phase::Execution) {
+                return baseline;
+            }
             return "working";
         }
-        return ctrl_.leaderBaselineStatus(agent_id);
+        return baseline;
     }
     if (!host_) {
         return tree_agent && !tree_agent->status.empty() ? tree_agent->status : "unknown";
@@ -3602,10 +3633,12 @@ std::string ConsoleShell::agentVisibleStatusReason(const std::string& agent_id) 
     const TreeAgent* tree_agent = findTreeAgent(wf_->tree_agents, agent_id);
     if (isLeaderId(agent_id)) {
         runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
-        if (session && session->awaitingResponse()) {
+        const std::string baseline = ctrl_.leaderBaselineStatus(agent_id);
+        if (session && session->awaitingResponse() &&
+            wf_->run_mode != TeamRunMode::Full &&
+            wf_->phase == Phase::Execution) {
             return std::string(kActiveAwaitingResponseReason);
         }
-        const std::string baseline = ctrl_.leaderBaselineStatus(agent_id);
         if (baseline == "planning") {
             return "preparing the team plan";
         }
@@ -3616,6 +3649,9 @@ std::string ConsoleShell::agentVisibleStatusReason(const std::string& agent_id) 
             return "synthesizing worker results";
         }
         if (baseline == "supervising") {
+            if (wf_->phase == Phase::Planning) {
+                return "supervising Erasmus while the team plan is still taking shape";
+            }
             return "overseeing active worker lanes";
         }
         if (baseline == "awaiting_review") {

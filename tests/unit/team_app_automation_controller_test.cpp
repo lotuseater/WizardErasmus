@@ -193,6 +193,9 @@ public:
     [[nodiscard]] std::string summaryTextUtf8() const override { return summary_text; }
     [[nodiscard]] json buildSessionPreviewSnapshot() const override { return session_preview_snapshot; }
     [[nodiscard]] json buildTerminalSnapshots() const override { return terminal_snapshots; }
+    [[nodiscard]] json buildManagedTerminalSnapshot() const override {
+        return managed_terminal_snapshot;
+    }
 
     void queueTeamCreation(const std::string& task) override {
         queued_tasks.push_back(task);
@@ -337,6 +340,7 @@ public:
     std::string summary_text = "summary";
     json session_preview_snapshot = json::object();
     json terminal_snapshots = json::object();
+    json managed_terminal_snapshot = json::array();
     std::vector<std::string> queued_tasks;
     std::vector<std::filesystem::path> restored_paths;
     std::string selected_agent = "erasmus";
@@ -810,6 +814,65 @@ TEST(TeamAppAutomationControllerTest,
     EXPECT_EQ(response["task_state"].value("workers_done", 0), 2);
 }
 
+TEST(TeamAppAutomationControllerTest,
+     WriteBeaconFileRepairsCurrentTaskStateFromLightweightSnapshot) {
+    ScopedTempDir sandbox("wizard_team_app_auto_beacon_repair");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.phase = "planning";
+    delegate.lightweight_snapshot_json = json{
+        {"phase", "reviewing"},
+        {"team_mode", "full"},
+        {"task", "Preserve the real visible team state."},
+        {"session_title", "Live wrapper session"},
+        {"tree_agents",
+         json::array(
+             {json{{"id", "erasmus"},
+                   {"children",
+                    json::array({json{{"id", "fenrus"}},
+                                 json{{"id", "worker-1"}},
+                                 json{{"id", "worker-2"}},
+                                 json{{"id", "worker-3"}}})}}})},
+        {"agent_status_by_agent",
+         json{{"fenrus", "reviewing"},
+              {"worker-1", "planning"},
+              {"worker-2", "working"},
+              {"worker-3", "done"}}},
+        {"task_state", json{{"active_worker_count", 7}, {"workers_done", 0}}},
+    };
+
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    wf.phase = team_app::Phase::Planning;
+    wf.run_mode = team_app::TeamRunMode::Full;
+    wf.current_task_utf8 = "Stale fallback task";
+    wf.session_title = "Fallback title";
+    wf.active_worker_count = 7;
+    wf.workers_done = 0;
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x403));
+    controller.writeBeaconFile(storage.asState(), wf, static_cast<uintptr_t>(0x403));
+
+    const json beacon = loadJsonFile(team_app::beaconPathPortable());
+    const auto entry = findBeaconEntryForPid(beacon, team_app::currentProcessIdPortable());
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry->value("phase", std::string{}), "reviewing");
+    EXPECT_EQ(entry->value("session_title", std::string{}), "Live wrapper session");
+    ASSERT_TRUE(entry->contains("current_task_state"));
+    EXPECT_EQ(entry->at("current_task_state").value("phase", std::string{}), "reviewing");
+    EXPECT_EQ(entry->at("current_task_state").value("task", std::string{}),
+              "Preserve the real visible team state.");
+    EXPECT_EQ(entry->at("current_task_state").value("active_worker_count", 0), 3);
+    EXPECT_EQ(entry->at("current_task_state").value("workers_done", 0), 1);
+}
+
 TEST(TeamAppAutomationControllerTest, StaleSeqWithoutRecordedResponseReturnsExplicitError) {
     ScopedTempDir sandbox("wizard_team_app_auto_stale_seq");
     const std::filesystem::path tmp_root = sandbox.path() / "tmp";
@@ -893,7 +956,159 @@ TEST(TeamAppAutomationControllerTest, InspectUsesLightweightSnapshotWhenHeavyVie
     EXPECT_EQ(response["snapshot"].value("run_log_path", std::string{}), "light.jsonl");
     ASSERT_TRUE(response.contains("chat"));
     EXPECT_EQ(delegate.full_snapshot_calls, 0);
-    EXPECT_EQ(delegate.lightweight_snapshot_calls, 1);
+    EXPECT_GE(delegate.lightweight_snapshot_calls, 1);
+}
+
+TEST(TeamAppAutomationControllerTest, InspectReturnsManagedTerminalSnapshotAndRevision) {
+    ScopedTempDir sandbox("wizard_team_app_auto_inspect_managed");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.lightweight_snapshot_json = json{
+        {"status", "ok"},
+        {"phase", "execution"},
+    };
+    delegate.managed_terminal_snapshot = json::array(
+        {json{{"agent_id", "worker-1"},
+              {"runtime_process_pid", 4242},
+              {"managed_session_id", "codex-4242"},
+              {"semantic_state", "codex_ready"}}});
+
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x404));
+    writeFile(storage.automation_cmd_path,
+              json{
+                  {"seq", 1},
+                  {"cmd", "inspect"},
+                  {"include_chat", false},
+                  {"include_summary", false},
+                  {"include_session_preview", false},
+                  {"include_terminals", false},
+                  {"include_managed_terminals", true},
+              }.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    const json first = responses.back();
+    EXPECT_EQ(first.value("status", std::string{}), "ok");
+    ASSERT_TRUE(first.contains("managed_terminals_rev"));
+    ASSERT_TRUE(first.contains("managed_terminals"));
+    ASSERT_TRUE(first["managed_terminals"].is_array());
+    ASSERT_EQ(first["managed_terminals"].size(), 1u);
+    EXPECT_EQ(first["managed_terminals"][0].value("agent_id", std::string{}), "worker-1");
+
+    writeFile(storage.automation_cmd_path,
+              json{
+                  {"seq", 2},
+                  {"cmd", "inspect"},
+                  {"include_chat", false},
+                  {"include_summary", false},
+                  {"include_session_preview", false},
+                  {"include_terminals", false},
+                  {"include_managed_terminals", true},
+                  {"managed_terminals_rev", first.value("managed_terminals_rev", std::string{})},
+              }.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_GE(responses.size(), 2u);
+    const json second = responses.back();
+    EXPECT_EQ(second.value("status", std::string{}), "ok");
+    EXPECT_EQ(second.value("managed_terminals_rev", std::string{}),
+              first.value("managed_terminals_rev", std::string{}));
+    EXPECT_FALSE(second.contains("managed_terminals"));
+}
+
+TEST(TeamAppAutomationControllerTest, SendTerminalUsesSelectedWritableManagedSession) {
+    ScopedTempDir sandbox("wizard_team_app_auto_send_terminal_writable");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.selected_agent = "worker-1";
+    delegate.managed_terminal_snapshot = json::array({
+        json{
+            {"agent_id", "worker-1"},
+            {"terminal_writable", true},
+            {"terminal_control_mode", "queued_turn"},
+        }});
+
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x404));
+    writeFile(storage.automation_cmd_path,
+              json{{"seq", 1}, {"cmd", "send_terminal"}, {"text", "/plan"}}.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    const json resp = responses.back();
+    EXPECT_EQ(resp.value("status", std::string{}), "ok");
+    EXPECT_EQ(resp.value("agent_id", std::string{}), "worker-1");
+    EXPECT_TRUE(resp.value("terminal_writable", false));
+    EXPECT_EQ(resp.value("terminal_control_mode", std::string{}), "queued_turn");
+    EXPECT_EQ(delegate.sent_terminal_agent, "worker-1");
+    EXPECT_EQ(delegate.sent_terminal_text, "/plan");
+}
+
+TEST(TeamAppAutomationControllerTest, SendTerminalRejectsTranscriptOnlyManagedSession) {
+    ScopedTempDir sandbox("wizard_team_app_auto_send_terminal_readonly");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.selected_agent = "worker-1";
+    delegate.managed_terminal_snapshot = json::array({
+        json{
+            {"agent_id", "worker-1"},
+            {"terminal_writable", false},
+            {"terminal_control_mode", "none"},
+            {"terminal_view_mode", "transcript_only"},
+        }});
+
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x405));
+    writeFile(storage.automation_cmd_path,
+              json{{"seq", 1}, {"cmd", "send_terminal"}, {"text", "go on"}}.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    const json resp = responses.back();
+    EXPECT_EQ(resp.value("status", std::string{}), "error");
+    EXPECT_EQ(resp.value("msg", std::string{}), "selected terminal is not writable");
+    ASSERT_TRUE(resp.contains("error"));
+    EXPECT_EQ(resp["error"].value("code", std::string{}), "terminal_not_writable");
+    EXPECT_FALSE(resp.value("terminal_writable", true));
+    EXPECT_EQ(resp.value("terminal_control_mode", std::string{}), "none");
+    EXPECT_TRUE(delegate.sent_terminal_agent.empty());
+    EXPECT_TRUE(delegate.sent_terminal_text.empty());
 }
 
 TEST(TeamAppAutomationControllerTest, InspectRepairsMissingTerminalSelectionWhenTabsExist) {

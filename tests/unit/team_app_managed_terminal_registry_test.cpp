@@ -121,6 +121,7 @@ TEST(TeamAppManagedTerminalRegistryTest, JoinsRuntimeSessionsWithManagedSidecars
     session.status = team_app::runtime::SessionStatus::Running;
     session.process_pid = 4242;
     session.exit_code = 0;
+    session.has_live_process = true;
     session.working_directory = "C:/repo";
     session.session_thread_id = "thread-1";
     session.stream_json_session_id = "stream-1";
@@ -137,9 +138,13 @@ TEST(TeamAppManagedTerminalRegistryTest, JoinsRuntimeSessionsWithManagedSidecars
     EXPECT_EQ(entry.value("provider", std::string{}), "codex");
     EXPECT_EQ(entry.value("semantic_state", std::string{}), "plan_mode");
     EXPECT_EQ(entry.value("last_text_source", std::string{}), "uia");
+    EXPECT_TRUE(entry.value("terminal_live", false));
+    EXPECT_TRUE(entry.value("terminal_writable", false));
+    EXPECT_EQ(entry.value("terminal_control_mode", std::string{}), "queued_turn");
+    EXPECT_EQ(entry.value("terminal_view_mode", std::string{}), "live_terminal");
 }
 
-TEST(TeamAppManagedTerminalRegistryTest, IgnoresUnmatchedSidecarsAndZeroPidSessions) {
+TEST(TeamAppManagedTerminalRegistryTest, KeepsRuntimeOnlyEntriesWithoutMatchingSidecar) {
     ScopedTempDir sandbox("wizard_team_app_managed_terminals_unmatched");
     const ScopedEnvVar sidecar_dir("WIZARD_MANAGED_TERMINAL_SIDECAR_DIR", sandbox.path().string());
 
@@ -153,12 +158,65 @@ TEST(TeamAppManagedTerminalRegistryTest, IgnoresUnmatchedSidecarsAndZeroPidSessi
     team_app::runtime::SessionSnapshot no_pid;
     no_pid.id = "worker-1";
     no_pid.process_pid = 0;
+    no_pid.launch_profile.preset = team_app::runtime::LaunchPreset::Codex;
 
     team_app::runtime::SessionSnapshot unmatched;
     unmatched.id = "worker-2";
     unmatched.process_pid = 2222;
+    unmatched.has_live_process = true;
+    unmatched.status = team_app::runtime::SessionStatus::Running;
+    unmatched.transport = team_app::runtime::SessionTransport::InteractiveTerminal;
+    unmatched.launch_profile.preset = team_app::runtime::LaunchPreset::ClaudeCode;
 
     const json managed = team_app::buildManagedTerminalSnapshot({no_pid, unmatched});
     ASSERT_TRUE(managed.is_array());
-    EXPECT_TRUE(managed.empty());
+    ASSERT_EQ(managed.size(), 2u);
+
+    EXPECT_EQ(managed[0].value("agent_id", std::string{}), "worker-1");
+    EXPECT_EQ(managed[0].value("provider", std::string{}), "codex");
+    EXPECT_FALSE(managed[0].value("terminal_live", true));
+    EXPECT_FALSE(managed[0].value("terminal_writable", true));
+    EXPECT_EQ(managed[0].value("terminal_control_mode", std::string{}), "none");
+    EXPECT_EQ(managed[0].value("terminal_view_mode", std::string{}), "transcript_only");
+
+    EXPECT_EQ(managed[1].value("agent_id", std::string{}), "worker-2");
+    EXPECT_EQ(managed[1].value("provider", std::string{}), "claude");
+    EXPECT_TRUE(managed[1].value("terminal_live", false));
+    EXPECT_TRUE(managed[1].value("terminal_writable", false));
+    EXPECT_EQ(managed[1].value("terminal_control_mode", std::string{}), "stdin");
+    EXPECT_EQ(managed[1].value("terminal_view_mode", std::string{}), "live_terminal");
+}
+
+TEST(TeamAppManagedTerminalRegistryTest, ResolvesAgentIdsFromRuntimeSessionIdsWhenProvided) {
+    ScopedTempDir sandbox("wizard_team_app_managed_terminals_resolved");
+    const ScopedEnvVar sidecar_dir("WIZARD_MANAGED_TERMINAL_SIDECAR_DIR", sandbox.path().string());
+
+    writeJson(sandbox.path() / "codex-3333.json",
+              json{
+                  {"session_id", "codex-3333"},
+                  {"provider", "codex"},
+                  {"process_pid", 3333},
+              });
+
+    team_app::runtime::SessionSnapshot session;
+    session.id = "worker-3 exec run 12";
+    session.process_pid = 3333;
+    session.has_live_process = true;
+    session.status = team_app::runtime::SessionStatus::Running;
+    session.transport = team_app::runtime::SessionTransport::ExecSingleTurn;
+    session.launch_profile.preset = team_app::runtime::LaunchPreset::Codex;
+
+    const json managed = team_app::buildManagedTerminalSnapshot(
+        {session},
+        [](std::string_view session_id) {
+            if (session_id == "worker-3 exec run 12") {
+                return std::string("worker-3");
+            }
+            return std::string{};
+        });
+    ASSERT_TRUE(managed.is_array());
+    ASSERT_EQ(managed.size(), 1u);
+    EXPECT_EQ(managed[0].value("agent_id", std::string{}), "worker-3");
+    EXPECT_TRUE(managed[0].value("terminal_live", false));
+    EXPECT_EQ(managed[0].value("terminal_control_mode", std::string{}), "queued_turn");
 }

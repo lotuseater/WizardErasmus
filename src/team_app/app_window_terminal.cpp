@@ -209,11 +209,17 @@ void AppWindow::refreshTerminalPresetOptions() {
 
 WorkflowDelegate::ManagedTerminalSnapshot
 AppWindow::terminalControlSnapshotForAgent(const std::string& agent_id) const {
+    return terminalControlSnapshotForAgent(agent_id, buildManagedTerminalSnapshot());
+}
+
+WorkflowDelegate::ManagedTerminalSnapshot
+AppWindow::terminalControlSnapshotForAgent(const std::string& agent_id,
+                                           const nlohmann::json& managed_snapshot) const {
     if (trimCopy(agent_id).empty()) {
         return {};
     }
     AgentProcess* proc = latestProcessForAgent(agent_id);
-    return mergeTerminalControlSnapshot(agentManagedTerminalSnapshot(agent_id),
+    return mergeTerminalControlSnapshot(managedTerminalSnapshotForAgent(managed_snapshot, agent_id),
                                         providerNameForAgentLocal(agent_id, profileForAgent(agent_id)),
                                         proc != nullptr,
                                         proc ? proc->isDone() : true,

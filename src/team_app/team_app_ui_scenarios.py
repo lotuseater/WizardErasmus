@@ -52,8 +52,15 @@ def approve_trust_if_prompted(client, timeout: float = SHORT_TIMEOUT) -> bool:
         snap = client.snapshot()
         if snap.get("trust_status") == "prompt_required" and snap.get("pending_trust_project"):
             response = client.answer_trust_prompt(True)
-            _require(response.get("trust_status") == "trusted",
+            response_status = response.get("trust_status")
+            pending_project = response.get("pending_trust_project")
+            _require(response_status in {"trusted", "not_checked"},
                      f"unexpected trust prompt result: {response}")
+            if response_status == "not_checked":
+                _require(not pending_project,
+                         f"trust prompt unexpectedly stayed pending after approval: {response}")
+                time.sleep(POLL_INTERVAL)
+                continue
             resumed = client.snapshot()
             if resumed.get("pending_resumes", 0) > 0:
                 _require_ok(client.ui_set_text("chat_input", "go on"), "resume follow-up text")

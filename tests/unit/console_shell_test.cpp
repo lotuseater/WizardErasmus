@@ -1602,4 +1602,40 @@ TEST(ConsoleShellTest, BuildTerminalSnapshotsFallsBackToSessionOutputBufferWhenT
     EXPECT_EQ(transcript.find("NO SIGNAL"), std::string::npos);
 }
 
+TEST(ConsoleShellTest, LeaderStatusesStayRoleSpecificDuringActivePlanningTurns) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    auto* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    shell.wf_->phase = team_app::Phase::Planning;
+    shell.wf_->run_mode = team_app::TeamRunMode::Full;
+    shell.wf_->tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "planning", {}},
+        {"fenrus", L"Fenrus", "leader", "waiting", {}},
+    };
+
+    nlohmann::json state = {
+        {"id", "erasmus-plan-1"},
+        {"role", "leader"},
+        {"working_directory", "C:/repo"},
+    };
+    auto restore = host_ptr->restoreSession(state);
+    ASSERT_TRUE(restore.session != nullptr);
+    auto* session = dynamic_cast<RecordingRestoreSession*>(restore.session);
+    ASSERT_TRUE(session != nullptr);
+    session->setAwaitingResponse(true);
+    team_app::AutomationController::Delegate& delegate = shell;
+    const auto snapshot = nlohmann::json::parse(delegate.buildLightweightSnapshotJson());
+    ASSERT_TRUE(snapshot.contains("agent_status_by_agent"));
+    ASSERT_TRUE(snapshot.contains("agent_status_reason_by_agent"));
+    EXPECT_EQ(snapshot["agent_status_by_agent"].value("erasmus", std::string{}), "planning");
+    EXPECT_EQ(
+        snapshot["agent_status_reason_by_agent"].value("erasmus", std::string{}),
+        "preparing the team plan");
+    EXPECT_EQ(snapshot["agent_status_by_agent"].value("fenrus", std::string{}), "supervising");
+    EXPECT_EQ(
+        snapshot["agent_status_reason_by_agent"].value("fenrus", std::string{}),
+        "supervising Erasmus while the team plan is still taking shape");
+}
+
 } // namespace

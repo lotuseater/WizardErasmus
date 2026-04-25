@@ -105,8 +105,8 @@ void TerminalBuffer::snapshotScrollbackLineLocked() {
         return;
     }
     scrollback_.push_back(primary_.front());
-    if (scrollback_.size() > 5000) {
-        scrollback_.erase(scrollback_.begin(), scrollback_.begin() + 1000);
+    if (scrollback_.size() > 20000) {
+        scrollback_.erase(scrollback_.begin(), scrollback_.begin() + 4000);
     }
 }
 

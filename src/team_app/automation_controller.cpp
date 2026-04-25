@@ -8,6 +8,7 @@
 #include <set>
 #include <string_view>
 
+#include "automation_controller_internal.h"
 #include "platform_utils.h"
 #include "team_types.h"
 
@@ -51,174 +52,11 @@ std::string revisionForTextPayload(std::string_view text) {
     return fnv1a64Hex(text);
 }
 
-std::size_t snapshotTerminalTabCount(const json& snapshot) {
-    if (!snapshot.is_object()) {
-        return 0;
-    }
-    const auto it = snapshot.find("terminal_tab_count");
-    if (it == snapshot.end()) {
-        return 0;
-    }
-    if (it->is_number_unsigned()) {
-        return static_cast<std::size_t>(it->get<std::uint64_t>());
-    }
-    if (it->is_number_integer()) {
-        const auto value = it->get<std::int64_t>();
-        return value > 0 ? static_cast<std::size_t>(value) : 0;
-    }
-    return 0;
-}
-
-bool isPrimaryWorkerIdForSnapshot(const std::string& agent_id) {
-    return agent_id.rfind("worker-", 0) == 0;
-}
-
-std::size_t visiblePrimaryWorkerCountFromTree(const json& tree_agents) {
-    if (!tree_agents.is_array()) {
-        return 0;
-    }
-    for (const auto& root : tree_agents) {
-        if (!root.is_object() || trimCopy(root.value("id", std::string{})) != "erasmus") {
-            continue;
-        }
-        const auto children_it = root.find("children");
-        if (children_it == root.end() || !children_it->is_array()) {
-            continue;
-        }
-        std::size_t count = 0;
-        for (const auto& child : *children_it) {
-            if (!child.is_object()) {
-                continue;
-            }
-            if (isPrimaryWorkerIdForSnapshot(trimCopy(child.value("id", std::string{})))) {
-                ++count;
-            }
-        }
-        if (count > 0) {
-            return count;
-        }
-    }
-    return 0;
-}
-
-std::size_t visibleCompletedWorkerCountFromStatuses(const json& statuses) {
-    if (!statuses.is_object()) {
-        return 0;
-    }
-    std::size_t count = 0;
-    for (auto it = statuses.begin(); it != statuses.end(); ++it) {
-        if (!isPrimaryWorkerIdForSnapshot(trimCopy(it.key())) || !it.value().is_string()) {
-            continue;
-        }
-        const std::string status = trimCopy(it.value().get<std::string>());
-        if (status == "done" || status == "complete") {
-            ++count;
-        }
-    }
-    return count;
-}
-
-void repairTaskStateWorkerCounts(json& snapshot, json& task_state, const TeamWorkflowState& wf) {
-    if (!task_state.is_object()) {
-        task_state = json::object();
-    }
-    const std::size_t visible_worker_count =
-        visiblePrimaryWorkerCountFromTree(snapshot.value("tree_agents", json::array()));
-    const std::size_t visible_workers_done =
-        visibleCompletedWorkerCountFromStatuses(snapshot.value("agent_status_by_agent", json::object()));
-    if (!task_state.contains("active_worker_count") ||
-        !task_state["active_worker_count"].is_number_integer() ||
-        (visible_worker_count > 0 &&
-         static_cast<std::size_t>(task_state.value("active_worker_count", 0)) != visible_worker_count)) {
-        task_state["active_worker_count"] =
-            visible_worker_count > 0 ? visible_worker_count : wf.active_worker_count;
-    }
-    if (!task_state.contains("workers_done") ||
-        !task_state["workers_done"].is_number_integer() ||
-        (visible_workers_done > 0 &&
-         static_cast<std::size_t>(task_state.value("workers_done", 0)) < visible_workers_done)) {
-        task_state["workers_done"] =
-            visible_workers_done > 0 ? visible_workers_done : wf.workers_done;
-    }
-}
-
-std::string firstSnapshotAgentCandidate(const json& snapshot) {
-    if (!snapshot.is_object()) {
-        return {};
-    }
-    if (const auto tree_it = snapshot.find("tree_agents");
-        tree_it != snapshot.end() && tree_it->is_array()) {
-        std::function<std::string(const json&)> walk = [&](const json& node) -> std::string {
-            if (!node.is_object()) {
-                return {};
-            }
-            const std::string id = trimCopy(node.value("id", std::string{}));
-            if (!id.empty()) {
-                return id;
-            }
-            if (const auto child_it = node.find("children");
-                child_it != node.end() && child_it->is_array()) {
-                for (const auto& child : *child_it) {
-                    const std::string child_id = walk(child);
-                    if (!child_id.empty()) {
-                        return child_id;
-                    }
-                }
-            }
-            return {};
-        };
-        for (const auto& node : *tree_it) {
-            const std::string id = walk(node);
-            if (!id.empty()) {
-                return id;
-            }
-        }
-    }
-    if (const auto status_it = snapshot.find("agent_status_by_agent");
-        status_it != snapshot.end() && status_it->is_object()) {
-        for (auto it = status_it->begin(); it != status_it->end(); ++it) {
-            if (it.value().is_string()) {
-                const std::string id = trimCopy(it.key());
-                if (!id.empty()) {
-                    return id;
-                }
-            }
-        }
-    }
-    return {};
-}
-
-json repairSnapshotSelection(json snapshot) {
-    if (!snapshot.is_object()) {
-        return snapshot;
-    }
-    if (snapshotTerminalTabCount(snapshot) == 0) {
-        return snapshot;
-    }
-    std::string selected_agent = trimCopy(snapshot.value("selected_agent", std::string{}));
-    std::string selected_terminal =
-        trimCopy(snapshot.value("selected_terminal_id", std::string{}));
-    const std::string fallback = firstSnapshotAgentCandidate(snapshot);
-    if (selected_agent.empty()) {
-        selected_agent = !selected_terminal.empty() ? selected_terminal : fallback;
-    }
-    if (selected_terminal.empty()) {
-        selected_terminal = !selected_agent.empty() ? selected_agent : fallback;
-    }
-    if (!selected_agent.empty()) {
-        snapshot["selected_agent"] = selected_agent;
-    }
-    if (!selected_terminal.empty()) {
-        snapshot["selected_terminal_id"] = selected_terminal;
-    }
-    return snapshot;
-}
-
 bool snapshotSelectionIncoherent(const json& snapshot) {
     if (!snapshot.is_object()) {
         return false;
     }
-    return snapshotTerminalTabCount(snapshot) > 0 &&
+    return automation_controller_internal::snapshotTerminalTabCount(snapshot) > 0 &&
            trimCopy(snapshot.value("selected_terminal_id", std::string{})).empty();
 }
 
@@ -616,7 +454,7 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
     if (!snapshot.is_object()) {
         snapshot = json::object();
     }
-    snapshot = repairSnapshotSelection(std::move(snapshot));
+    snapshot = automation_controller_internal::repairSnapshotSelection(std::move(snapshot));
     if (!snapshot.contains("status")) {
         snapshot["status"] = "ok";
     }
@@ -695,7 +533,7 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
     task_state["phase"] = phase_label;
     task_state["run_mode"] = team_mode;
     task_state["task"] = wf.current_task_utf8;
-    repairTaskStateWorkerCounts(snapshot, task_state, wf);
+    automation_controller_internal::repairTaskStateWorkerCounts(snapshot, task_state, wf);
     task_state["workers_errored"] = wf.workers_errored;
     task_state["pending_resumes"] = wf.pending_agent_resumes.size();
     task_state["review_round"] = wf.review_round;
@@ -761,7 +599,7 @@ json AutomationController::buildLightweightV1Snapshot(State state,
     if (!snapshot.is_object()) {
         snapshot = json::object();
     }
-    snapshot = repairSnapshotSelection(std::move(snapshot));
+    snapshot = automation_controller_internal::repairSnapshotSelection(std::move(snapshot));
     if (!snapshot.contains("status")) {
         snapshot["status"] = "ok";
     }
@@ -814,7 +652,7 @@ json AutomationController::buildLightweightV1Snapshot(State state,
     task_state["phase"] = phase_label;
     task_state["run_mode"] = team_mode;
     task_state["task"] = wf.current_task_utf8;
-    repairTaskStateWorkerCounts(snapshot, task_state, wf);
+    automation_controller_internal::repairTaskStateWorkerCounts(snapshot, task_state, wf);
     task_state["workers_errored"] = wf.workers_errored;
     task_state["pending_resumes"] = wf.pending_agent_resumes.size();
     snapshot["task_state"] = std::move(task_state);
@@ -1031,6 +869,42 @@ json AutomationController::buildBeaconEntry(State state,
             ? std::string(std::getenv("WIZARD_TEAM_APP_GUI_WRAPPER_INSTANCE_ID"))
             : std::string{});
 
+    json lightweight_snapshot = json::object();
+    try {
+        lightweight_snapshot = json::parse(delegate_.buildLightweightSnapshotJson());
+    } catch (...) {
+        lightweight_snapshot = json::object();
+    }
+    if (!lightweight_snapshot.is_object()) {
+        lightweight_snapshot = json::object();
+    }
+
+    const std::string phase_label = trimCopy(lightweight_snapshot.value("phase", std::string{})).empty()
+        ? delegate_.currentPhaseLabel()
+        : trimCopy(lightweight_snapshot.value("phase", std::string{}));
+    const std::string run_mode = trimCopy(lightweight_snapshot.value("team_mode", std::string{})).empty()
+        ? teamRunModeWireValue(wf.run_mode)
+        : trimCopy(lightweight_snapshot.value("team_mode", std::string{}));
+    const std::string task = trimCopy(lightweight_snapshot.value("task", std::string{})).empty()
+        ? wf.current_task_utf8
+        : lightweight_snapshot.value("task", std::string{});
+    const std::string session_id = trimCopy(lightweight_snapshot.value("session_id", std::string{})).empty()
+        ? wf.session_id
+        : lightweight_snapshot.value("session_id", std::string{});
+    const std::string session_title = trimCopy(lightweight_snapshot.value("session_title", std::string{})).empty()
+        ? wf.session_title
+        : lightweight_snapshot.value("session_title", std::string{});
+    json task_state = lightweight_snapshot.value("task_state", json::object());
+    if (!task_state.is_object()) {
+        task_state = json::object();
+    }
+    task_state["phase"] = phase_label;
+    task_state["run_mode"] = run_mode;
+    task_state["task"] = task;
+    automation_controller_internal::repairTaskStateWorkerCounts(lightweight_snapshot, task_state, wf);
+    task_state["workers_errored"] = wf.workers_errored;
+    task_state["pending_resumes"] = wf.pending_agent_resumes.size();
+
     return json{
         {"contract_version", contractVersion()},
         {"beacon_schema_version", beaconSchemaVersion()},
@@ -1039,18 +913,12 @@ json AutomationController::buildBeaconEntry(State state,
         {"automation_prefix", state.automation_prefix},
         {"pid", currentProcessIdPortable()},
         {"hwnd", static_cast<unsigned long long>(hwnd_value)},
-        {"session_id", wf.session_id},
-        {"session_title", wf.session_title},
+        {"session_id", session_id},
+        {"session_title", session_title},
         {"wrapper_parent_pid", wrapper_parent_pid},
         {"wrapper_instance_id", wrapper_instance_id},
-        {"phase", delegate_.currentPhaseLabel()},
-        {"current_task_state", json{
-             {"phase", delegate_.currentPhaseLabel()},
-             {"run_mode", teamRunModeWireValue(wf.run_mode)},
-             {"task", wf.current_task_utf8},
-             {"active_worker_count", wf.active_worker_count},
-             {"pending_resumes", wf.pending_agent_resumes.size()},
-         }},
+        {"phase", phase_label},
+        {"current_task_state", std::move(task_state)},
         {"artifact_dir", utf8PathString(state.artifact_dir)},
         {"cmd_path", utf8PathString(state.automation_cmd_path)},
         {"resp_path", utf8PathString(state.automation_resp_path)},
@@ -1142,33 +1010,41 @@ void AutomationController::pruneStaleArtifactDirectories() const {
 void AutomationController::poll(State state, TeamWorkflowState& wf) const {
     refreshBeaconLifecycle(state, wf, hwnd_value_, false);
 
-    std::error_code cmd_ec;
-    const bool cmd_exists = std::filesystem::exists(state.automation_cmd_path, cmd_ec);
-    const auto cmd_size = cmd_exists && !cmd_ec
-        ? std::filesystem::file_size(state.automation_cmd_path, cmd_ec)
-        : 0;
-    if (cmd_ec || !cmd_exists || cmd_size == 0) {
+    if (state.automation_cmd_path.empty()) {
         return;
     }
 
-    std::ifstream input(state.automation_cmd_path, std::ios::binary);
-    if (!input) {
-        appendAutomationSkipEvent(state.automation_events_path,
-                                  delegate_.currentTickMs(),
-                                  "open_failed",
-                                  -1,
-                                  utf8PathString(state.automation_cmd_path));
-        return;
+    const unsigned long long now_ms = delegate_.currentTickMs();
+    std::optional<std::filesystem::path> claimed_path =
+        automation_controller_internal::tryClaimAutomationCommand(
+            state.automation_cmd_path, state.automation_events_path, now_ms);
+    std::optional<std::string> data_opt;
+    if (claimed_path.has_value()) {
+        data_opt = automation_controller_internal::readClaimedAutomationCommand(
+            *claimed_path, state.automation_events_path, now_ms);
+        if (!data_opt.has_value()) {
+            std::error_code remove_ec;
+            std::filesystem::remove(*claimed_path, remove_ec);
+            return;
+        }
+    } else {
+        data_opt = automation_controller_internal::readAutomationCommandDirect(
+            state.automation_cmd_path, state.automation_events_path, now_ms);
+        if (!data_opt.has_value()) {
+            return;
+        }
     }
 
-    const std::string data((std::istreambuf_iterator<char>(input)),
-                           std::istreambuf_iterator<char>());
-    input.close();
+    const std::string& data = *data_opt;
     if (data.empty()) {
         appendAutomationSkipEvent(state.automation_events_path,
                                   delegate_.currentTickMs(),
                                   "empty_payload",
                                   -1);
+        if (claimed_path.has_value()) {
+            std::error_code remove_ec;
+            std::filesystem::remove(*claimed_path, remove_ec);
+        }
         return;
     }
 
@@ -1182,6 +1058,10 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
                                   "parse_failed",
                                   -1,
                                   headExcerpt(data, 160, truncated));
+        if (claimed_path.has_value()) {
+            std::error_code remove_ec;
+            std::filesystem::remove(*claimed_path, remove_ec);
+        }
         return;
     }
 
@@ -1191,7 +1071,20 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
                                   "invalid_shape",
                                   -1,
                                   "json command payload must be an object");
+        if (claimed_path.has_value()) {
+            std::error_code remove_ec;
+            std::filesystem::remove(*claimed_path, remove_ec);
+        }
         return;
+    }
+
+    {
+        std::error_code remove_ec;
+        if (claimed_path.has_value()) {
+            std::filesystem::remove(*claimed_path, remove_ec);
+        } else {
+            std::filesystem::remove(state.automation_cmd_path, remove_ec);
+        }
     }
 
     const long long seq = cmd.value("seq", -1LL);
@@ -1287,6 +1180,7 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
             const bool include_summary = cmd.value("include_summary", true);
             const bool include_session_preview = cmd.value("include_session_preview", true);
             const bool include_terminals = cmd.value("include_terminals", true);
+            const bool include_managed_terminals = cmd.value("include_managed_terminals", true);
             const std::string terminal_agent_id = cmd.value("terminal_agent_id", std::string{});
             resp["status"] = "ok";
             const bool needs_full_snapshot =
@@ -1358,6 +1252,16 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
                     resp["terminals_by_agent"] = terminals;
                 }
                 trace_step("terminals_done");
+            }
+            if (include_managed_terminals) {
+                trace_step("managed_terminals_start");
+                const json managed = delegate_.buildManagedTerminalSnapshot();
+                const std::string managed_rev = revisionForJsonPayload(managed);
+                resp["managed_terminals_rev"] = managed_rev;
+                if (cmd.value("managed_terminals_rev", std::string{}) != managed_rev) {
+                    resp["managed_terminals"] = managed;
+                }
+                trace_step("managed_terminals_done");
             }
         } else if (name == "launch_instance") {
             handle_delegate_action(
@@ -1436,12 +1340,53 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
             resp["selected_terminal_id"] = delegate_.selectedTerminalAgentId();
         } else if (name == "send_terminal") {
             const std::string agent_id =
-                cmd.value("agent_id", delegate_.selectedTerminalAgentId());
+                trimCopy(cmd.value("agent_id", delegate_.selectedTerminalAgentId()));
             const std::string text = cmd.value("text", "");
-            if (!agent_id.empty() && !text.empty()) {
-                delegate_.sendTerminalForAutomation(agent_id, text);
+            if (agent_id.empty()) {
+                resp["status"] = "error";
+                resp["msg"] = "missing agent_id";
+                resp["error"] = json{
+                    {"code", "invalid_request"},
+                    {"message", "missing agent_id"},
+                };
+            } else if (text.empty()) {
+                resp["status"] = "error";
+                resp["msg"] = "missing text";
+                resp["error"] = json{
+                    {"code", "invalid_request"},
+                    {"message", "missing text"},
+                };
+            } else {
+                const json managed = delegate_.buildManagedTerminalSnapshot();
+                if (const json* entry =
+                        automation_controller_internal::findManagedTerminalEntryForAgent(
+                            managed, agent_id);
+                    entry != nullptr) {
+                    const bool terminal_writable = entry->value("terminal_writable", false);
+                    const std::string control_mode =
+                        trimCopy(entry->value("terminal_control_mode", std::string{}));
+                    resp["terminal_writable"] = terminal_writable;
+                    if (!control_mode.empty()) {
+                        resp["terminal_control_mode"] = control_mode;
+                    }
+                    if (!terminal_writable) {
+                        resp["status"] = "error";
+                        resp["msg"] = "selected terminal is not writable";
+                        resp["error"] = json{
+                            {"code", "terminal_not_writable"},
+                            {"message", "selected terminal is not writable"},
+                        };
+                    } else {
+                        delegate_.sendTerminalForAutomation(agent_id, text);
+                        resp["status"] = "ok";
+                        resp["agent_id"] = agent_id;
+                    }
+                } else {
+                    delegate_.sendTerminalForAutomation(agent_id, text);
+                    resp["status"] = "ok";
+                    resp["agent_id"] = agent_id;
+                }
             }
-            resp["status"] = "ok";
         } else if (name == "set_agent_model_override" || name == "set_agent_model") {
             const std::string agent_id =
                 cmd.value("agent_id", delegate_.selectedAgentId());
@@ -1585,10 +1530,14 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
             resp["enabled"] = state.headless_prompts;
         } else if (name == "answer_trust_prompt") {
             state.automation_trust_decision = cmd.value("approved", false);
-            if (state.automation_trust_decision.value_or(false) &&
-                !wf.pending_trust_project.empty()) {
-                (void)delegate_.ensureProjectTrust(wf.pending_trust_project);
+            std::string trust_cwd = wf.pending_trust_project;
+            if (trust_cwd.empty()) {
+                trust_cwd = wf.target_project_path;
             }
+            if (trust_cwd.empty()) {
+                trust_cwd = ".";
+            }
+            (void)delegate_.ensureProjectTrust(trust_cwd);
             resp["status"] = "ok";
             resp["trust_status"] = wf.trust_status;
             resp["pending_trust_project"] = wf.pending_trust_project;

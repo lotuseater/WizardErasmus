@@ -1189,6 +1189,9 @@ const team_app::DocumentModel* AppWindow::selectedReadableTerminalDocument() con
 
 std::string AppWindow::readableTerminalTextForSelectedAgent() const {
     auto* self = const_cast<AppWindow*>(this);
+    if (trimCopy(selected_terminal_agent_id_).empty()) {
+        self->renderSelectedTerminalReadable();
+    }
     if (!selected_terminal_agent_id_.empty()) {
         self->updateReadableTerminalCache(selected_terminal_agent_id_);
         if (current_tab_ == 1) {

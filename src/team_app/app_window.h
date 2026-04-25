@@ -343,6 +343,9 @@ private:
     std::wstring buildTerminalMetaText(const std::string& agent_id) const;
     WorkflowDelegate::ManagedTerminalSnapshot terminalControlSnapshotForAgent(
         const std::string& agent_id) const;
+    WorkflowDelegate::ManagedTerminalSnapshot terminalControlSnapshotForAgent(
+        const std::string& agent_id,
+        const nlohmann::json& managed_snapshot) const;
     void recordTerminalControlAction(const std::string& agent_id,
                                      const std::string& actor,
                                      const std::string& text,

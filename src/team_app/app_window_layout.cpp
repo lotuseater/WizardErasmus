@@ -660,6 +660,13 @@ void AppWindow::updateTerminalSelection(bool defer_expensive_refresh) {
     terminal_view_->invalidate();
     setWindowTextIfChanged(terminal_meta_label_, buildTerminalMetaText(selected_terminal_agent_id_));
     if (defer_expensive_refresh && current_tab_ == 1) {
+        if (trimCopy(selected_terminal_agent_id_).empty()) {
+            renderSelectedTerminalReadable();
+            refreshTerminalPresentationVisibility();
+            EnableWindow(terminal_mode_combo_, FALSE);
+            EnableWindow(terminal_trace_check_, FALSE);
+            return;
+        }
         const bool selected_agent_changed =
             terminal_last_rendered_agent_id_ != selected_terminal_agent_id_;
         const bool selected_cache_missing =

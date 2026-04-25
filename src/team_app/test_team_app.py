@@ -4189,6 +4189,10 @@ class TestDeterministicPipeline(TimeoutTestCase):
         response = self.client.select_agent("worker-2", switch_to_terminal=True)
         self.assertEqual(response["status"], "ok")
         self.assertEqual(response["selected_terminal_id"], "worker-2")
+        terminal_meta = self.client.control_text("terminal_meta")
+        send_label = self.client.control_text("terminal_send")
+        self.assertIn("Queued turn control", terminal_meta)
+        self.assertEqual(send_label, "Queue Turn")
         self.assertEqual(self.client.ui_set_text("terminal_input", "Please report current status")["status"], "ok")
         self.assertEqual(self.client.ui_click("terminal_send")["status"], "ok")
         transcript = self.client.wait_for_terminal("worker-2", "Completed the requested step")
@@ -8606,6 +8610,41 @@ class TestRealLaunchers(TimeoutTestCase):
             "- Final result lists each output file with final line count and last observed hash.\n"
         )
 
+    @staticmethod
+    def _build_real_codex_dialog_prompt(project_dir: Path, dialog_file: Path) -> str:
+        return (
+            f"Work only in: {project_dir}\n\n"
+            "Full mode. Return only a short plan that starts with `WORKER_COUNT: 5`.\n"
+            "This is a real writing task, not an operational command-mapping task.\n"
+            f"Create `{dialog_file.name}` in the working directory.\n\n"
+            "All five workers must be used.\n"
+            "Write a simple coherent five-line dialog where each worker contributes exactly one line in turn.\n"
+            "Worker 1 writes line 1.\n"
+            "Worker 2 appends line 2 responding to Worker 1.\n"
+            "Worker 3 appends line 3 continuing the exchange.\n"
+            "Worker 4 appends line 4 with a small surprising turn.\n"
+            "Worker 5 appends line 5 that resolves the dialog cleanly.\n"
+            "Keep the file to exactly five non-empty lines total.\n"
+            "Keep each line short and distinct.\n"
+            "Fenrus should keep the explicit five-worker turn-taking structure unless a worker assignment is missing or contradictory.\n"
+            "No repo exploration and no unrelated file changes.\n"
+            "Final result must quote the full five-line dialog.\n"
+        )
+
+    def _wait_for_dialog_file(self,
+                              dialog_file: Path,
+                              *,
+                              timeout: float = 300.0) -> list[str]:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if dialog_file.exists():
+                text = dialog_file.read_text(encoding="utf-8", errors="replace")
+                lines = [line.strip() for line in text.splitlines() if line.strip()]
+                if len(lines) == 5:
+                    return lines
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"dialog file never reached five non-empty lines: {dialog_file}")
+
     def test_real_codex_visual_prompt_is_compact_and_execution_oriented(self):
         project_dir = fixture_project_dir("_real_codex_visual_prompt_shape")
         helper_script = project_dir / "timed_writer.py"
@@ -8617,6 +8656,17 @@ class TestRealLaunchers(TimeoutTestCase):
         self.assertIn("DECISION: EXECUTE", prompt)
         self.assertIn("No coding, no repo exploration", prompt)
         self.assertEqual(prompt.count("=> python timed_writer.py"), 5, prompt)
+
+    def test_real_codex_dialog_prompt_preserves_explicit_five_worker_turn_taking(self):
+        project_dir = fixture_project_dir("_real_codex_dialog_prompt_shape")
+        dialog_file = project_dir / "story_dialog.txt"
+        prompt = self._build_real_codex_dialog_prompt(project_dir, dialog_file)
+
+        self.assertLess(len(prompt), 1600, prompt)
+        self.assertIn("WORKER_COUNT: 5", prompt)
+        self.assertIn("All five workers must be used", prompt)
+        self.assertIn("Fenrus should keep the explicit five-worker turn-taking structure", prompt)
+        self.assertIn(dialog_file.name, prompt)
 
     def _run_launcher(self, combo_index: int, preset_name: str, cli_names: list[str],
                       extra_env: dict[str, str], *,
@@ -9020,6 +9070,123 @@ class TestRealLaunchers(TimeoutTestCase):
             else:
                 os.environ["WIZARD_TEAM_APP_KEEP_TEST_ARTIFACTS"] = "1"
             reset_shared_recent_index()
+
+    def test_real_codex_full_story_dialog_by_all_workers(self):
+        """Real Codex full-mode dialog task where all workers contribute in turn."""
+        if not any(shutil.which(name) for name in ("codex", "codex.cmd")):
+            self.skipTest("codex CLI not found in PATH")
+
+        project_dir = ensure_clean_dir(fixture_project_dir("_real_codex_story_dialog"))
+        dialog_file = project_dir / "story_dialog.txt"
+        prefix = make_automation_prefix("real_codex_story_dialog")
+        prompt = self._build_real_codex_dialog_prompt(project_dir, dialog_file)
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_TEAM_APP_PROJECT_PATH": str(project_dir)},
+        )
+        client = AutomationClient(prefix)
+        recorder = GuiCheckpointRecorder(client, prefix, self.id())
+        success = False
+
+        try:
+            wait_for_wrapper_snapshot_ready(client, timeout=SHORT_TIMEOUT * 2)
+            set_team_mode(client, "full")
+            self.assertEqual(client.ui_select_combo("launcher", 1)["status"], "ok")
+            self.assertEqual(client.ui_set_check("danger", True)["status"], "ok")
+            self.assertEqual(client.ui_set_text("command", "")["status"], "ok")
+            recorder.capture("configured", controls=["prompt", "summary"])
+            run_log_path = Path(client.snapshot(timeout=10.0)["run_log_path"])
+
+            self.assertEqual(client.ui_set_text("prompt", prompt)["status"], "ok")
+            recorder.capture("prompt-entered", controls=["prompt"])
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+            approve_trust_if_prompted(client, timeout=30.0)
+            recorder.capture("after-go", controls=["chat_display", "summary"])
+
+            self._wait_for_phase_progress(
+                client,
+                recorder,
+                timeout=420.0,
+                expected_workers=5,
+                required_phases=("planning", "execution"),
+            )
+            active_snap = client.snapshot(timeout=15.0)
+            self.assertEqual((active_snap.get("task_state") or {}).get("active_worker_count"), 5, active_snap)
+            self.assertGreaterEqual(active_snap.get("agents", 0), 7, active_snap)
+            self.assertEqual(active_snap.get("project_path"), str(project_dir), active_snap)
+            self.assertIn("worker-5", self._agent_status_map(active_snap))
+
+            self.assertEqual(client.ui_select_tab("tab", 0)["status"], "ok")
+            recorder.capture("tab-chat", controls=["chat_display", "chat_input"])
+            self.assertEqual(client.ui_select_tab("tab", 1)["status"], "ok")
+            self._assert_terminal_tab_strip_visible(
+                client,
+                minimum_tabs=5,
+                context="story dialog full run",
+            )
+            recorder.capture("tab-terminals", controls=["agent_tab", "terminal_meta", "terminal_rich"])
+
+            dialog_lines = self._wait_for_dialog_file(dialog_file, timeout=360.0)
+            self.assertEqual(len(dialog_lines), 5, dialog_lines)
+            self.assertEqual(len(set(dialog_lines)), 5, dialog_lines)
+
+            self.assertEqual(client.select_agent("worker-5", switch_to_terminal=True)["status"], "ok")
+            client.wait_for(
+                lambda _: client.terminal_text("worker-5", timeout=4.0).strip() != "",
+                45.0,
+                "worker-5 terminal stayed empty during dialog task",
+            )
+            recorder.capture("worker-5-terminal", controls=["agent_tab", "terminal_meta", "terminal_rich"])
+
+            _, final_snap = self._wait_for_phase_progress(
+                client,
+                recorder,
+                timeout=480.0,
+                expected_workers=5,
+                required_phases=("synthesis", "validation", "complete"),
+            )
+            self.assertEqual(final_snap.get("phase"), "complete", final_snap)
+
+            summary_text = client.wait_for_summary(dialog_file.name, 60.0)
+            self.assertIn(dialog_file.name, summary_text)
+            for line in dialog_lines:
+                self.assertIn(line, summary_text, summary_text)
+
+            final_text = dialog_file.read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(len([line for line in final_text.splitlines() if line.strip()]), 5, final_text)
+            self._assert_no_user_visible_failures(
+                run_log_path,
+                context="real Codex story dialog run",
+                allow_watchdog=False,
+            )
+
+            self._analyze_checkpoints(
+                recorder,
+                required_labels=[
+                    "configured",
+                    "prompt-entered",
+                    "after-go",
+                    "phase-planning",
+                    "review-visible",
+                    "phase-execution",
+                    "working-visible",
+                    "phase-synthesis",
+                    "phase-validation",
+                    "phase-complete",
+                    "tab-chat",
+                    "tab-terminals",
+                    "worker-5-terminal",
+                ],
+                required_controls=["chat_display", "summary", "agent_tab"],
+            )
+            success = True
+        finally:
+            recorder.finalize(success=success)
+            kill_app(proc)
+            if success:
+                clean_auto_files(prefix)
+                shutil.rmtree(project_dir, ignore_errors=True)
 
     def test_real_gemini_hi(self):
         """Real Gemini CLI with prompt 'Hi'."""

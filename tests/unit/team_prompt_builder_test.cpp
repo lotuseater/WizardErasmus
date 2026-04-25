@@ -75,6 +75,28 @@ TEST(TeamPromptBuilderTest, SimplePlanReviewPromptBiasesTowardScopedExecution) {
     EXPECT_NE(revision_prompt.find("only revision pass Team App expects"), std::string::npos);
 }
 
+TEST(TeamPromptBuilderTest, FullModePlanPromptsPreserveExplicitSerialMultiVoiceUserIntent) {
+    TeamWorkflowState wf;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Please write a simple surprising talk, each worker from a different perspective adds a line in text in turn.";
+
+    const std::string initial_prompt = team_app::buildInitialPlanningPrompt(wf);
+    const std::string review_prompt = team_app::buildFenrusPlanReviewPrompt(wf);
+    const std::string revision_prompt = team_app::buildPlanRevisionPrompt(wf);
+
+    EXPECT_NE(initial_prompt.find("If the user explicitly wants different workers, perspectives, voices, or turn-taking contributions"),
+              std::string::npos);
+    EXPECT_NE(initial_prompt.find("for example `Worker-1` or `Worker 1`"),
+              std::string::npos);
+    EXPECT_NE(review_prompt.find("Do not collapse that kind of user-requested staging"),
+              std::string::npos);
+    EXPECT_NE(review_prompt.find("accept either `Worker-1` or `Worker 1` notation"),
+              std::string::npos);
+    EXPECT_NE(revision_prompt.find("keep that intentional structure unless it is plainly redundant"),
+              std::string::npos);
+}
+
 TEST(TeamPromptBuilderTest, WorkerSubplanReviewPromptCarriesEnvironmentAndExecutionBias) {
     TeamWorkflowState wf;
     wf.run_mode = TeamRunMode::Full;

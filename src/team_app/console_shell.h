@@ -169,6 +169,9 @@ private:
         const std::string& agent_id) const override;
     ManagedTerminalSnapshot terminalControlSnapshotForAgent(
         const std::string& agent_id) const;
+    ManagedTerminalSnapshot terminalControlSnapshotForAgent(
+        const std::string& agent_id,
+        const nlohmann::json& managed_snapshot) const;
     std::string getAgentLatestError(const std::string& agent_id) const override;
     void clearAgentFailedRun(const std::string& agent_id) override;
     bool abortStalledAgent(const std::string& agent_id,

@@ -430,13 +430,15 @@ class AutomationClient:
         return self.send("snapshot_light", timeout=timeout)
 
     def inspect(self, *, include_chat: bool = True, include_summary: bool = True,
-                include_terminals: bool = True, timeout: float = SHORT_TIMEOUT) -> dict:
+                include_terminals: bool = True, include_managed_terminals: bool = True,
+                timeout: float = SHORT_TIMEOUT) -> dict:
         return self.send(
             "inspect",
             timeout=timeout,
             include_chat=include_chat,
             include_summary=include_summary,
             include_terminals=include_terminals,
+            include_managed_terminals=include_managed_terminals,
         )
 
     def get_chat(self) -> list[dict]:

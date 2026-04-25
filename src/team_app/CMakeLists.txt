@@ -29,7 +29,9 @@ set(team_app_core_obj_sources
     team_prompt_builder.cpp
     team_shell_preview.cpp
     team_workflow_controller.cpp
+    team_workflow_planning_graph.cpp
     team_workflow_resume.cpp
+    team_workflow_status.cpp
     automation_controller.cpp
     automation_controller_internal.cpp
     environment_service.cpp
@@ -41,12 +43,19 @@ set(team_app_windows_sources
     main.cpp
     team_app.rc
     app_window.cpp
+    app_window_input.cpp
+    app_window_lifecycle.cpp
+    app_window_notify.cpp
+    app_window_timers.cpp
+    app_window_sidebar_art.cpp
+    app_window_agent_status.cpp
     app_window_terminal.cpp
     app_window_restore.cpp
     app_window_layout.cpp
     app_window_rendering.cpp
     app_window_followup.cpp
     app_window_ui_creation.cpp  # Phase E1.1
+    app_window_profile.cpp      # Phase E1.2
     document_model.cpp
     document_view.cpp
     agent_process.cpp
