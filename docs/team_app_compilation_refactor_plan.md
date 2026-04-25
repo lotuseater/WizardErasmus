@@ -302,6 +302,33 @@ Apply the same recipe (Phases A → D3) to `console_shell.h` (312 LOC, 16+ inclu
 | I3 — Audit `#include "agent_process.h"` consumers | This header still pulls `<windows.h>` and `<nlohmann/json.hpp>`; identify TUs that don't strictly need `AgentProcess` and switch to forward-declaration. |
 | I4 — Replace `#include "team_types.h"` umbrella with slice-includes | Migrate the 35+ includers off the umbrella to whichever of `team_types_data.h` / `team_types_helpers.h` they actually need. Lets us eventually delete the umbrella. |
 
+### Phase J — link-time and binary-output optimizations
+
+| Phase | Action | Why |
+|---|---|---|
+| J1 — `INTERPROCEDURAL_OPTIMIZATION` (LTO) | Enable for Release builds via `set_property(TARGET ... PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)`. | Smaller binaries, faster runtime; trades link time for code-gen quality. |
+| J2 — `OPTIMIZE_DEPENDENCIES` ON | Avoid relinking dependent targets when their source dependency hasn't changed in a way that affects ABI. | Reduces incremental re-link cost. |
+| J3 — `/OPT:REF` and `/OPT:ICF` MSVC linker flags | Strip unreferenced functions; merge identical COMDATs. | Smaller binaries, faster load. Already on by default in Release; verify Debug. |
+| J4 — Symbol export hygiene | Audit `__declspec(dllexport)` / DLL bridges. | Currently the team app links statically; if any DLL boundary is added, this becomes load-bearing. |
+
+### Phase K — incremental-build instrumentation
+
+| Phase | Action | Why |
+|---|---|---|
+| K1 — `cl /Bt+` profiling | Enable per-TU compile timing on a representative dev session; aggregate. | Find the next bottleneck after the PCH. |
+| K2 — ClangBuildAnalyzer trace | Run `clang-cl -ftime-trace`, feed to ClangBuildAnalyzer. | Identifies expensive template instantiations (likely json STL chain). |
+| K3 — Per-header `.compile_commands.json` audit | Identify TUs that take >5s and what they include. | Decides whether further header diet is worthwhile. |
+| K4 — Build cache (sccache/Buildcache) | Plug into MSVC. | Cache compiled .obj files across machines / clean rebuilds. |
+
+### Phase L — cross-cutting hygiene
+
+| Phase | Action |
+|---|---|
+| L1 — Audit `using namespace` directives in headers | Eliminate to prevent name collisions and ADL surprises. |
+| L2 — Rename `app_window.h` → `app_window/app_window.h` (subdir) | Allows finer-grained `target_include_directories(... INTERFACE)` scoping. |
+| L3 — Replace `std::map` with `std::unordered_map` where order is not used | Faster compile (less template instantiation depth) and faster runtime. |
+| L4 — Replace `std::function` callbacks with template-erased adapters | `<functional>` is one of the heaviest STL headers. |
+
 ### Refactor outcome (final)
 
 Six phases shipped (A, B, C2, D1, D2, D3) plus three deferred-with-recipe (C3 implicit, C1 superseded, D4/E1/E2 documented). All commits keep ctest at 492/492. Three substantial value-by-value member fields in `AppWindow` — `terminal_view_`, the six DocumentView/Model views/documents, and `wf_` — are now held by `std::unique_ptr` so editing their respective headers no longer recompiles the AppWindow transitive cone.
