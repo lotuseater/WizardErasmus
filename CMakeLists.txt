@@ -13,6 +13,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Phase J1: enable Link-Time Optimization for Release-style builds.
+# CMake gates this behind a per-config check so Debug builds skip the
+# extra link cost. Probed via include(CheckIPOSupported) so a missing
+# /GL toolchain falls back gracefully.
+include(CheckIPOSupported)
+check_ipo_supported(RESULT _wizard_ipo_supported OUTPUT _wizard_ipo_output LANGUAGES CXX)
+if(_wizard_ipo_supported)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO TRUE)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL TRUE)
+else()
+    message(STATUS "IPO/LTO not supported by toolchain: ${_wizard_ipo_output}")
+endif()
+
 option(WIZARD_BUILD_TEAM_APP_ONLY "Build only the standalone Team App target" OFF)
 
 if(NOT WIZARD_BUILD_TEAM_APP_ONLY)
