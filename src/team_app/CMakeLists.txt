@@ -31,6 +31,7 @@ set(team_app_core_obj_sources
     team_workflow_controller.cpp
     team_workflow_resume.cpp
     automation_controller.cpp
+    automation_controller_internal.cpp
     environment_service.cpp
     session_restore_service.cpp
     terminal_buffer.cpp
@@ -110,7 +111,9 @@ target_precompile_headers(team_app_core_obj PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/team_app_pch.h"
 )
 if(MSVC)
-    target_compile_options(team_app_core_obj PRIVATE /bigobj /MP)
+    # Phase H5: /Zc:inline strips unreferenced inline functions (smaller .obj,
+    # faster link). /Zc:preprocessor enables MSVC's conformant C preprocessor.
+    target_compile_options(team_app_core_obj PRIVATE /bigobj /MP /Zc:inline /Zc:preprocessor)
 endif()
 if(WIN32)
     target_compile_definitions(team_app_core_obj PUBLIC
@@ -219,9 +222,10 @@ if(TARGET wizard_team_app)
 endif()
 
 if(MSVC)
-    target_compile_options(wizard_team_app_console PRIVATE /bigobj /MP)
+    # Phase H5: see team_app_core_obj target above for flag rationale.
+    target_compile_options(wizard_team_app_console PRIVATE /bigobj /MP /Zc:inline /Zc:preprocessor)
     if(TARGET wizard_team_app)
-        target_compile_options(wizard_team_app PRIVATE /bigobj /MP)
+        target_compile_options(wizard_team_app PRIVATE /bigobj /MP /Zc:inline /Zc:preprocessor)
     endif()
 endif()
 
