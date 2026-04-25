@@ -3,10 +3,11 @@
 #include "automation_controller.h"
 #include "environment_service.h"
 #include "launch_profile.h"
+#include "managed_terminal_semantics.h"
 #include "runtime_api.h"
 #include "session_restore_service.h"
+#include "team_app_core_terminal.h"
 #include "team_shell_preview.h"
-#include "team_workflow_controller.h"
 #include "team_workflow_delegate.h"
 
 #include <atomic>
@@ -21,16 +22,21 @@
 
 namespace team_app {
 
+class TeamWorkflowController;
+
 class ConsoleShell final : public WorkflowDelegate,
                            public EnvironmentService::Delegate,
                            public AutomationController::Delegate {
 public:
     explicit ConsoleShell(std::unique_ptr<runtime::Host> host);
+    ~ConsoleShell() = default;
 
     int run(int argc, char** argv);
     void processCommand(const std::string& line);
     void resetStateForFreshTask();
     void runPeriodicOversightIfDue(unsigned long long now_tick);
+    [[nodiscard]] bool dispatchTerminalInputForTesting(const std::string& agent_id,
+                                                       const std::string& text);
 
 private:
     // ── Command handlers ─────────────────────────────────────────
@@ -157,6 +163,8 @@ private:
     AgentFailedRunSnapshot agentFailedRunSnapshot(const std::string& agent_id) const override;
     ManagedTerminalSnapshot agentManagedTerminalSnapshot(
         const std::string& agent_id) const override;
+    ManagedTerminalSnapshot terminalControlSnapshotForAgent(
+        const std::string& agent_id) const;
     std::string getAgentLatestError(const std::string& agent_id) const override;
     void clearAgentFailedRun(const std::string& agent_id) override;
     bool abortStalledAgent(const std::string& agent_id,
@@ -267,7 +275,8 @@ private:
 
     // ── State ────────────────────────────────────────────────────
     TeamWorkflowState wf_;
-    TeamWorkflowController ctrl_{wf_};
+    std::shared_ptr<TeamWorkflowController> ctrl_storage_;
+    TeamWorkflowController& ctrl_;
     std::unique_ptr<runtime::Host> host_;
     std::unique_ptr<EnvironmentService> environment_service_;
     SessionRestoreService restore_service_;
@@ -309,6 +318,7 @@ private:
     bool terminal_mode_active_ = false;
     unsigned int wrapper_parent_pid_ = 0;
     std::string wrapper_instance_id_;
+    std::map<std::string, team_app::TerminalControlAction> last_terminal_control_action_by_agent_;
 
     std::atomic<bool> poll_stop_{false};
     std::thread poll_thread_;

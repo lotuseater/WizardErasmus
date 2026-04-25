@@ -168,6 +168,10 @@ public:
         std::string last_text_source;
         std::string last_delivery_mode;
         std::string last_no_focus_failure;
+        bool terminal_live = false;
+        bool terminal_writable = false;
+        std::string terminal_control_mode;
+        std::string terminal_view_mode;
     };
 
     // Returns the agent ids whose latest process uses exec transport.

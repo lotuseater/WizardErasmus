@@ -2,6 +2,7 @@
 
 #include "team_app/runtime_api.h"
 #include "team_app/team_types.h"
+#include "team_app/team_workflow_controller.h"
 
 #define private public
 #include "team_app/console_shell.h"
@@ -106,7 +107,7 @@ public:
         return snapshot_.launch_profile;
     }
     [[nodiscard]] team_app::runtime::SessionTransport transport() const override {
-        return team_app::runtime::SessionTransport::StreamJson;
+        return transport_;
     }
     [[nodiscard]] team_app::runtime::SessionStatus status() const override { return snapshot_.status; }
     [[nodiscard]] std::uint32_t exitCode() const override { return snapshot_.exit_code; }
@@ -141,6 +142,8 @@ public:
 
     [[nodiscard]] team_app::runtime::OperationResult queuePrompt(
         const team_app::runtime::PromptRequest& request) override {
+        ++queue_prompt_calls_;
+        last_queued_prompt_ = request.prompt;
         if (!queue_prompt_result_) {
             return team_app::runtime::OperationResult::failure("forced queue failure");
         }
@@ -161,7 +164,9 @@ public:
         snapshot_.awaiting_response = true;
         return team_app::runtime::OperationResult::success();
     }
-    [[nodiscard]] team_app::runtime::OperationResult sendInput(std::string_view, bool) override {
+    [[nodiscard]] team_app::runtime::OperationResult sendInput(std::string_view text, bool) override {
+        ++send_input_calls_;
+        last_sent_input_ = std::string(text);
         return team_app::runtime::OperationResult::success();
     }
     [[nodiscard]] team_app::runtime::OperationResult resizeTerminal(int, int) override {
@@ -211,10 +216,16 @@ public:
     void setHasFinishedRun(bool finished) { snapshot_.has_finished_run = finished; }
     void setServerTurnStarted(bool started) { snapshot_.server_turn_started = started; }
     void setHasLiveProcess(bool has_live_process) { snapshot_.has_live_process = has_live_process; }
+    void setProcessPid(std::uint32_t pid) { snapshot_.process_pid = pid; }
+    void setTransport(team_app::runtime::SessionTransport transport) { transport_ = transport; }
     void setOutputBuffer(std::string output) { snapshot_.output_buffer = std::move(output); }
     void setRawOutputBuffer(std::string output) { snapshot_.raw_output_buffer = std::move(output); }
     void setQueuePromptResult(bool ok) { queue_prompt_result_ = ok; }
     void setResumeRestoredQueueResult(bool ok) { resume_restored_queue_result_ = ok; }
+    [[nodiscard]] int sendInputCalls() const { return send_input_calls_; }
+    [[nodiscard]] int queuePromptCalls() const { return queue_prompt_calls_; }
+    [[nodiscard]] const std::string& lastSentInput() const { return last_sent_input_; }
+    [[nodiscard]] const std::string& lastQueuedPrompt() const { return last_queued_prompt_; }
     void pushCompletedPrompt(team_app::runtime::CompletedPrompt prompt) {
         completed_prompts_.push_back(std::move(prompt));
     }
@@ -228,11 +239,17 @@ public:
 private:
     nlohmann::json state_;
     team_app::runtime::SessionSnapshot snapshot_{};
+    team_app::runtime::SessionTransport transport_ =
+        team_app::runtime::SessionTransport::StreamJson;
     std::wstring label_;
     std::deque<team_app::runtime::CompletedPrompt> completed_prompts_;
     std::deque<team_app::runtime::CompletedPrompt> completed_prompts_after_finalize_;
     bool queue_prompt_result_ = true;
     bool resume_restored_queue_result_ = true;
+    int send_input_calls_ = 0;
+    int queue_prompt_calls_ = 0;
+    std::string last_sent_input_;
+    std::string last_queued_prompt_;
 };
 
 class RecordingRestoreHost final : public team_app::runtime::Host {
@@ -481,6 +498,143 @@ TEST(ConsoleShellTest, TerminalRoutingPreservesManualSelectionAfterUserOverride)
     EXPECT_EQ(shell.selected_terminal_agent_id_, "worker-2");
     EXPECT_EQ(shell.terminal_selection_source_,
               team_app::ConsoleShell::TerminalSelectionSource::Manual);
+}
+
+TEST(ConsoleShellTest, DispatchTerminalInputUsesSendInputForLegacyPipeSessions) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    auto opened = host_ptr->createSession({
+        .id = "worker-1-session",
+        .role = "worker",
+        .label = L"Worker 1",
+        .launch_profile = {},
+        .initial_prompt = {},
+        .working_directory = "C:\\repo",
+    });
+    ASSERT_NE(opened.session, nullptr);
+    auto* session = dynamic_cast<RecordingRestoreSession*>(opened.session);
+    ASSERT_NE(session, nullptr);
+    session->setTransport(team_app::runtime::SessionTransport::LegacyPipe);
+
+    EXPECT_TRUE(shell.dispatchTerminalInputForTesting("worker-1", "/plan"));
+    EXPECT_EQ(session->sendInputCalls(), 1);
+    EXPECT_EQ(session->lastSentInput(), "/plan");
+    EXPECT_EQ(session->queuePromptCalls(), 0);
+}
+
+TEST(ConsoleShellTest, DispatchTerminalInputQueuesPromptForExecSessions) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    auto opened = host_ptr->createSession({
+        .id = "worker-1-session",
+        .role = "worker",
+        .label = L"Worker 1",
+        .launch_profile = {},
+        .initial_prompt = {},
+        .working_directory = "C:\\repo",
+    });
+    ASSERT_NE(opened.session, nullptr);
+    auto* session = dynamic_cast<RecordingRestoreSession*>(opened.session);
+    ASSERT_NE(session, nullptr);
+    session->setTransport(team_app::runtime::SessionTransport::StreamJson);
+
+    EXPECT_TRUE(shell.dispatchTerminalInputForTesting("worker-1", "go on"));
+    EXPECT_EQ(session->sendInputCalls(), 0);
+    EXPECT_EQ(session->queuePromptCalls(), 1);
+    EXPECT_EQ(session->lastQueuedPrompt(), "go on");
+}
+
+TEST(ConsoleShellTest, SendTerminalForAutomationRecordsLastActionInSnapshot) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    shell.wf_.tree_agents = {
+        {"worker-1", L"Worker 1", "worker", "working", {}},
+    };
+    auto opened = host_ptr->createSession({
+        .id = "worker-1-session",
+        .role = "worker",
+        .label = L"Worker 1",
+        .launch_profile = {},
+        .initial_prompt = {},
+        .working_directory = "C:\\repo",
+    });
+    ASSERT_NE(opened.session, nullptr);
+    auto* session = dynamic_cast<RecordingRestoreSession*>(opened.session);
+    ASSERT_NE(session, nullptr);
+    session->setTransport(team_app::runtime::SessionTransport::StreamJson);
+
+    team_app::AutomationController::Delegate& automation_delegate = shell;
+    automation_delegate.sendTerminalForAutomation("worker-1", "go on");
+
+    const auto snapshot = nlohmann::json::parse(automation_delegate.buildSnapshotJson());
+    ASSERT_TRUE(snapshot.contains("managed_terminal_by_agent"));
+    ASSERT_TRUE(snapshot["managed_terminal_by_agent"].contains("worker-1"));
+    const auto& entry = snapshot["managed_terminal_by_agent"]["worker-1"];
+    ASSERT_TRUE(entry.contains("last_terminal_action"));
+    EXPECT_EQ(entry["last_terminal_action"].value("actor", std::string{}), "automation");
+    EXPECT_EQ(entry["last_terminal_action"].value("mode", std::string{}), "queued_turn");
+    EXPECT_EQ(entry["last_terminal_action"].value("text", std::string{}), "go on");
+    EXPECT_EQ(entry["last_terminal_action"].value("result", std::string{}), "queued");
+    EXPECT_EQ(entry.value("last_terminal_action_summary", std::string{}),
+              "automation via queued_turn => queued | go on");
+}
+
+TEST(ConsoleShellTest, OversightPromptIncludesManagedTerminalLastActionSummary) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    shell.wf_.phase = team_app::Phase::Execution;
+    shell.wf_.run_mode = team_app::TeamRunMode::Full;
+    shell.wf_.current_task_utf8 = "Inspect worker execution and redirect drift quickly.";
+    shell.wf_.tree_agents = {
+        {
+            .id = "erasmus",
+            .label = L"Erasmus",
+            .role = "leader",
+            .status = "supervising",
+            .children = {{
+                .id = "worker-1",
+                .label = L"Worker 1",
+                .role = "worker",
+                .status = "working",
+            }},
+        },
+        {
+            .id = "fenrus",
+            .label = L"Fenrus",
+            .role = "leader",
+            .status = "supervising",
+        },
+    };
+    shell.wf_.worker_subplan_states["worker-1"] = team_app::WorkerSubplanState{};
+    auto opened = host_ptr->createSession({
+        .id = "worker-1-session",
+        .role = "worker",
+        .label = L"Worker 1",
+        .launch_profile = {},
+        .initial_prompt = {},
+        .working_directory = "C:\\repo",
+    });
+    ASSERT_NE(opened.session, nullptr);
+    auto* session = dynamic_cast<RecordingRestoreSession*>(opened.session);
+    ASSERT_NE(session, nullptr);
+    session->setTransport(team_app::runtime::SessionTransport::LegacyPipe);
+
+    team_app::AutomationController::Delegate& automation_delegate = shell;
+    team_app::WorkflowDelegate& workflow_delegate = shell;
+    automation_delegate.sendTerminalForAutomation("worker-1", "/plan");
+
+    const std::string prompt = workflow_delegate.buildOversightPromptFor("erasmus");
+    EXPECT_NE(prompt.find("managed_terminal_mode: Live terminal"), std::string::npos);
+    EXPECT_NE(prompt.find("managed_terminal_last_action: automation via stdin => sent | /plan"),
+              std::string::npos);
 }
 
 TEST(ConsoleShellTest, RestoreSessionFromPathKeepsSubstantiveArchivedWorkflowInsteadOfRestartingTask) {
@@ -802,6 +956,22 @@ TEST(ConsoleShellTest, RestoreSessionFromPathResumesPendingAgentsWithTreeRoles) 
     EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
 
     std::filesystem::remove_all(temp_root, ec);
+}
+
+TEST(ConsoleShellTest, RunCommandExecutesRealCommandForEnvironmentService) {
+    team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
+    team_app::EnvironmentService::Delegate& delegate = shell;
+
+    const CommandResult result = delegate.runCommand(
+        {"cmd.exe", "/d", "/c", "echo console-shell-command-ok"},
+        std::filesystem::temp_directory_path().string(),
+        5000);
+
+    EXPECT_TRUE(result.success);
+    EXPECT_FALSE(result.timed_out);
+    EXPECT_EQ(result.exit_code, 0);
+    EXPECT_NE(result.stdout_output.find("console-shell-command-ok"), std::string::npos);
+    EXPECT_TRUE(result.stderr_output.empty());
 }
 
 TEST(ConsoleShellTest, RunOversightDispatchesNonEmptyLeaderPromptInExecution) {
@@ -1390,7 +1560,6 @@ TEST(ConsoleShellTest, SnapshotPathsSerializeAsStrings) {
     ASSERT_FALSE(full["recent_restore_sessions"].empty());
     ASSERT_TRUE(full["recent_restore_sessions"][0]["state_path"].is_string());
     ASSERT_TRUE(full["recent_restore_sessions"][0]["run_dir"].is_string());
-
     const auto light = nlohmann::json::parse(delegate.buildLightweightSnapshotJson());
     ASSERT_TRUE(light["artifact_dir"].is_string());
     ASSERT_TRUE(light["run_artifact_dir"].is_string());

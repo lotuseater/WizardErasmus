@@ -2,6 +2,7 @@
 
 #include "team_workflow_delegate.h"
 
+#include <map>
 #include <nlohmann/json.hpp>
 
 #include <sstream>
@@ -10,6 +11,14 @@
 
 namespace team_app {
 
+struct TerminalControlAction {
+    std::string actor;
+    std::string mode;
+    std::string text;
+    std::string result;
+    unsigned long long tick_ms = 0;
+};
+
 inline WorkflowDelegate::ManagedTerminalSnapshot managedTerminalSnapshotForAgent(
     const nlohmann::json& managed,
     const std::string& agent_id) {
@@ -17,10 +26,28 @@ inline WorkflowDelegate::ManagedTerminalSnapshot managedTerminalSnapshotForAgent
     if (agent_id.empty() || !managed.is_array()) {
         return snapshot;
     }
+    int best_score = -1;
     for (const auto& entry : managed) {
         if (!entry.is_object() || entry.value("agent_id", std::string{}) != agent_id) {
             continue;
         }
+        int score = 0;
+        if (entry.value("terminal_live", false)) {
+            score += 4;
+        }
+        if (entry.value("terminal_writable", false)) {
+            score += 4;
+        }
+        if (entry.value("runtime_status", std::string{}) == "running") {
+            score += 2;
+        }
+        if (!entry.value("managed_session_id", std::string{}).empty()) {
+            score += 1;
+        }
+        if (score < best_score) {
+            continue;
+        }
+        best_score = score;
         snapshot.present = true;
         snapshot.managed_session_id = entry.value("managed_session_id", std::string{});
         snapshot.provider = entry.value("provider", std::string{});
@@ -29,8 +56,40 @@ inline WorkflowDelegate::ManagedTerminalSnapshot managedTerminalSnapshotForAgent
         snapshot.last_text_source = entry.value("last_text_source", std::string{});
         snapshot.last_delivery_mode = entry.value("last_delivery_mode", std::string{});
         snapshot.last_no_focus_failure = entry.value("last_no_focus_failure", std::string{});
-        break;
+        snapshot.terminal_live = entry.value("terminal_live", false);
+        snapshot.terminal_writable = entry.value("terminal_writable", false);
+        snapshot.terminal_control_mode =
+            entry.value("terminal_control_mode", std::string{});
+        snapshot.terminal_view_mode =
+            entry.value("terminal_view_mode", std::string{});
     }
+    return snapshot;
+}
+
+inline WorkflowDelegate::ManagedTerminalSnapshot mergeTerminalControlSnapshot(
+    WorkflowDelegate::ManagedTerminalSnapshot snapshot,
+    const std::string& provider,
+    bool runtime_present,
+    bool runtime_done,
+    bool runtime_uses_exec_transport) {
+    if (snapshot.present) {
+        return snapshot;
+    }
+
+    snapshot.present = true;
+    snapshot.provider = provider;
+    snapshot.terminal_view_mode = "transcript_only";
+    snapshot.terminal_control_mode = "none";
+    snapshot.terminal_live = false;
+    snapshot.terminal_writable = false;
+    if (!runtime_present) {
+        return snapshot;
+    }
+
+    snapshot.terminal_live = !runtime_done;
+    snapshot.terminal_writable = !runtime_done;
+    snapshot.terminal_view_mode = runtime_done ? "transcript_only" : "live_terminal";
+    snapshot.terminal_control_mode = runtime_uses_exec_transport ? "queued_turn" : "stdin";
     return snapshot;
 }
 
@@ -58,6 +117,23 @@ inline bool managedTerminalNeedsRecoveryAttention(
 inline bool managedTerminalTrustRecoveryEligible(
     const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
     return snapshot.present && snapshot.semantic_state == "trust_prompt";
+}
+
+inline std::string managedTerminalModeLabel(
+    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    if (snapshot.terminal_control_mode == "stdin") {
+        return "Live terminal";
+    }
+    if (snapshot.terminal_control_mode == "queued_turn") {
+        return "Queued turn control";
+    }
+    if (snapshot.terminal_view_mode == "transcript_only" || !snapshot.terminal_writable) {
+        return "Transcript only";
+    }
+    if (snapshot.terminal_live) {
+        return "Live terminal";
+    }
+    return {};
 }
 
 inline std::string managedTerminalReasonText(
@@ -94,9 +170,36 @@ inline nlohmann::json managedTerminalJson(
         {"last_text_source", snapshot.last_text_source},
         {"last_delivery_mode", snapshot.last_delivery_mode},
         {"last_no_focus_failure", snapshot.last_no_focus_failure},
+        {"terminal_live", snapshot.terminal_live},
+        {"terminal_writable", snapshot.terminal_writable},
+        {"terminal_control_mode", snapshot.terminal_control_mode},
+        {"terminal_view_mode", snapshot.terminal_view_mode},
         {"needs_recovery_attention", managedTerminalNeedsRecoveryAttention(snapshot)},
         {"reason", managedTerminalReasonText(snapshot)},
     };
+}
+
+inline nlohmann::json terminalControlActionJson(const TerminalControlAction& action) {
+    return nlohmann::json{
+        {"actor", action.actor},
+        {"mode", action.mode},
+        {"text", action.text},
+        {"result", action.result},
+        {"tick_ms", action.tick_ms},
+    };
+}
+
+inline std::string terminalControlActionSummary(const TerminalControlAction& action) {
+    std::ostringstream out;
+    out << (action.actor.empty() ? "unknown" : action.actor)
+        << " via "
+        << (action.mode.empty() ? "unknown" : action.mode)
+        << " => "
+        << (action.result.empty() ? "unknown" : action.result);
+    if (!action.text.empty()) {
+        out << " | " << action.text;
+    }
+    return out.str();
 }
 
 inline nlohmann::json buildManagedTerminalByAgent(
@@ -113,8 +216,40 @@ inline nlohmann::json buildManagedTerminalByAgent(
     return normalized;
 }
 
-inline std::vector<std::string> managedTerminalPromptLines(
+inline void overwriteManagedTerminalByAgentEntry(
+    nlohmann::json& normalized,
+    const std::string& agent_id,
     const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    if (agent_id.empty()) {
+        return;
+    }
+    if (!normalized.is_object()) {
+        normalized = nlohmann::json::object();
+    }
+    normalized[agent_id] = managedTerminalJson(snapshot);
+}
+
+inline void attachManagedTerminalActions(
+    nlohmann::json& normalized,
+    const std::map<std::string, TerminalControlAction>& actions) {
+    if (!normalized.is_object()) {
+        return;
+    }
+    for (auto it = normalized.begin(); it != normalized.end(); ++it) {
+        if (!it.value().is_object()) {
+            continue;
+        }
+        if (const auto action_it = actions.find(it.key()); action_it != actions.end()) {
+            it.value()["last_terminal_action"] = terminalControlActionJson(action_it->second);
+            it.value()["last_terminal_action_summary"] =
+                terminalControlActionSummary(action_it->second);
+        }
+    }
+}
+
+inline std::vector<std::string> managedTerminalPromptLines(
+    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot,
+    const TerminalControlAction* action = nullptr) {
     if (!snapshot.present) {
         return {};
     }
@@ -129,6 +264,21 @@ inline std::vector<std::string> managedTerminalPromptLines(
     if (!snapshot.state.empty()) {
         lines.push_back("managed_terminal_runtime_state: " + snapshot.state);
     }
+    lines.push_back(std::string("managed_terminal_live: ") +
+                    (snapshot.terminal_live ? "yes" : "no"));
+    lines.push_back(std::string("managed_terminal_writable: ") +
+                    (snapshot.terminal_writable ? "yes" : "no"));
+    if (const std::string mode = managedTerminalModeLabel(snapshot); !mode.empty()) {
+        lines.push_back("managed_terminal_mode: " + mode);
+    }
+    if (!snapshot.terminal_control_mode.empty()) {
+        lines.push_back("managed_terminal_control_mode: " +
+                        snapshot.terminal_control_mode);
+    }
+    if (!snapshot.terminal_view_mode.empty()) {
+        lines.push_back("managed_terminal_view_mode: " +
+                        snapshot.terminal_view_mode);
+    }
     if (!snapshot.last_text_source.empty()) {
         lines.push_back("managed_terminal_text_source: " + snapshot.last_text_source);
     }
@@ -138,17 +288,30 @@ inline std::vector<std::string> managedTerminalPromptLines(
     if (!snapshot.last_no_focus_failure.empty()) {
         lines.push_back("managed_terminal_delivery_issue: " + snapshot.last_no_focus_failure);
     }
+    if (action != nullptr && (!action->actor.empty() || !action->result.empty() ||
+                              !action->text.empty() || !action->mode.empty())) {
+        lines.push_back("managed_terminal_last_action: " +
+                        terminalControlActionSummary(*action));
+    }
     return lines;
 }
 
 inline std::string managedTerminalUiHint(
-    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot,
+    const TerminalControlAction* action = nullptr) {
     if (!snapshot.present) {
         return {};
     }
     std::ostringstream out;
     out << "terminal: "
         << (snapshot.provider.empty() ? std::string("agent") : snapshot.provider);
+    if (const std::string mode = managedTerminalModeLabel(snapshot); !mode.empty()) {
+        out << " [" << mode << "]";
+    }
+    out << (snapshot.terminal_writable ? " writable" : " read-only");
+    if (!snapshot.terminal_control_mode.empty()) {
+        out << " mode=" << snapshot.terminal_control_mode;
+    }
     if (!snapshot.semantic_state.empty()) {
         out << " " << snapshot.semantic_state;
     }
@@ -158,7 +321,56 @@ inline std::string managedTerminalUiHint(
     if (!snapshot.last_no_focus_failure.empty()) {
         out << "; delivery issue=" << snapshot.last_no_focus_failure;
     }
+    if (action != nullptr && (!action->actor.empty() || !action->result.empty() ||
+                              !action->text.empty() || !action->mode.empty())) {
+        out << "; last action=" << terminalControlActionSummary(*action);
+    }
     return out.str();
+}
+
+inline std::wstring managedTerminalComposerCue(
+    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    if (!snapshot.present) {
+        return L"Select an agent to enable input";
+    }
+    if (!snapshot.terminal_writable ||
+        snapshot.terminal_view_mode == "transcript_only") {
+        return L"Selected session is transcript-only";
+    }
+    if (snapshot.terminal_control_mode == "queued_turn") {
+        return L"Queue an instruction for the selected agent session";
+    }
+    return L"Send to the selected live terminal";
+}
+
+inline std::wstring managedTerminalSendButtonLabel(
+    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    if (!snapshot.present) {
+        return L"Send";
+    }
+    if (!snapshot.terminal_writable ||
+        snapshot.terminal_view_mode == "transcript_only") {
+        return L"Read Only";
+    }
+    if (snapshot.terminal_control_mode == "queued_turn") {
+        return L"Queue Turn";
+    }
+    return L"Send to Live";
+}
+
+inline std::wstring managedTerminalPresetButtonLabel(
+    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    if (!snapshot.present) {
+        return L"Run Preset";
+    }
+    if (!snapshot.terminal_writable ||
+        snapshot.terminal_view_mode == "transcript_only") {
+        return L"Read Only";
+    }
+    if (snapshot.terminal_control_mode == "queued_turn") {
+        return L"Queue Preset";
+    }
+    return L"Send Preset";
 }
 
 } // namespace team_app
