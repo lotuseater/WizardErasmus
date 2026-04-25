@@ -32,7 +32,7 @@
 #include "team_shell_preview.h"
 #include "team_types.h"
 #include "team_workflow_delegate.h"
-#include "team_workflow_state.h"
+// Phase D3: team_workflow_state.h removed; wf_ held by unique_ptr below.
 
 // Pull shared types into global scope for backward compatibility with existing code.
 using team_app::ChatLine;
@@ -49,6 +49,7 @@ namespace team_app {
 class TeamWorkflowController;
 class TerminalControl;
 class DocumentView;
+struct TeamWorkflowState;
 }
 
 class AppWindow : public team_app::WorkflowDelegate,
@@ -642,7 +643,9 @@ private:
     bool terminal_execution_autofocus_done_ = false;
 
     // ── Workflow state (platform-neutral) ────────────────────────
-    team_app::TeamWorkflowState wf_;
+    // Phase D3 pImpl: held by unique_ptr so app_window.h does not need
+    // team_workflow_state.h. Initialized in the AppWindow ctor body.
+    std::unique_ptr<team_app::TeamWorkflowState> wf_;
     std::shared_ptr<team_app::TeamWorkflowController> ctrl_storage_;
     team_app::TeamWorkflowController& ctrl_;
 

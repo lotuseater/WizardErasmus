@@ -66,9 +66,9 @@ void AppWindow::sendTerminalInputToSelectedAgent() {
     }
     SetWindowTextW(terminal_input_, L"");
 
-    const TreeAgent* agent = findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_);
+    const TreeAgent* agent = findTreeAgent(wf_->tree_agents, selected_terminal_agent_id_);
     std::wstring label = agent ? agent->label : displayNameForAgentIdLocal(selected_terminal_agent_id_);
-    bool plan_related = wf_.phase == Phase::Planning || (agent && agent->status == "planning");
+    bool plan_related = wf_->phase == Phase::Planning || (agent && agent->status == "planning");
     addChatLine(L"User", L"[To " + label + L"] " + text, kTerminalUserColor, plan_related);
     if (isResumeCommand(text)) {
         resumePendingAgentPrompts(L"User", false);

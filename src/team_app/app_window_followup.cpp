@@ -398,16 +398,16 @@ void AppWindow::sendChatToErasmus() {
     user_message_history_index_ = -1;
     user_message_history_draft_.clear();
     recordUserMessageHistory(text);
-    bool plan_related = wf_.phase == Phase::Planning;
+    bool plan_related = wf_->phase == Phase::Planning;
 
     if (console_wrapper_mode_) {
         addChatLine(L"User", text, kUserColor, plan_related);
         nlohmann::json response;
         std::string error;
         const bool has_active_or_restored_session =
-            !trimCopy(wf_.current_task_utf8).empty() ||
-            !wf_.tree_agents.empty() ||
-            wf_.phase != Phase::Idle;
+            !trimCopy(wf_->current_task_utf8).empty() ||
+            !wf_->tree_agents.empty() ||
+            wf_->phase != Phase::Idle;
         if (!has_active_or_restored_session) {
             const std::string text_utf8 = AppWindow::toUtf8(text);
             if (!sendCommandToConsoleRuntime(
@@ -472,10 +472,10 @@ void AppWindow::sendChatToErasmus() {
         return;
     }
 
-    if (wf_.tree_agents.empty()) {
+    if (wf_->tree_agents.empty()) {
         {
             std::lock_guard lock(chat_mutex_);
-            current_session_chat_start_index_ = wf_.chat_lines.size();
+            current_session_chat_start_index_ = wf_->chat_lines.size();
         }
         addChatLine(L"User", text, kUserColor, true);
         addChatLine(L"System", L"Chat bootstrapped a new team run.", kDimText, true);
@@ -504,7 +504,7 @@ void AppWindow::sendChatToErasmus() {
     }
 
     bool preempted_leader_turn = false;
-    if (wf_.phase != Phase::Planning) {
+    if (wf_->phase != Phase::Planning) {
         if (auto* proc = latestProcessForAgent("erasmus")) {
             std::string active_tag = proc->activeTaskTag();
             if (isUserFollowUpPreemptibleLeaderTurn(active_tag) &&
@@ -523,7 +523,7 @@ void AppWindow::sendChatToErasmus() {
             kDimText);
     }
 
-    if (wf_.phase == Phase::Complete) {
+    if (wf_->phase == Phase::Complete) {
         std::ostringstream prompt;
         prompt
             << "You are Wizard Erasmus, handling a user follow-up after the previous Team App run already completed.\n"
@@ -533,12 +533,12 @@ void AppWindow::sendChatToErasmus() {
             << "FOLLOW_UP | NONE\n"
             << "or FOLLOW_UP | START | <self-contained next task>\n"
             << "Return only the structured lines above. No extra prose.\n\n"
-            << "Completed task:\n" << wf_.current_task_utf8 << "\n\n";
-        if (!trimCopy(wf_.synthesis_result).empty()) {
-            prompt << "Latest synthesis summary:\n" << wf_.synthesis_result << "\n\n";
+            << "Completed task:\n" << wf_->current_task_utf8 << "\n\n";
+        if (!trimCopy(wf_->synthesis_result).empty()) {
+            prompt << "Latest synthesis summary:\n" << wf_->synthesis_result << "\n\n";
         }
-        if (!trimCopy(wf_.validation_result).empty()) {
-            prompt << "Latest validation summary:\n" << wf_.validation_result << "\n\n";
+        if (!trimCopy(wf_->validation_result).empty()) {
+            prompt << "Latest validation summary:\n" << wf_->validation_result << "\n\n";
         }
         prompt
             << "If the user clearly wants more work based on the completed result, convert that into one concrete next task and use FOLLOW_UP | START.\n"
@@ -573,13 +573,13 @@ void AppWindow::sendChatToErasmus() {
         << "Use ADJUST only when the user message materially changes the implementation or priority right now.\n"
         << "Return only the structured lines above. No extra prose.\n\n"
         << "Current phase: " << currentPhaseLabel() << "\n"
-        << "Original task:\n" << wf_.current_task_utf8 << "\n\n";
-    if (!trimCopy(wf_.erasmus_plan).empty()) {
-        prompt << "Latest Erasmus plan:\n" << wf_.erasmus_plan << "\n\n";
+        << "Original task:\n" << wf_->current_task_utf8 << "\n\n";
+    if (!trimCopy(wf_->erasmus_plan).empty()) {
+        prompt << "Latest Erasmus plan:\n" << wf_->erasmus_plan << "\n\n";
     }
     prompt << "Current team state:\n";
     for (const auto& target_id : directive_targets) {
-        const TreeAgent* agent = findTreeAgentLocal(wf_.tree_agents, target_id);
+        const TreeAgent* agent = findTreeAgentLocal(wf_->tree_agents, target_id);
         prompt << "=== " << target_id << " ===\n"
                << "status: " << (agent ? agent->status : "unknown") << "\n"
                << "status_reason: " << buildAgentStatusReason(target_id) << "\n"
@@ -596,8 +596,8 @@ std::filesystem::path AppWindow::userMessageHistoryPath() const {
 
 std::filesystem::path AppWindow::userMessageHistoryProjectPath(std::wstring_view text) const {
     std::filesystem::path project_path;
-    if (!trimCopy(wf_.target_project_path).empty()) {
-        project_path = std::filesystem::u8path(wf_.target_project_path);
+    if (!trimCopy(wf_->target_project_path).empty()) {
+        project_path = std::filesystem::u8path(wf_->target_project_path);
     }
 
     if (project_path.empty() && !text.empty()) {
@@ -724,32 +724,32 @@ bool AppWindow::navigateUserMessageHistory(bool older) {
 }
 
 void AppWindow::handleValidationFailure(const std::string& validation) {
-    wf_.validation_result = validation;
-    wf_.oversight_round = 0;
+    wf_->validation_result = validation;
+    wf_->oversight_round = 0;
 
-    if (wf_.run_mode == TeamRunMode::Simple) {
-        wf_.worker_finished[wf_.simple_execution_agent] = false;
+    if (wf_->run_mode == TeamRunMode::Simple) {
+        wf_->worker_finished[wf_->simple_execution_agent] = false;
         setPhase(Phase::Execution, "simple_validation_failed");
         updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
         updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
         addChatLine(L"System",
-            displayNameForAgentIdLocal(wf_.simple_supervisor_agent) + L" requested execution revisions before completion.",
+            displayNameForAgentIdLocal(wf_->simple_supervisor_agent) + L" requested execution revisions before completion.",
             kErrorColor);
         setStatusText(0, L"Execution phase");
 
         std::string prompt =
-            "You are " + promptIdentityForAgentLocal(wf_.simple_execution_agent) + " inside Wizard Team App simple mode. "
+            "You are " + promptIdentityForAgentLocal(wf_->simple_execution_agent) + " inside Wizard Team App simple mode. "
             "Execute the task directly using the agreed plan again. "
             "The supervisor did not approve the current result. Improve the work accordingly, "
             "verify the corrected result, and report only the concrete completed result.\n\n"
-            "Original task:\n" + wf_.current_task_utf8 + "\n\n"
-            "Agreed plan:\n" + wf_.erasmus_plan + "\n\n"
-            "Previous result:\n" + wf_.synthesis_result + "\n\n"
-            "Validation feedback from " + wf_.simple_supervisor_agent + ":\n" + validation +
-            team_app::buildOptionalEranaAdvisory(wf_, { "task", "plan" });
-        ctrl_.routePromptToAgent(wf_.simple_execution_agent, prompt, false,
-            "simple-execution-" + wf_.simple_execution_agent + "-rework");
-        updateAgentStatus(wf_.simple_execution_agent, "working");
+            "Original task:\n" + wf_->current_task_utf8 + "\n\n"
+            "Agreed plan:\n" + wf_->erasmus_plan + "\n\n"
+            "Previous result:\n" + wf_->synthesis_result + "\n\n"
+            "Validation feedback from " + wf_->simple_supervisor_agent + ":\n" + validation +
+            team_app::buildOptionalEranaAdvisory(*wf_, { "task", "plan" });
+        ctrl_.routePromptToAgent(wf_->simple_execution_agent, prompt, false,
+            "simple-execution-" + wf_->simple_execution_agent + "-rework");
+        updateAgentStatus(wf_->simple_execution_agent, "working");
         return;
     }
 
@@ -762,20 +762,20 @@ void AppWindow::handleValidationFailure(const std::string& validation) {
     setStatusText(0, L"Synthesis phase");
 
     std::ostringstream outputs;
-    for (const auto& worker : team_app::workerIdsForCount(wf_.active_worker_count)) {
+    for (const auto& worker : team_app::workerIdsForCount(wf_->active_worker_count)) {
         outputs << "=== " << worker << " ===\n"
-                << wf_.last_completed_response[worker] << "\n\n";
+                << wf_->last_completed_response[worker] << "\n\n";
     }
 
     std::string prompt =
         "You are Wizard Erasmus. Revise the final synthesis because validation did not approve it. "
         "Correct unsupported claims, address the validation findings, and return one revised final summary. "
         "Only claim checks you directly performed or that are explicitly supported by the worker outputs.\n\n"
-        "Original task:\n" + wf_.current_task_utf8 + "\n\n"
-        "Current synthesis:\n" + wf_.synthesis_result + "\n\n"
+        "Original task:\n" + wf_->current_task_utf8 + "\n\n"
+        "Current synthesis:\n" + wf_->synthesis_result + "\n\n"
         "Validation feedback:\n" + validation + "\n\n"
         "Worker outputs:\n" + outputs.str() +
-        team_app::buildOptionalEranaAdvisory(wf_, { "task", "synthesis" });
+        team_app::buildOptionalEranaAdvisory(*wf_, { "task", "synthesis" });
     ctrl_.routePromptToAgent("erasmus", prompt, false, "erasmus-synthesis-revise");
 }
 
@@ -785,17 +785,17 @@ void AppWindow::startAutomaticFollowUpTask(const std::string& task, const std::s
         return;
     }
 
-    if (!wf_.target_project_path.empty()) {
+    if (!wf_->target_project_path.empty()) {
         std::string lower_follow_up = toLowerCopy(follow_up_task);
-        std::string lower_project = toLowerCopy(wf_.target_project_path);
+        std::string lower_project = toLowerCopy(wf_->target_project_path);
         if (lower_follow_up.find(lower_project) == std::string::npos) {
-            follow_up_task += "\n\nProject path: " + wf_.target_project_path;
+            follow_up_task += "\n\nProject path: " + wf_->target_project_path;
         }
     }
 
-    wf_.validation_result = ensureValidationFollowUpIndicator(validation, follow_up_task);
-    wf_.synthesis_result.clear();
-    wf_.oversight_round = 0;
+    wf_->validation_result = ensureValidationFollowUpIndicator(validation, follow_up_task);
+    wf_->synthesis_result.clear();
+    wf_->oversight_round = 0;
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
     addChatLine(
@@ -811,7 +811,7 @@ void AppWindow::startAutomaticFollowUpTask(const std::string& task, const std::s
         "task_chars=" + std::to_string(follow_up_task.size()));
     {
         std::lock_guard lock(chat_mutex_);
-        current_session_chat_start_index_ = wf_.chat_lines.size();
+        current_session_chat_start_index_ = wf_->chat_lines.size();
     }
     onGoClicked(AppWindow::toWide(follow_up_task));
 }
@@ -822,17 +822,17 @@ void AppWindow::startCompletedSessionFollowUpTask(const std::string& task) {
         return;
     }
 
-    if (!wf_.target_project_path.empty()) {
+    if (!wf_->target_project_path.empty()) {
         std::string lower_follow_up = toLowerCopy(follow_up_task);
-        std::string lower_project = toLowerCopy(wf_.target_project_path);
+        std::string lower_project = toLowerCopy(wf_->target_project_path);
         if (lower_follow_up.find(lower_project) == std::string::npos) {
-            follow_up_task += "\n\nProject path: " + wf_.target_project_path;
+            follow_up_task += "\n\nProject path: " + wf_->target_project_path;
         }
     }
 
-    wf_.validation_result = ensureValidationFollowUpIndicator(wf_.validation_result, follow_up_task);
-    wf_.synthesis_result.clear();
-    wf_.oversight_round = 0;
+    wf_->validation_result = ensureValidationFollowUpIndicator(wf_->validation_result, follow_up_task);
+    wf_->synthesis_result.clear();
+    wf_->oversight_round = 0;
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
     addChatLine(
@@ -848,13 +848,13 @@ void AppWindow::startCompletedSessionFollowUpTask(const std::string& task) {
         "task_chars=" + std::to_string(follow_up_task.size()));
     {
         std::lock_guard lock(chat_mutex_);
-        current_session_chat_start_index_ = wf_.chat_lines.size();
+        current_session_chat_start_index_ = wf_->chat_lines.size();
     }
     onGoClicked(AppWindow::toWide(follow_up_task));
 }
 
 void AppWindow::onValidationDone(const std::string& validation) {
-    if (wf_.phase != Phase::Validation) {
+    if (wf_->phase != Phase::Validation) {
         return;
     }
 
@@ -872,17 +872,17 @@ void AppWindow::onValidationDone(const std::string& validation) {
     }
 
     setPhase(Phase::Complete, "validation_done");
-    wf_.validation_result = normalized_validation;
-    if (wf_.run_mode == TeamRunMode::Simple && !wf_.simple_execution_agent.empty()) {
-        wf_.worker_finished[wf_.simple_execution_agent] = true;
-        updateAgentStatus(wf_.simple_execution_agent, "done");
+    wf_->validation_result = normalized_validation;
+    if (wf_->run_mode == TeamRunMode::Simple && !wf_->simple_execution_agent.empty()) {
+        wf_->worker_finished[wf_->simple_execution_agent] = true;
+        updateAgentStatus(wf_->simple_execution_agent, "done");
     }
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
     const std::string executor_id = synthesisAgentId();
     if (!executor_id.empty()) {
-        if (auto it = wf_.last_completed_response.find(executor_id);
-            it != wf_.last_completed_response.end() && !trimCopy(it->second).empty()) {
+        if (auto it = wf_->last_completed_response.find(executor_id);
+            it != wf_->last_completed_response.end() && !trimCopy(it->second).empty()) {
             COLORREF color = kTextColor;
             if (executor_id == "erasmus") {
                 color = kErasmusColor;
@@ -893,7 +893,7 @@ void AppWindow::onValidationDone(const std::string& validation) {
         }
     }
     addChatLine(L"System", L"Task complete. Summary is available in the Summary tab.", kDimText);
-    if (!wf_.deferred_follow_up_notes.empty()) {
+    if (!wf_->deferred_follow_up_notes.empty()) {
         addChatLine(
             L"System",
             L"Deferred follow-up notes are queued in TEAM_PLAN.md for the next run.",

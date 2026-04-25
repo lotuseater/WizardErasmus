@@ -440,7 +440,7 @@ void AppWindow::showTab(int index) {
 
     if (summary) {
         if (console_wrapper_mode_ && console_runtime_connected_ &&
-            wf_.phase != Phase::Complete && wf_.phase != Phase::Idle) {
+            wf_->phase != Phase::Complete && wf_->phase != Phase::Idle) {
             if (summaryNeedsRefresh()) {
                 setSummaryPlaceholderText(
                     L"Summary is live-updating in the console runtime and will render here when the active run settles.");
@@ -518,7 +518,7 @@ void AppWindow::setTerminalPresentationMode(TerminalPresentationMode mode) {
 
 void AppWindow::syncTerminalTabs() {
     std::vector<const TreeAgent*> flat;
-    flattenTreeAgents(wf_.tree_agents, flat);
+    flattenTreeAgents(wf_->tree_agents, flat);
 
     std::vector<std::string> desired_order;
     desired_order.reserve(flat.size());
@@ -668,7 +668,7 @@ void AppWindow::updateTerminalSelection(bool defer_expensive_refresh) {
             terminal_last_rendered_show_low_signal_ != terminal_show_low_signal_;
         if (selected_agent_changed || selected_cache_missing || readable_mode_changed) {
             std::wstring label = utf8ToWideLayout(selected_terminal_agent_id_);
-            if (const TreeAgent* agent = findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_)) {
+            if (const TreeAgent* agent = findTreeAgent(wf_->tree_agents, selected_terminal_agent_id_)) {
                 label = agent->label;
             }
             terminal_placeholder_document_->clear();
@@ -735,7 +735,7 @@ void AppWindow::updateTerminalSelection(bool defer_expensive_refresh) {
 
 void AppWindow::refreshDefaultLauncherUi() {
     suppress_profile_ui_sync_ = true;
-    ComboBox_SetCurSel(team_mode_combo_, comboIndexForTeamRunMode(wf_.run_mode));
+    ComboBox_SetCurSel(team_mode_combo_, comboIndexForTeamRunMode(wf_->run_mode));
     ComboBox_SetCurSel(launcher_combo_, comboIndexForPreset(default_profile_.preset));
     Button_SetCheck(danger_check_, default_profile_.dangerous_mode ? BST_CHECKED : BST_UNCHECKED);
 
@@ -781,7 +781,7 @@ void AppWindow::refreshTree() {
         TreeView_Expand(tree_view_, item, TVE_EXPAND);
     };
 
-    for (const auto& agent : wf_.tree_agents) {
+    for (const auto& agent : wf_->tree_agents) {
         insert_node(TVI_ROOT, agent);
     }
 

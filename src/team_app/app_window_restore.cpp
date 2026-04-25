@@ -242,14 +242,14 @@ void AppWindow::refreshRecentRestoreEntries() {
     }
     unsigned long long start_tick = GetTickCount64();
     session_restore_service_->refreshRecentRestoreEntries({
-        .wf = wf_,
+        .wf = *wf_,
         .recent_restore_fallback_scanned = recent_restore_fallback_scanned_,
         .derive_session_title = [](const std::string& task, const std::string& project_path) {
             return deriveSessionTitle(task, project_path);
         },
     });
     appendUiTraceTiming("restore_index_refresh", GetTickCount64() - start_tick,
-                        "entries=" + std::to_string(wf_.recent_restore_entries.size()));
+                        "entries=" + std::to_string(wf_->recent_restore_entries.size()));
 }
 
 void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
@@ -259,12 +259,12 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
     PendingPersistWrite request;
     request.generation = ++persist_generation_;
     request.shutdown_snapshot = shutdown_snapshot;
-    request.wf = wf_;
+    request.wf = *wf_;
     request.run_artifact_dir = run_artifact_dir_;
     request.restore_state_path = restore_state_path_;
     request.phase_label = currentPhaseLabel();
     request.state = session_restore_service_->buildRestorableSessionState({
-        .wf = wf_,
+        .wf = *wf_,
         .host = *runtime_host_,
         .chat_mutex = chat_mutex_,
         .agent_overrides = agent_overrides_,
@@ -293,7 +293,7 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
         queued_persist_write_ = std::move(request);
     }
     startQueuedPersistWrite();
-    wf_.last_restore_state_persist_tick = static_cast<unsigned long long>(GetTickCount64());
+    wf_->last_restore_state_persist_tick = static_cast<unsigned long long>(GetTickCount64());
 }
 
 void AppWindow::startQueuedPersistWrite() {
@@ -368,7 +368,7 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         return false;
     }
 
-    if (interactive_request && (!wf_.tree_agents.empty() || !wf_.current_task_utf8.empty())) {
+    if (interactive_request && (!wf_->tree_agents.empty() || !wf_->current_task_utf8.empty())) {
         int choice = MessageBoxW(
             hwnd_,
             L"Replace the current Team App session with the selected restored session?",
@@ -379,12 +379,12 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         }
     }
 
-    const bool erana_enabled = wf_.erana_enabled;
-    const std::string cli_preset_label = wf_.cli_preset_label;
-    auto recent_restore_entries = wf_.recent_restore_entries;
-    const unsigned long long recent_restore_entries_refresh_tick = wf_.recent_restore_entries_refresh_tick;
-    const unsigned long long last_team_plan_refresh_tick = wf_.last_team_plan_refresh_tick;
-    const std::string fallback_session_id = wf_.session_id;
+    const bool erana_enabled = wf_->erana_enabled;
+    const std::string cli_preset_label = wf_->cli_preset_label;
+    auto recent_restore_entries = wf_->recent_restore_entries;
+    const unsigned long long recent_restore_entries_refresh_tick = wf_->recent_restore_entries_refresh_tick;
+    const unsigned long long last_team_plan_refresh_tick = wf_->last_team_plan_refresh_tick;
+    const std::string fallback_session_id = wf_->session_id;
     const unsigned long long request_id = ++restore_request_generation_;
     const HWND notify = hwnd_;
 
@@ -467,7 +467,7 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
     selected_terminal_agent_id_ = restored.selected_terminal_agent_id;
     resetTerminalSelectionTracking();
     if (!selected_terminal_agent_id_.empty() &&
-        findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_)) {
+        findTreeAgent(wf_->tree_agents, selected_terminal_agent_id_)) {
         markTerminalSelectionRestored(selected_terminal_agent_id_);
     }
     terminal_show_low_signal_ = restored.terminal_show_low_signal;
@@ -604,16 +604,16 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
     const bool normalized_phase_on_restore = replay.normalized_phase_on_restore;
     const std::string restored_follow_up_task = replay.restored_follow_up_task;
 
-    wf_ = std::move(restored.wf);
+    *wf_ = std::move(restored.wf);
     {
         const unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
-        for (auto& [agent_id, pending] : wf_.pending_agent_resumes) {
+        for (auto& [agent_id, pending] : wf_->pending_agent_resumes) {
             if (std::find(stale_failover_reset_ids.begin(),
                           stale_failover_reset_ids.end(),
                           agent_id) != stale_failover_reset_ids.end()) {
                 pending.resume_attempts = 0;
                 pending.next_retry_tick = 0;
-                pending.wait_for_network = !wf_.network_available;
+                pending.wait_for_network = !wf_->network_available;
                 if (!team_app::looksLikeProviderCapacityFailure(pending.detail)) {
                     pending.automatic_retry = true;
                 }
@@ -640,11 +640,11 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
 
     const auto restore_saved_selection = [&]() {
         if (!saved_selected_agent_id.empty() &&
-            findTreeAgent(wf_.tree_agents, saved_selected_agent_id)) {
+            findTreeAgent(wf_->tree_agents, saved_selected_agent_id)) {
             selected_agent_id_ = saved_selected_agent_id;
         }
         if (!saved_selected_terminal_agent_id.empty() &&
-            findTreeAgent(wf_.tree_agents, saved_selected_terminal_agent_id)) {
+            findTreeAgent(wf_->tree_agents, saved_selected_terminal_agent_id)) {
             selected_terminal_agent_id_ = saved_selected_terminal_agent_id;
             markTerminalSelectionRestored(saved_selected_terminal_agent_id);
         }
@@ -659,12 +659,12 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
         current_tab_ = 0;
     }
     showTab(current_tab_);
-    if (wf_.phase == Phase::Complete) {
+    if (wf_->phase == Phase::Complete) {
         renderSummaryView();
     } else {
         setSummaryPlaceholderText(L"Restored session. Final summary will refresh when the resumed run settles.");
     }
-    switch (wf_.phase) {
+    switch (wf_->phase) {
     case Phase::Planning:
         setStatusText(0, L"Planning phase");
         break;
@@ -705,11 +705,11 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
     deferred_restore_repair_pending_ = true;
 
     if (!restored_follow_up_task.empty()) {
-        startAutomaticFollowUpTask(restored_follow_up_task, wf_.validation_result);
+        startAutomaticFollowUpTask(restored_follow_up_task, wf_->validation_result);
     }
 
     SetTimer(hwnd_, IDT_DEFERRED_RESUME, 500, nullptr);
-    wf_.last_restore_state_persist_tick = 0;
+    wf_->last_restore_state_persist_tick = 0;
     appendUiTraceTiming("restore_apply", GetTickCount64() - start_tick, state_path.string());
     return true;
 }
