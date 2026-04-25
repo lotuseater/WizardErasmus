@@ -78,6 +78,20 @@ using team_app::subworkerIdFor;
 using team_app::primaryWorkerIdFromTag;
 using team_app::peerLeaderId;
 using team_app::baseAgentIdFromProcess;
+
+std::string describeCurrentException() {
+    try {
+        auto eptr = std::current_exception();
+        if (eptr) {
+            std::rethrow_exception(eptr);
+        }
+    } catch (const std::exception& ex) {
+        return ex.what();
+    } catch (...) {
+        return "unknown non-std exception";
+    }
+    return "no active exception";
+}
 using team_app::extractWorkerSection;
 using team_app::extractSubworkerSection;
 using team_app::promptIdentityForAgent;
@@ -471,11 +485,20 @@ json normalizeConsoleSnapshotForUi(const json& snapshot) {
 
 void appendStartupTraceLine(const std::filesystem::path& run_log_path,
                             const std::string& stage) {
-    if (run_log_path.empty()) {
-        return;
-    }
     try {
-        std::ofstream output(run_log_path, std::ios::binary | std::ios::app);
+        std::filesystem::path effective_path = run_log_path;
+        if (effective_path.empty()) {
+            if (const char* run_dir = std::getenv("WIZARD_TEAM_APP_RUN_ARTIFACT_DIR");
+                run_dir && *run_dir) {
+                effective_path = std::filesystem::u8path(run_dir) / "startup_trace.jsonl";
+            }
+        }
+        if (effective_path.empty()) {
+            return;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(effective_path.parent_path(), ec);
+        std::ofstream output(effective_path, std::ios::binary | std::ios::app);
         if (!output) {
             return;
         }
@@ -3197,9 +3220,18 @@ void appendStateAuditIssueMarkdown(const std::filesystem::path& run_dir,
 } // namespace
 
 AppWindow::AppWindow()
-    : ctrl_storage_(std::make_shared<team_app::TeamWorkflowController>(*wf_)),
+    : wf_(std::make_unique<team_app::TeamWorkflowState>()),
+      ctrl_storage_(std::make_shared<team_app::TeamWorkflowController>(*wf_)),
       ctrl_(*ctrl_storage_),
-      terminal_view_(std::make_unique<team_app::TerminalControl>()) {}
+      terminal_view_(std::make_unique<team_app::TerminalControl>()) {
+    chat_view_ = std::make_unique<team_app::DocumentView>();
+    readable_terminal_view_ = std::make_unique<team_app::DocumentView>();
+    summary_view_ = std::make_unique<team_app::DocumentView>();
+    chat_document_ = std::make_unique<team_app::DocumentModel>();
+    terminal_placeholder_document_ = std::make_unique<team_app::DocumentModel>();
+    summary_document_ = std::make_unique<team_app::DocumentModel>();
+    appendStartupTraceLine({}, "ctor_complete");
+}
 
 AppWindow::~AppWindow() = default;
 
@@ -3731,6 +3763,7 @@ void AppWindow::paintChrome(HDC hdc, const RECT& rc) const {
 }
 
 void AppWindow::onCreate(HWND hwnd) {
+    appendStartupTraceLine(run_log_path_, "on_create_begin");
     hwnd_ = hwnd;
     if (const char* env = std::getenv("WIZARD_TEAM_APP_AUTOMATION_PREFIX")) {
         const std::string configured = trimCopy(std::string(env));
@@ -3741,7 +3774,9 @@ void AppWindow::onCreate(HWND hwnd) {
         automation_prefix_ = team_app::buildDefaultGuiAutomationPrefix(
             currentProcessIdPortable());
     }
+    appendStartupTraceLine(run_log_path_, "before_allow_dark_mode");
     AllowDarkModeForWindow(hwnd);
+    appendStartupTraceLine(run_log_path_, "after_allow_dark_mode");
     app_icon_small_ = static_cast<HICON>(LoadImageW(
         reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)),
         MAKEINTRESOURCEW(IDI_TEAM_APP_ICON),
@@ -3763,9 +3798,11 @@ void AppWindow::onCreate(HWND hwnd) {
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(app_icon_large_));
     }
 
+    appendStartupTraceLine(run_log_path_, "before_get_dpi");
     HDC hdc = GetDC(hwnd);
     int dpi = GetDeviceCaps(hdc, LOGPIXELSY);
     ReleaseDC(hwnd, hdc);
+    appendStartupTraceLine(run_log_path_, "after_get_dpi");
 
     int title_size = -MulDiv(12, dpi, 72);
     int ui_size = -MulDiv(10, dpi, 72);
@@ -3783,6 +3820,7 @@ void AppWindow::onCreate(HWND hwnd) {
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, mono_face.c_str());
     font_bold_ = CreateFontW(bold_size, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    appendStartupTraceLine(run_log_path_, "after_create_fonts");
 
     bg_brush_ = CreateSolidBrush(kBgColor);
     toolbar_brush_ = CreateSolidBrush(kToolbarBg);
@@ -3790,6 +3828,7 @@ void AppWindow::onCreate(HWND hwnd) {
     edit_brush_ = CreateSolidBrush(kEditBg);
     status_brush_ = CreateSolidBrush(RGB(16, 20, 30));
     status_divider_brush_ = CreateSolidBrush(RGB(68, 84, 104));
+    appendStartupTraceLine(run_log_path_, "after_create_brushes");
 
     // Default launcher: ClaudeCode. Fenrus, Erasmus, and every worker launch
     // through `claude` CLI by default. The provider-capacity auto-failover path
@@ -3801,11 +3840,18 @@ void AppWindow::onCreate(HWND hwnd) {
         defaultSessionBackendForPresetPortable(default_profile_.preset);
     default_profile_.dangerous_mode = true;
     default_profile_ = normalizeLaunchProfileForTeamApp(default_profile_);
+    appendStartupTraceLine(run_log_path_, "after_default_profile");
     shutting_down_ = false;
+    appendStartupTraceLine(
+        run_log_path_,
+        "before_wf_startup_tick wf=" +
+            std::to_string(static_cast<unsigned long long>(
+                reinterpret_cast<uintptr_t>(wf_.get()))));
     wf_->startup_tick = static_cast<unsigned long long>(GetTickCount64());
     wf_->last_activity_tick = wf_->startup_tick;
     wf_->last_activity_event = "startup";
     wf_->last_activity_detail = "main window created";
+    appendStartupTraceLine(run_log_path_, "after_wf_startup_tick");
     startup_requests_completed_ =
         trimCopy(startup_initial_prompt_).empty() &&
         trimCopy(startup_follow_up_prompt_).empty();
@@ -3819,23 +3865,35 @@ void AppWindow::onCreate(HWND hwnd) {
         std::string value = toLowerCopy(trimCopy(std::string(env)));
         wf_->erana_enabled = (value == "1" || value == "true" || value == "yes" || value == "on");
     }
+    appendStartupTraceLine(run_log_path_, "after_startup_env_flags");
 
     HINSTANCE hinst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE));
+    appendStartupTraceLine(run_log_path_, "before_create_toolbar");
     createToolbar(hwnd, hinst);
+    appendStartupTraceLine(run_log_path_, "after_create_toolbar");
     createSidebarArtStrip(hwnd, hinst);
+    appendStartupTraceLine(run_log_path_, "after_create_sidebar_art");
     createTreeView(hwnd, hinst);
+    appendStartupTraceLine(run_log_path_, "after_create_tree");
     createTabPanel(hwnd, hinst);
+    appendStartupTraceLine(run_log_path_, "after_create_tab_panel");
     createStatusBar(hwnd, hinst);
+    appendStartupTraceLine(run_log_path_, "after_create_status_bar");
     appendStartupTraceLine(run_log_path_, "after_create_controls");
     loadUserMessageHistory();
     appendStartupTraceLine(run_log_path_, "after_load_user_history");
     refreshSessionTitleUi();
 
+    appendStartupTraceLine(run_log_path_, "before_runtime_host");
     agents_.setNotifyHwnd(hwnd_);
     runtime_host_ = team_app::runtime::createRuntimeHost(agents_);
+    appendStartupTraceLine(run_log_path_, "after_runtime_host");
     automation_controller_ = std::make_unique<team_app::AutomationController>(*this);
+    appendStartupTraceLine(run_log_path_, "after_automation_controller");
     environment_service_ = std::make_unique<team_app::EnvironmentService>(*this);
+    appendStartupTraceLine(run_log_path_, "after_environment_service");
     session_restore_service_ = std::make_unique<team_app::SessionRestoreService>();
+    appendStartupTraceLine(run_log_path_, "after_session_restore_service");
     appendStartupTraceLine(run_log_path_, "before_init_automation");
     initAutomation();
     appendStartupTraceLine(run_log_path_, "after_init_automation");
@@ -6874,9 +6932,13 @@ void AppWindow::monitorConnectivityAndResume() {
 
     HWND hwnd = hwnd_;
     std::thread([this, hwnd]() {
-        bool raw_online = probeNetworkAvailability();
-        // Post result back to the UI thread — WPARAM carries the probe result.
-        PostMessageW(hwnd, WM_NETWORK_RESULT, raw_online ? 1 : 0, 0);
+        try {
+            bool raw_online = probeNetworkAvailability();
+            // Post result back to the UI thread — WPARAM carries the probe result.
+            PostMessageW(hwnd, WM_NETWORK_RESULT, raw_online ? 1 : 0, 0);
+        } catch (...) {
+            appendRunLogEvent("network_probe_thread_exception", describeCurrentException());
+        }
     }).detach();
 }
 
@@ -8252,39 +8314,49 @@ void AppWindow::initializeConsoleWrapperMode() {
                  artifact_dir,
                  run_artifact_dir,
                  run_artifact_root]() {
-        HiddenConsoleLaunchHandles handles;
-        const ConsoleRuntimeLaunchResult result = launchAndAttachHiddenConsoleRuntime(
-            console_path,
-            restore_path,
-            startup_task,
-            startup_follow_up,
-            startup_follow_up_agent,
-            automation_prefix,
-            wrapper_instance_id,
-            wrapper_parent_pid,
-            artifact_dir,
-            run_artifact_dir,
-            run_artifact_root,
-            &handles,
-            15000);
-        nlohmann::json payload{
-            {"ok", result.ok},
-            {"launched_pid", result.launched_pid},
-            {"error", result.error},
-            {"process_handle", static_cast<unsigned long long>(
-                reinterpret_cast<uintptr_t>(handles.process))},
-            {"job_handle", static_cast<unsigned long long>(
-                reinterpret_cast<uintptr_t>(handles.job))},
-        };
-        if (result.ok) {
-            payload["instance_id"] = effectiveInstanceId(result.instance);
-            payload["session_id"] = result.instance.session_id;
-            payload["cmd_path"] = utf8PathString(result.instance.cmd_path);
-            payload["resp_path"] = utf8PathString(result.instance.resp_path);
-            payload["events_path"] = utf8PathString(result.instance.events_path);
-            payload["pid"] = result.instance.pid;
+        try {
+            HiddenConsoleLaunchHandles handles;
+            const ConsoleRuntimeLaunchResult result = launchAndAttachHiddenConsoleRuntime(
+                console_path,
+                restore_path,
+                startup_task,
+                startup_follow_up,
+                startup_follow_up_agent,
+                automation_prefix,
+                wrapper_instance_id,
+                wrapper_parent_pid,
+                artifact_dir,
+                run_artifact_dir,
+                run_artifact_root,
+                &handles,
+                15000);
+            nlohmann::json payload{
+                {"ok", result.ok},
+                {"launched_pid", result.launched_pid},
+                {"error", result.error},
+                {"process_handle", static_cast<unsigned long long>(
+                    reinterpret_cast<uintptr_t>(handles.process))},
+                {"job_handle", static_cast<unsigned long long>(
+                    reinterpret_cast<uintptr_t>(handles.job))},
+            };
+            if (result.ok) {
+                payload["instance_id"] = effectiveInstanceId(result.instance);
+                payload["session_id"] = result.instance.session_id;
+                payload["cmd_path"] = utf8PathString(result.instance.cmd_path);
+                payload["resp_path"] = utf8PathString(result.instance.resp_path);
+                payload["events_path"] = utf8PathString(result.instance.events_path);
+                payload["pid"] = result.instance.pid;
+            }
+            promise->set_value(std::move(payload));
+        } catch (...) {
+            promise->set_value(nlohmann::json{
+                {"ok", false},
+                {"launched_pid", 0},
+                {"error", "console runtime launch thread exception: " + describeCurrentException()},
+                {"process_handle", 0ULL},
+                {"job_handle", 0ULL},
+            });
         }
-        promise->set_value(std::move(payload));
     }).detach();
 }
 
@@ -8510,24 +8582,35 @@ void AppWindow::startConsoleSelectionSyncRequest() {
                  instance = std::move(instance),
                  agent_id,
                  switch_to_terminal]() mutable {
-        nlohmann::json response;
-        std::string error;
-        const bool ok = sendAutomationCommandToInstance(
-            instance,
-            nlohmann::json{{"cmd", "select_agent"},
-                           {"agent_id", agent_id},
-                           {"switch_to_terminal", switch_to_terminal}},
-            1000,
-            response,
-            error);
-        promise->set_value(nlohmann::json{
-            {"ok", ok},
-            {"target_running", instance.pid == 0 || isProcessRunningPortable(instance.pid)},
-            {"agent_id", agent_id},
-            {"switch_to_terminal", switch_to_terminal},
-            {"response", response},
-            {"error", error},
-        });
+        try {
+            nlohmann::json response;
+            std::string error;
+            const bool ok = sendAutomationCommandToInstance(
+                instance,
+                nlohmann::json{{"cmd", "select_agent"},
+                               {"agent_id", agent_id},
+                               {"switch_to_terminal", switch_to_terminal}},
+                1000,
+                response,
+                error);
+            promise->set_value(nlohmann::json{
+                {"ok", ok},
+                {"target_running", instance.pid == 0 || isProcessRunningPortable(instance.pid)},
+                {"agent_id", agent_id},
+                {"switch_to_terminal", switch_to_terminal},
+                {"response", response},
+                {"error", error},
+            });
+        } catch (...) {
+            promise->set_value(nlohmann::json{
+                {"ok", false},
+                {"target_running", instance.pid == 0 || isProcessRunningPortable(instance.pid)},
+                {"agent_id", agent_id},
+                {"switch_to_terminal", switch_to_terminal},
+                {"response", nlohmann::json::object()},
+                {"error", "console selection sync thread exception: " + describeCurrentException()},
+            });
+        }
     }).detach();
 }
 
@@ -8639,33 +8722,42 @@ void AppWindow::startConsoleInspectRequest() {
     std::thread([promise,
                  instance = std::move(instance),
                  inspect_request]() mutable {
-        ConsoleRuntimeInspectResult result;
-        result.target_running = instance.pid == 0 || isProcessRunningPortable(instance.pid);
-        if (!result.target_running) {
-            result.error = "console runtime process exited";
+        try {
+            ConsoleRuntimeInspectResult result;
+            result.target_running = instance.pid == 0 || isProcessRunningPortable(instance.pid);
+            if (!result.target_running) {
+                result.error = "console runtime process exited";
+                promise->set_value(nlohmann::json{
+                    {"ok", false},
+                    {"target_running", false},
+                    {"error", result.error},
+                });
+                return;
+            }
+
+            result.ok = sendAutomationCommandToInstance(
+                instance,
+                inspect_request,
+                static_cast<unsigned long>(
+                    envUnsignedLongLongOrDefault(
+                        "WIZARD_TEAM_APP_CONSOLE_INSPECT_TIMEOUT_MS",
+                        kDefaultConsoleInspectTimeoutMs)),
+                result.response,
+                result.error);
+            promise->set_value(nlohmann::json{
+                {"ok", result.ok},
+                {"target_running", result.target_running},
+                {"error", result.error},
+                {"response", result.response},
+            });
+        } catch (...) {
             promise->set_value(nlohmann::json{
                 {"ok", false},
-                {"target_running", false},
-                {"error", result.error},
+                {"target_running", instance.pid == 0 || isProcessRunningPortable(instance.pid)},
+                {"error", "console inspect thread exception: " + describeCurrentException()},
+                {"response", nlohmann::json::object()},
             });
-            return;
         }
-
-        result.ok = sendAutomationCommandToInstance(
-            instance,
-            inspect_request,
-            static_cast<unsigned long>(
-                envUnsignedLongLongOrDefault(
-                    "WIZARD_TEAM_APP_CONSOLE_INSPECT_TIMEOUT_MS",
-                    kDefaultConsoleInspectTimeoutMs)),
-            result.response,
-            result.error);
-        promise->set_value(nlohmann::json{
-            {"ok", result.ok},
-            {"target_running", result.target_running},
-            {"error", result.error},
-            {"response", result.response},
-        });
     }).detach();
 }
 
@@ -10748,10 +10840,13 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
     snapshot["pending_resume_agents"] = nlohmann::json::array();
     snapshot["agent_status_by_agent"] = std::move(statuses);
     snapshot["agent_status_reason_by_agent"] = std::move(reasons);
+    const nlohmann::json managed_terminals = buildManagedTerminalSnapshot();
     nlohmann::json managed_terminal_by_agent = buildManagedTerminalByAgentPayload(
         agent_ids,
-        buildManagedTerminalSnapshot(),
-        [&](const std::string& agent_id) { return terminalControlSnapshotForAgent(agent_id); },
+        managed_terminals,
+        [&](const std::string& agent_id) {
+            return terminalControlSnapshotForAgent(agent_id, managed_terminals);
+        },
         last_terminal_control_action_by_agent_);
     snapshot["managed_terminal_by_agent"] = std::move(managed_terminal_by_agent);
     snapshot["agent_approval_state_by_agent"] = std::move(approvals);
@@ -10878,10 +10973,13 @@ std::string AppWindow::buildSnapshot() {
                 agent_ids.push_back(agent->id);
             }
         }
+        const nlohmann::json managed_terminals = buildManagedTerminalSnapshot();
         nlohmann::json managed_terminal_by_agent = buildManagedTerminalByAgentPayload(
             agent_ids,
-            buildManagedTerminalSnapshot(),
-            [&](const std::string& agent_id) { return terminalControlSnapshotForAgent(agent_id); },
+            managed_terminals,
+            [&](const std::string& agent_id) {
+                return terminalControlSnapshotForAgent(agent_id, managed_terminals);
+            },
             last_terminal_control_action_by_agent_);
         parsed["managed_terminal_by_agent"] = std::move(managed_terminal_by_agent);
         snapshot = parsed.dump();
@@ -10956,26 +11054,29 @@ void AppWindow::startQueuedTeamPlanWrite() {
 
     HWND notify = hwnd_;
     std::thread([notify, request = std::move(request)]() mutable {
-        std::error_code ec;
-        if (!request.path.empty() && !request.markdown.empty()) {
-            std::filesystem::create_directories(request.path.parent_path(), ec);
-            if (!ec) {
-                std::filesystem::path tmp = request.path;
-                tmp += ".tmp";
-                {
-                    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-                    if (out) {
-                        out << request.markdown;
+        try {
+            std::error_code ec;
+            if (!request.path.empty() && !request.markdown.empty()) {
+                std::filesystem::create_directories(request.path.parent_path(), ec);
+                if (!ec) {
+                    std::filesystem::path tmp = request.path;
+                    tmp += ".tmp";
+                    {
+                        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                        if (out) {
+                            out << request.markdown;
+                        }
                     }
-                }
-                ec.clear();
-                std::filesystem::rename(tmp, request.path, ec);
-                if (ec) {
-                    std::filesystem::remove(request.path, ec);
                     ec.clear();
                     std::filesystem::rename(tmp, request.path, ec);
+                    if (ec) {
+                        std::filesystem::remove(request.path, ec);
+                        ec.clear();
+                        std::filesystem::rename(tmp, request.path, ec);
+                    }
                 }
             }
+        } catch (...) {
         }
         if (notify && IsWindow(notify)) {
             auto* generation = new unsigned long long(request.generation);
@@ -12001,10 +12102,22 @@ std::string AppWindow::buildLightweightSnapshotJson() {
         task_state["pending_resumes"] = wf_->pending_agent_resumes.size();
         snapshot["task_state"] = std::move(task_state);
         snapshot["pending_resumes"] = wf_->pending_agent_resumes.size();
+        snapshot["background_launch_mode"] = background_launch_mode_;
+        snapshot["default_profile"] = launchProfileToJson(default_profile_);
+        snapshot["default_provider"] = providerNameForAgent("erasmus", default_profile_);
+        snapshot["fenrus_launcher_selection"] =
+            fenrus_launcher_override_
+                ? launchPresetName(*fenrus_launcher_override_)
+                : std::string("default");
+        snapshot["fenrus_launcher_follows_shared_profile"] =
+            fenrus_launcher_sync_with_shared_profile_;
+        const nlohmann::json managed_terminals = buildManagedTerminalSnapshot();
         nlohmann::json managed_terminal_by_agent = buildManagedTerminalByAgentPayload(
             agent_ids,
-            buildManagedTerminalSnapshot(),
-            [&](const std::string& agent_id) { return terminalControlSnapshotForAgent(agent_id); },
+            managed_terminals,
+            [&](const std::string& agent_id) {
+                return terminalControlSnapshotForAgent(agent_id, managed_terminals);
+            },
             last_terminal_control_action_by_agent_);
         snapshot["managed_terminal_by_agent"] = std::move(managed_terminal_by_agent);
         return snapshot.dump();
@@ -12070,18 +12183,30 @@ std::string AppWindow::buildLightweightSnapshotJson() {
     snapshot["phase"] = currentPhaseLabel();
     snapshot["team_mode"] = teamRunModeWireValue(wf_->run_mode);
     snapshot["agents"] = countTreeAgents(wf_->tree_agents);
+    snapshot["background_launch_mode"] = background_launch_mode_;
     snapshot["session_title"] = wf_->session_title;
     snapshot["task"] = wf_->current_task_utf8;
     snapshot["session_id"] = wf_->session_id;
     snapshot["project_path"] = wf_->target_project_path;
+    snapshot["default_profile"] = launchProfileToJson(default_profile_);
+    snapshot["default_provider"] = providerNameForAgent("erasmus", default_profile_);
+    snapshot["fenrus_launcher_selection"] =
+        fenrus_launcher_override_
+            ? launchPresetName(*fenrus_launcher_override_)
+            : std::string("default");
+    snapshot["fenrus_launcher_follows_shared_profile"] =
+        fenrus_launcher_sync_with_shared_profile_;
     snapshot["recent_restore_sessions"] = std::move(recent_restore_sessions);
     snapshot["pending_resume_agents"] = std::move(pending_resume_agents);
     snapshot["agent_status_by_agent"] = std::move(statuses);
     snapshot["agent_status_reason_by_agent"] = std::move(reasons);
+    const nlohmann::json managed_terminals = buildManagedTerminalSnapshot();
     nlohmann::json managed_terminal_by_agent = buildManagedTerminalByAgentPayload(
         agent_ids,
-        buildManagedTerminalSnapshot(),
-        [&](const std::string& agent_id) { return terminalControlSnapshotForAgent(agent_id); },
+        managed_terminals,
+        [&](const std::string& agent_id) {
+            return terminalControlSnapshotForAgent(agent_id, managed_terminals);
+        },
         last_terminal_control_action_by_agent_);
     snapshot["managed_terminal_by_agent"] = std::move(managed_terminal_by_agent);
     snapshot["tree_agents"] = std::move(tree_agents);
