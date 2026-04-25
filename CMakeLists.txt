@@ -125,24 +125,12 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         tests/integration/dab_bridge_test.cpp
     )
     if(WIN32 OR APPLE)
+        # Phase B: production team_app sources are compiled once via the
+        # team_app_core_obj OBJECT library (defined in src/team_app/CMakeLists.txt)
+        # rather than re-listed here. console_shell.cpp and validation_helpers.cpp
+        # remain direct sources because they are not used by wizard_team_app (GUI).
         target_sources(wizard_tests PRIVATE
-            src/team_app/automation_controller.cpp
             src/team_app/console_shell.cpp
-            src/team_app/console_wrapper_cleanup.cpp
-            src/team_app/console_snapshot_merge.cpp
-            src/team_app/launch_profile_utils.cpp
-            src/team_app/environment_service.cpp
-            src/team_app/local_environment_note.cpp
-            src/team_app/managed_terminal_registry.cpp
-            src/team_app/platform_utils.cpp
-            src/team_app/session_restore_service.cpp
-            src/team_app/task_project_path.cpp
-            src/team_app/team_shell_presentation.cpp
-            src/team_app/team_shell_preview.cpp
-            src/team_app/team_prompt_builder.cpp
-            src/team_app/team_workflow_controller.cpp
-            src/team_app/team_workflow_resume.cpp
-            src/team_app/terminal_buffer.cpp
             src/team_app/validation_helpers.cpp
             tests/unit/team_app_automation_controller_test.cpp
             tests/unit/console_shell_test.cpp
@@ -187,6 +175,24 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         GTest::gtest
         GTest::gtest_main
     )
+    if(TARGET team_app_core_obj)
+        # Phase B: link the prebuilt platform-neutral object lib so test
+        # edits do not recompile production team_app sources.
+        target_link_libraries(wizard_tests PRIVATE team_app_core_obj)
+        target_precompile_headers(wizard_tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/team_app/team_app_pch.h"
+        )
+        if(MSVC)
+            target_compile_options(wizard_tests PRIVATE /MP)
+        endif()
+        # The shared compile guard verifies that team_app shared headers do
+        # not leak <windows.h>. Including the PCH (which has windows.h) would
+        # defeat its detection mechanism — opt this single TU out of PCH.
+        set_source_files_properties(
+            tests/unit/team_app_shared_compile_guard_test.cpp
+            PROPERTIES SKIP_PRECOMPILE_HEADERS ON
+        )
+    endif()
     if(TARGET wizard_team_app_console)
         add_dependencies(wizard_tests wizard_team_app_console)
     endif()

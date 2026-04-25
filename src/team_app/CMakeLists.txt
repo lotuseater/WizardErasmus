@@ -13,7 +13,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
 endif()
 
-set(team_app_shared_sources
+## Phase B: platform-neutral sources go through team_app_core_obj OBJECT lib
+## (defined below). These are used by ALL consumers — wizard_team_app,
+## wizard_team_app_console, and wizard_tests — so editing a test stops
+## recompiling production code, and shared sources only build once.
+set(team_app_core_obj_sources
     console_wrapper_cleanup.cpp
     console_snapshot_merge.cpp
     launch_profile_utils.cpp
@@ -25,12 +29,18 @@ set(team_app_shared_sources
     team_prompt_builder.cpp
     team_shell_preview.cpp
     team_workflow_controller.cpp
+    team_workflow_resume.cpp
+    automation_controller.cpp
+    environment_service.cpp
+    session_restore_service.cpp
+    terminal_buffer.cpp
 )
 
 set(team_app_windows_sources
     main.cpp
     team_app.rc
     app_window.cpp
+    app_window_terminal.cpp
     app_window_restore.cpp
     app_window_layout.cpp
     app_window_rendering.cpp
@@ -38,19 +48,11 @@ set(team_app_windows_sources
     document_model.cpp
     document_view.cpp
     agent_process.cpp
-    automation_controller.cpp
-    environment_service.cpp
     runtime_host_win.cpp
-    session_restore_service.cpp
-    terminal_buffer.cpp
     terminal_control.cpp
 )
 
 set(team_app_macos_sources
-    automation_controller.cpp
-    environment_service.cpp
-    session_restore_service.cpp
-    terminal_buffer.cpp
     ../team_app_mac/AppDelegate.mm
     ../team_app_mac/MacShellLabels.mm
     ../team_app_mac/PlaceholderRegionView.mm
@@ -72,11 +74,6 @@ set(team_app_macos_support_files
 )
 
 set(team_app_console_sources
-    ${team_app_shared_sources}
-    automation_controller.cpp
-    environment_service.cpp
-    session_restore_service.cpp
-    terminal_buffer.cpp
     validation_helpers.cpp
     console_shell.cpp
     main_console.cpp
@@ -103,12 +100,39 @@ if(NOT TARGET nlohmann_json::nlohmann_json)
     find_package(nlohmann_json CONFIG REQUIRED)
 endif()
 
+# Phase B: platform-neutral OBJECT library. Consumed by wizard_team_app,
+# wizard_team_app_console, and wizard_tests via $<TARGET_OBJECTS:team_app_core_obj>.
+add_library(team_app_core_obj OBJECT ${team_app_core_obj_sources})
+target_include_directories(team_app_core_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(team_app_core_obj PUBLIC cxx_std_23)
+target_link_libraries(team_app_core_obj PUBLIC nlohmann_json::nlohmann_json)
+target_precompile_headers(team_app_core_obj PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/team_app_pch.h"
+)
+if(MSVC)
+    target_compile_options(team_app_core_obj PRIVATE /bigobj /MP)
+endif()
+if(WIN32)
+    target_compile_definitions(team_app_core_obj PUBLIC
+        _CRT_SECURE_NO_WARNINGS
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        UNICODE
+        _UNICODE
+    )
+elseif(APPLE)
+    target_compile_definitions(team_app_core_obj PUBLIC
+        WIZARD_TEAM_APP_MACOS=1
+    )
+    target_compile_options(team_app_core_obj PRIVATE -fno-char8_t)
+endif()
+
 if(WIN32)
 
     add_executable(wizard_team_app WIN32
-        ${team_app_shared_sources}
         ${team_app_windows_sources}
     )
+    target_link_libraries(wizard_team_app PRIVATE team_app_core_obj)
     set_target_properties(wizard_team_app PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
         RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
@@ -133,10 +157,10 @@ elseif(APPLE)
     enable_language(OBJCXX)
 
     add_executable(wizard_team_app MACOSX_BUNDLE
-        ${team_app_shared_sources}
         ${team_app_macos_sources}
         ${team_app_macos_support_files}
     )
+    target_link_libraries(wizard_team_app PRIVATE team_app_core_obj)
     set_target_properties(wizard_team_app PROPERTIES
         OUTPUT_NAME "wizard_team_app"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
@@ -154,6 +178,7 @@ add_executable(wizard_team_app_console
     ${team_app_console_sources}
     ${team_app_console_runtime_sources}
 )
+target_link_libraries(wizard_team_app_console PRIVATE team_app_core_obj)
 set_target_properties(wizard_team_app_console PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
@@ -194,10 +219,22 @@ if(TARGET wizard_team_app)
 endif()
 
 if(MSVC)
-    target_compile_options(wizard_team_app_console PRIVATE /bigobj)
+    target_compile_options(wizard_team_app_console PRIVATE /bigobj /MP)
     if(TARGET wizard_team_app)
-        target_compile_options(wizard_team_app PRIVATE /bigobj)
+        target_compile_options(wizard_team_app PRIVATE /bigobj /MP)
     endif()
+endif()
+
+# Phase A: precompiled header. Contents in team_app_pch.h are STRICTLY
+# system / vcpkg headers (no project headers) so an edit to any project
+# .h does not invalidate the PCH. See docs/team_app_compilation_refactor_plan.md.
+target_precompile_headers(wizard_team_app_console PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/team_app_pch.h"
+)
+if(TARGET wizard_team_app)
+    target_precompile_headers(wizard_team_app PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/team_app_pch.h"
+    )
 endif()
 
 if(WIN32)
