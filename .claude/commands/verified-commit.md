@@ -1,6 +1,14 @@
-# Verified Commit -- Build, Test, Review, Commit
+# Verified Commit (legacy slash command — superseded)
 
-Single-command pipeline that chains build, targeted test, security review, and commit. Eliminates the back-and-forth of separate steps and enforces quality gates.
+This slash command is **superseded by the `verified-commit` Skill** at
+`skills/verified-commit/SKILL.md`. The Skill version is gated behind
+`WIZARD_TOKEN_G_VERIFIED_COMMIT_SKILL=1` and is auto-suggested by
+`skill_route_hint_hook.py` when the user's prompt matches the alias set
+("ship it", "commit this", "verified commit", etc.).
+
+When the gate is off, this legacy file remains as a manually-invokable
+fallback with the same gate sequence below — so an explicit
+`/verified-commit` keeps working regardless of env.
 
 ## Steps
 

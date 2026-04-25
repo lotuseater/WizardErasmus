@@ -13,6 +13,27 @@ from typing import Any
 
 
 SKILL_FAMILIES: tuple[dict[str, Any], ...] = (
+    # Phase G additions (2026-04-25). Each carries an optional `flag` env-var
+    # name; classify_skill_prompt skips that family unless the env var is "1".
+    # This lets us land Skill files + recommendations without activating them.
+    {
+        "skill": "summarize-diff",
+        "class": "standard",
+        "aliases": ("summarize diff", "summarize the diff", "what changed", "what did i change", "describe my edits", "recap diff", "diff summary", "what's in the diff"),
+        "flag": "WIZARD_TOKEN_G_SUMMARIZE_DIFF_SKILL",
+    },
+    {
+        "skill": "test-failure-triage",
+        "class": "standard",
+        "aliases": ("triage", "test failure", "test failed", "why did this fail", "what broke", "failed test", "build failed"),
+        "flag": "WIZARD_TOKEN_G_TEST_TRIAGE_SKILL",
+    },
+    {
+        "skill": "verified-commit",
+        "class": "standard",
+        "aliases": ("verified commit", "ship it", "commit this", "verify and commit", "build test commit"),
+        "flag": "WIZARD_TOKEN_G_VERIFIED_COMMIT_SKILL",
+    },
     {
         "skill": "repo-triage",
         "class": "standard",
@@ -123,6 +144,10 @@ def classify_skill_prompt(prompt: str) -> dict[str, Any]:
         "reasons": ["no-skill-match"],
     }
     for family in SKILL_FAMILIES:
+        # Phase G: families with a `flag` are skipped unless the gate is on.
+        flag_name = family.get("flag")
+        if flag_name and (os.environ.get(flag_name) or "").strip() != "1":
+            continue
         alias_tokens: set[str] = set()
         phrase_score = 0.0
         phrase = ""
