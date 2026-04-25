@@ -179,8 +179,11 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         # Phase B: link the prebuilt platform-neutral object lib so test
         # edits do not recompile production team_app sources.
         target_link_libraries(wizard_tests PRIVATE team_app_core_obj)
+        # Phase H1: tests-specific PCH adds GoogleTest on top of the
+        # system+vcpkg headers. gtest macros parse slowly; precompiling
+        # them is the single biggest test-compile win after Phase B.
         target_precompile_headers(wizard_tests PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/team_app/team_app_pch.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/team_app/team_app_tests_pch.h"
         )
         if(MSVC)
             target_compile_options(wizard_tests PRIVATE /MP)
