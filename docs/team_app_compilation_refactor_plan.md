@@ -262,6 +262,46 @@ Compare clean-build wall-clock and incremental-rebuild count (touch one .cpp at 
 | E1 — Slice `app_window.cpp` | deferred | — | — | Mechanical method-by-method extraction into `app_window_input.cpp`, `app_window_session.cpp`, `app_window_dialogs.cpp` + `app_window_internal.h`. ~12K lines to slice; recommend one slice per commit, ctest after each. Existing partials (`_layout`, `_rendering`, `_followup`, `_terminal`, `_restore`) are the model. |
 | E2 — Slice `team_workflow_controller.cpp` | deferred | — | — | `team_workflow_resume.cpp` is the model. Add `_dispatch`, `_validation`, `_persistence`. ~6.2K lines to slice. |
 
+### Phase F — forward-declare more pointer-held types in `app_window.h`
+
+Each phase below removes one project `#include` from `app_window.h` by checking whether the held type can be forward-declared.
+
+| Phase | Status | Target | Notes |
+|---|---|---|---|
+| F1 — drop `session_restore_service.h` | blocked | `session_restore_service.h` | Method `applyLoadedRestoreState(SessionRestoreService::RestoreData restored, ...)` takes a NESTED type by VALUE. Forward-decl cannot reference nested types of an incomplete class. Would need to lift `RestoreData` to a separate header or change the parameter to opaque — too invasive. |
+| F2 — drop `runtime_api.h` | done | `runtime_api.h` | `runtime::Host` held only via unique_ptr; forward-declared in app_window.h, include moved to .cpp. ctest 492/492. |
+| F3 — drop `managed_terminal_semantics.h` | blocked | `managed_terminal_semantics.h` | `last_terminal_control_action_by_agent_` is a `std::map<string, TerminalControlAction>` — by value, requires complete type. |
+| F4 — drop `team_app_core_terminal.h` | done | `team_app_core_terminal.h` | Free helpers used only from `.cpp` partials. Include moved to app_window.cpp + app_window_terminal.cpp. ctest 492/492. |
+
+### Phase G — `ConsoleShell` decoupling
+
+Apply the same recipe (Phases A → D3) to `console_shell.h` (312 LOC, 16+ includers).
+
+| Phase | Status | Action |
+|---|---|---|
+| G1 — pImpl `ConsoleShell::wf_` | done | 315 access sites rewritten + 168 in `console_shell_test.cpp` (which reaches into `wf_` directly). ctor adds `wf_(make_unique<>())` first. ctest 492/492. |
+| G2 — Drop ConsoleShell aggregator includes | done | `runtime_api.h` and `team_app_core_terminal.h` dropped from `console_shell.h`; moved to `console_shell.cpp`. ctest 492/492. |
+| G3 — Slice `console_shell.cpp` (3.7K LOC) | deferred | Mechanical method-by-method extraction. Defer until same recipe applied to `app_window.cpp` (Phase E1). |
+
+### Phase H — build-system tuning beyond Phase A/B
+
+| Phase | Action | Why |
+|---|---|---|
+| H1 — separate PCH for `wizard_tests` | wizard_tests already has its own PCH (Phase B). Tune contents — drop unused STL headers, add gtest internals. | gtest macros parse slowly; precompiling speeds up test compile. |
+| H2 — drop `/MP` if disk pressure spikes | Disable `/MP`, fall back to Ninja's job parallelism. | The user noted occasional `Permission denied` on .obj writes — this is `/MP` contention. Document as conditional. |
+| H3 — measure with `cl /Bt+` and ClangBuildAnalyzer | Profile per-TU compile time and per-header parse cost. | Targets the 80/20 — find the next bottleneck without guessing. |
+| H4 — CMake `EXCLUDE_FROM_DEFAULT_BUILD` for huge tests | Keep slow tests off the default build target. | Default `cmake --build build` becomes faster for the inner-loop developer. |
+| H5 — Compile flag review (`/Ob`, `/Zc:inline`) | Tune inlining and unreferenced-symbol elimination. | Small win but cumulative. |
+
+### Phase I — header organization
+
+| Phase | Action |
+|---|---|
+| I1 — Move `using` aliases out of `app_window.h` | The `using team_app::ChatLine; ...` lines pull names into global scope; switch to per-`.cpp` declarations or fully-qualify the types. Reduces the cost of including app_window.h. |
+| I2 — Public/private include split via `${TARGET}_INCLUDES` | CMake `target_include_directories(... INTERFACE ...)` for public headers, `PRIVATE` for impl. Stops accidental cross-target leakage. |
+| I3 — Audit `#include "agent_process.h"` consumers | This header still pulls `<windows.h>` and `<nlohmann/json.hpp>`; identify TUs that don't strictly need `AgentProcess` and switch to forward-declaration. |
+| I4 — Replace `#include "team_types.h"` umbrella with slice-includes | Migrate the 35+ includers off the umbrella to whichever of `team_types_data.h` / `team_types_helpers.h` they actually need. Lets us eventually delete the umbrella. |
+
 ### Refactor outcome (final)
 
 Six phases shipped (A, B, C2, D1, D2, D3) plus three deferred-with-recipe (C3 implicit, C1 superseded, D4/E1/E2 documented). All commits keep ctest at 492/492. Three substantial value-by-value member fields in `AppWindow` — `terminal_view_`, the six DocumentView/Model views/documents, and `wf_` — are now held by `std::unique_ptr` so editing their respective headers no longer recompiles the AppWindow transitive cone.
