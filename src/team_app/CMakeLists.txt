@@ -46,6 +46,7 @@ set(team_app_windows_sources
     app_window_layout.cpp
     app_window_rendering.cpp
     app_window_followup.cpp
+    app_window_ui_creation.cpp  # Phase E1.1
     document_model.cpp
     document_view.cpp
     agent_process.cpp
