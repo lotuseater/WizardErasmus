@@ -27,7 +27,8 @@
 // nested struct fields below still hold DocumentModel by value.
 #include "document_model.h"
 #include "managed_terminal_semantics.h"
-#include "team_app_core_terminal.h"
+// Phase F4: team_app_core_terminal.h removed; its free helpers are only
+// referenced from .cpp partials, not from any declaration in this header.
 // Phase D1: terminal_control.h removed; TerminalControl held by unique_ptr.
 #include "team_shell_preview.h"
 #include "team_types.h"

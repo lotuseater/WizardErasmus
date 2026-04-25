@@ -2,6 +2,7 @@
 
 #include "launch_profile_utils.h"
 #include "resources.h"
+#include "team_app_core_terminal.h"  // Phase F4: app_window.h dropped this; keep here.
 #include "team_workflow_controller.h"
 
 #include <algorithm>
