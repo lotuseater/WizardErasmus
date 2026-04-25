@@ -274,7 +274,8 @@ private:
     [[nodiscard]] bool shouldAutoFocusTerminalRoute(const std::string& agent_id) const;
 
     // ── State ────────────────────────────────────────────────────
-    TeamWorkflowState wf_;
+    // Phase G1 pImpl: held by unique_ptr for symmetry with AppWindow (Phase D3).
+    std::unique_ptr<TeamWorkflowState> wf_;
     std::shared_ptr<TeamWorkflowController> ctrl_storage_;
     TeamWorkflowController& ctrl_;
     std::unique_ptr<runtime::Host> host_;

@@ -328,127 +328,127 @@ private:
 TEST(ConsoleShellTest, ResetStateForFreshTaskClearsStaleWorkflowArtifacts) {
     team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
 
-    shell.wf_.session_id = "session-123";
-    shell.wf_.session_title = "Old title";
-    shell.wf_.recent_restore_entries.push_back(team_app::RecentRestoreEntry{
+    shell.wf_->session_id = "session-123";
+    shell.wf_->session_title = "Old title";
+    shell.wf_->recent_restore_entries.push_back(team_app::RecentRestoreEntry{
         .state_path = std::filesystem::path("C:/tmp/session_restore.json"),
         .run_dir = std::filesystem::path("C:/tmp"),
         .session_id = "older-session",
         .session_title = "Old title",
         .task_excerpt = "Old task",
     });
-    shell.wf_.current_task_utf8 = "Old task";
-    shell.wf_.tree_agents.push_back({"erasmus", L"Erasmus", "leader", "done", {}});
-    shell.wf_.chat_lines.push_back({.sender = L"System", .text = L"stale", .color = 0, .plan_related = true});
-    shell.wf_.synthesis_result = "stale synthesis";
-    shell.wf_.validation_result = "stale validation";
-    shell.wf_.recent_result_summary = "stale summary";
-    shell.wf_.erasmus_plan = "WORKER_COUNT: 2";
-    shell.wf_.erasmus_history = "old erasmus";
-    shell.wf_.fenrus_history = "old fenrus";
-    shell.wf_.project_summary = "stale project";
-    shell.wf_.project_scan_error = "stale error";
-    shell.wf_.project_scan_retry_count = 3;
-    shell.wf_.retry_project_scan_after_trust_approval = true;
-    shell.wf_.plan_review_pending = true;
-    shell.wf_.workers_launched = true;
-    shell.wf_.workers_done = 2;
-    shell.wf_.workers_errored = 1;
-    shell.wf_.review_round = 4;
-    shell.wf_.plan_recovery_attempts = 2;
-    shell.wf_.oversight_round = 5;
-    shell.wf_.task_counter = 9;
-    shell.wf_.simple_execution_agent = "worker-1";
-    shell.wf_.simple_supervisor_agent = "fenrus";
-    shell.wf_.worker_subplan_states["worker-1"].assignment = "stale assignment";
-    shell.wf_.completion_review_states["worker-1"].primary_reviewer = "fenrus";
-    shell.wf_.worker_redirects_without_progress["worker-1"] = 2;
-    shell.wf_.worker_transcript_size_at_redirect["worker-1"] = 128;
-    shell.wf_.worker_progress_marker_at_redirect["worker-1"] = "marker";
-    shell.wf_.worker_last_redirect_instruction["worker-1"] = "redirect";
-    shell.wf_.leader_transcript_size_at_note["erasmus"] = 64;
-    shell.wf_.leader_last_peer_note["erasmus"] = "note";
-    shell.wf_.subworker_escalation_count["worker-1"] = 1;
-    shell.wf_.subworker_assigned_complexity["worker-1"] = "high";
-    shell.wf_.deferred_follow_up_notes.push_back("later");
-    shell.wf_.follow_up_items["f1"].detail = "follow up";
-    shell.wf_.interventions["i1"].instruction = "intervention";
+    shell.wf_->current_task_utf8 = "Old task";
+    shell.wf_->tree_agents.push_back({"erasmus", L"Erasmus", "leader", "done", {}});
+    shell.wf_->chat_lines.push_back({.sender = L"System", .text = L"stale", .color = 0, .plan_related = true});
+    shell.wf_->synthesis_result = "stale synthesis";
+    shell.wf_->validation_result = "stale validation";
+    shell.wf_->recent_result_summary = "stale summary";
+    shell.wf_->erasmus_plan = "WORKER_COUNT: 2";
+    shell.wf_->erasmus_history = "old erasmus";
+    shell.wf_->fenrus_history = "old fenrus";
+    shell.wf_->project_summary = "stale project";
+    shell.wf_->project_scan_error = "stale error";
+    shell.wf_->project_scan_retry_count = 3;
+    shell.wf_->retry_project_scan_after_trust_approval = true;
+    shell.wf_->plan_review_pending = true;
+    shell.wf_->workers_launched = true;
+    shell.wf_->workers_done = 2;
+    shell.wf_->workers_errored = 1;
+    shell.wf_->review_round = 4;
+    shell.wf_->plan_recovery_attempts = 2;
+    shell.wf_->oversight_round = 5;
+    shell.wf_->task_counter = 9;
+    shell.wf_->simple_execution_agent = "worker-1";
+    shell.wf_->simple_supervisor_agent = "fenrus";
+    shell.wf_->worker_subplan_states["worker-1"].assignment = "stale assignment";
+    shell.wf_->completion_review_states["worker-1"].primary_reviewer = "fenrus";
+    shell.wf_->worker_redirects_without_progress["worker-1"] = 2;
+    shell.wf_->worker_transcript_size_at_redirect["worker-1"] = 128;
+    shell.wf_->worker_progress_marker_at_redirect["worker-1"] = "marker";
+    shell.wf_->worker_last_redirect_instruction["worker-1"] = "redirect";
+    shell.wf_->leader_transcript_size_at_note["erasmus"] = 64;
+    shell.wf_->leader_last_peer_note["erasmus"] = "note";
+    shell.wf_->subworker_escalation_count["worker-1"] = 1;
+    shell.wf_->subworker_assigned_complexity["worker-1"] = "high";
+    shell.wf_->deferred_follow_up_notes.push_back("later");
+    shell.wf_->follow_up_items["f1"].detail = "follow up";
+    shell.wf_->interventions["i1"].instruction = "intervention";
     team_app::PlanDraft draft;
     draft.id = "plan-1";
     draft.plan_text = "draft";
-    shell.wf_.active_plan_draft = draft;
-    shell.wf_.workstreams["worker-1"].agent_id = "worker-1";
-    shell.wf_.task_nodes["task-1"].id = "task-1";
-    shell.wf_.review_gates["gate-1"].id = "gate-1";
-    shell.wf_.next_workflow_object_id = 12;
-    shell.wf_.worker_finished["worker-1"] = true;
-    shell.wf_.last_completed_response["worker-1"] = "done";
-    shell.wf_.legacy_prompt_tags["proc"] = "tag";
-    shell.wf_.legacy_prompt_agents["proc"] = "worker-1";
-    shell.wf_.legacy_prompt_bodies["proc"] = "body";
-    shell.wf_.pending_agent_resumes["worker-1"].prompt = "resume";
-    shell.wf_.agent_last_stall_recovery_tick["worker-1"] = 1;
-    shell.wf_.agent_stall_output_size["worker-1"] = 2;
-    shell.wf_.agent_stall_recovery_count["worker-1"] = 3;
-    shell.wf_.agent_stall_recovery_scope["worker-1"] = "scope";
-    shell.wf_.agent_stall_progress_marker["worker-1"] = "progress";
-    shell.wf_.agent_last_state_audit_recovery_tick["worker-1"] = 4;
-    shell.wf_.agent_state_audit_output_size["worker-1"] = 5;
-    shell.wf_.review_recovery_next_tick["worker-1"] = 6;
-    shell.wf_.review_recovery_attempts["worker-1"] = 7;
-    shell.wf_.state_audit_running = true;
-    shell.wf_.had_agent_errors = true;
+    shell.wf_->active_plan_draft = draft;
+    shell.wf_->workstreams["worker-1"].agent_id = "worker-1";
+    shell.wf_->task_nodes["task-1"].id = "task-1";
+    shell.wf_->review_gates["gate-1"].id = "gate-1";
+    shell.wf_->next_workflow_object_id = 12;
+    shell.wf_->worker_finished["worker-1"] = true;
+    shell.wf_->last_completed_response["worker-1"] = "done";
+    shell.wf_->legacy_prompt_tags["proc"] = "tag";
+    shell.wf_->legacy_prompt_agents["proc"] = "worker-1";
+    shell.wf_->legacy_prompt_bodies["proc"] = "body";
+    shell.wf_->pending_agent_resumes["worker-1"].prompt = "resume";
+    shell.wf_->agent_last_stall_recovery_tick["worker-1"] = 1;
+    shell.wf_->agent_stall_output_size["worker-1"] = 2;
+    shell.wf_->agent_stall_recovery_count["worker-1"] = 3;
+    shell.wf_->agent_stall_recovery_scope["worker-1"] = "scope";
+    shell.wf_->agent_stall_progress_marker["worker-1"] = "progress";
+    shell.wf_->agent_last_state_audit_recovery_tick["worker-1"] = 4;
+    shell.wf_->agent_state_audit_output_size["worker-1"] = 5;
+    shell.wf_->review_recovery_next_tick["worker-1"] = 6;
+    shell.wf_->review_recovery_attempts["worker-1"] = 7;
+    shell.wf_->state_audit_running = true;
+    shell.wf_->had_agent_errors = true;
     shell.selected_agent_id_ = "worker-1";
     shell.selected_terminal_agent_id_ = "worker-1";
     shell.terminal_mode_active_ = true;
 
     shell.resetStateForFreshTask();
 
-    EXPECT_EQ(shell.wf_.session_id, "session-123");
-    ASSERT_EQ(shell.wf_.recent_restore_entries.size(), 1u);
-    EXPECT_EQ(shell.wf_.recent_restore_entries.front().session_id, "older-session");
-    EXPECT_TRUE(shell.wf_.tree_agents.empty());
-    EXPECT_TRUE(shell.wf_.chat_lines.empty());
-    EXPECT_TRUE(shell.wf_.synthesis_result.empty());
-    EXPECT_TRUE(shell.wf_.validation_result.empty());
-    EXPECT_TRUE(shell.wf_.recent_result_summary.empty());
-    EXPECT_TRUE(shell.wf_.erasmus_plan.empty());
-    EXPECT_TRUE(shell.wf_.erasmus_history.empty());
-    EXPECT_TRUE(shell.wf_.fenrus_history.empty());
-    EXPECT_TRUE(shell.wf_.project_summary.empty());
-    EXPECT_TRUE(shell.wf_.project_scan_error.empty());
-    EXPECT_EQ(shell.wf_.project_scan_status, "idle");
-    EXPECT_EQ(shell.wf_.project_scan_retry_count, 0);
-    EXPECT_FALSE(shell.wf_.retry_project_scan_after_trust_approval);
-    EXPECT_FALSE(shell.wf_.plan_review_pending);
-    EXPECT_FALSE(shell.wf_.workers_launched);
-    EXPECT_EQ(shell.wf_.active_worker_count, team_app::kWorkerCount);
-    EXPECT_EQ(shell.wf_.workers_done, 0);
-    EXPECT_EQ(shell.wf_.workers_errored, 0);
-    EXPECT_EQ(shell.wf_.review_round, 0);
-    EXPECT_EQ(shell.wf_.plan_recovery_attempts, 0);
-    EXPECT_EQ(shell.wf_.oversight_round, 0);
-    EXPECT_EQ(shell.wf_.task_counter, 0);
-    EXPECT_TRUE(shell.wf_.simple_execution_agent.empty());
-    EXPECT_TRUE(shell.wf_.simple_supervisor_agent.empty());
-    EXPECT_TRUE(shell.wf_.worker_subplan_states.empty());
-    EXPECT_TRUE(shell.wf_.completion_review_states.empty());
-    EXPECT_TRUE(shell.wf_.workstreams.empty());
-    EXPECT_TRUE(shell.wf_.task_nodes.empty());
-    EXPECT_TRUE(shell.wf_.review_gates.empty());
-    EXPECT_FALSE(shell.wf_.active_plan_draft.has_value());
-    EXPECT_TRUE(shell.wf_.follow_up_items.empty());
-    EXPECT_TRUE(shell.wf_.interventions.empty());
-    EXPECT_TRUE(shell.wf_.worker_finished.empty());
-    EXPECT_TRUE(shell.wf_.last_completed_response.empty());
-    EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
-    EXPECT_TRUE(shell.wf_.legacy_prompt_tags.empty());
-    EXPECT_TRUE(shell.wf_.legacy_prompt_agents.empty());
-    EXPECT_TRUE(shell.wf_.legacy_prompt_bodies.empty());
-    EXPECT_TRUE(shell.wf_.agent_last_stall_recovery_tick.empty());
-    EXPECT_TRUE(shell.wf_.review_recovery_attempts.empty());
-    EXPECT_FALSE(shell.wf_.state_audit_running);
-    EXPECT_FALSE(shell.wf_.had_agent_errors);
+    EXPECT_EQ(shell.wf_->session_id, "session-123");
+    ASSERT_EQ(shell.wf_->recent_restore_entries.size(), 1u);
+    EXPECT_EQ(shell.wf_->recent_restore_entries.front().session_id, "older-session");
+    EXPECT_TRUE(shell.wf_->tree_agents.empty());
+    EXPECT_TRUE(shell.wf_->chat_lines.empty());
+    EXPECT_TRUE(shell.wf_->synthesis_result.empty());
+    EXPECT_TRUE(shell.wf_->validation_result.empty());
+    EXPECT_TRUE(shell.wf_->recent_result_summary.empty());
+    EXPECT_TRUE(shell.wf_->erasmus_plan.empty());
+    EXPECT_TRUE(shell.wf_->erasmus_history.empty());
+    EXPECT_TRUE(shell.wf_->fenrus_history.empty());
+    EXPECT_TRUE(shell.wf_->project_summary.empty());
+    EXPECT_TRUE(shell.wf_->project_scan_error.empty());
+    EXPECT_EQ(shell.wf_->project_scan_status, "idle");
+    EXPECT_EQ(shell.wf_->project_scan_retry_count, 0);
+    EXPECT_FALSE(shell.wf_->retry_project_scan_after_trust_approval);
+    EXPECT_FALSE(shell.wf_->plan_review_pending);
+    EXPECT_FALSE(shell.wf_->workers_launched);
+    EXPECT_EQ(shell.wf_->active_worker_count, team_app::kWorkerCount);
+    EXPECT_EQ(shell.wf_->workers_done, 0);
+    EXPECT_EQ(shell.wf_->workers_errored, 0);
+    EXPECT_EQ(shell.wf_->review_round, 0);
+    EXPECT_EQ(shell.wf_->plan_recovery_attempts, 0);
+    EXPECT_EQ(shell.wf_->oversight_round, 0);
+    EXPECT_EQ(shell.wf_->task_counter, 0);
+    EXPECT_TRUE(shell.wf_->simple_execution_agent.empty());
+    EXPECT_TRUE(shell.wf_->simple_supervisor_agent.empty());
+    EXPECT_TRUE(shell.wf_->worker_subplan_states.empty());
+    EXPECT_TRUE(shell.wf_->completion_review_states.empty());
+    EXPECT_TRUE(shell.wf_->workstreams.empty());
+    EXPECT_TRUE(shell.wf_->task_nodes.empty());
+    EXPECT_TRUE(shell.wf_->review_gates.empty());
+    EXPECT_FALSE(shell.wf_->active_plan_draft.has_value());
+    EXPECT_TRUE(shell.wf_->follow_up_items.empty());
+    EXPECT_TRUE(shell.wf_->interventions.empty());
+    EXPECT_TRUE(shell.wf_->worker_finished.empty());
+    EXPECT_TRUE(shell.wf_->last_completed_response.empty());
+    EXPECT_TRUE(shell.wf_->pending_agent_resumes.empty());
+    EXPECT_TRUE(shell.wf_->legacy_prompt_tags.empty());
+    EXPECT_TRUE(shell.wf_->legacy_prompt_agents.empty());
+    EXPECT_TRUE(shell.wf_->legacy_prompt_bodies.empty());
+    EXPECT_TRUE(shell.wf_->agent_last_stall_recovery_tick.empty());
+    EXPECT_TRUE(shell.wf_->review_recovery_attempts.empty());
+    EXPECT_FALSE(shell.wf_->state_audit_running);
+    EXPECT_FALSE(shell.wf_->had_agent_errors);
     EXPECT_TRUE(shell.selected_agent_id_.empty());
     EXPECT_TRUE(shell.selected_terminal_agent_id_.empty());
     EXPECT_FALSE(shell.terminal_mode_active_);
@@ -457,7 +457,7 @@ TEST(ConsoleShellTest, ResetStateForFreshTaskClearsStaleWorkflowArtifacts) {
 TEST(ConsoleShellTest, TerminalRoutingAutoFocusesFirstWorkerFromLeaderSelection) {
     team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
 
-    shell.wf_.tree_agents = {
+    shell.wf_->tree_agents = {
         {"erasmus", L"Erasmus", "leader", "reviewing", {
             {"worker-1", L"Worker 1", "worker", "working", {}},
             {"worker-2", L"Worker 2", "worker", "waiting", {}},
@@ -480,7 +480,7 @@ TEST(ConsoleShellTest, TerminalRoutingAutoFocusesFirstWorkerFromLeaderSelection)
 TEST(ConsoleShellTest, TerminalRoutingPreservesManualSelectionAfterUserOverride) {
     team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
 
-    shell.wf_.tree_agents = {
+    shell.wf_->tree_agents = {
         {"erasmus", L"Erasmus", "leader", "reviewing", {
             {"worker-1", L"Worker 1", "worker", "working", {}},
             {"worker-2", L"Worker 2", "worker", "waiting", {}},
@@ -553,7 +553,7 @@ TEST(ConsoleShellTest, SendTerminalForAutomationRecordsLastActionInSnapshot) {
     RecordingRestoreHost* host_ptr = host.get();
     team_app::ConsoleShell shell(std::move(host));
 
-    shell.wf_.tree_agents = {
+    shell.wf_->tree_agents = {
         {"worker-1", L"Worker 1", "worker", "working", {}},
     };
     auto opened = host_ptr->createSession({
@@ -590,10 +590,10 @@ TEST(ConsoleShellTest, OversightPromptIncludesManagedTerminalLastActionSummary) 
     RecordingRestoreHost* host_ptr = host.get();
     team_app::ConsoleShell shell(std::move(host));
 
-    shell.wf_.phase = team_app::Phase::Execution;
-    shell.wf_.run_mode = team_app::TeamRunMode::Full;
-    shell.wf_.current_task_utf8 = "Inspect worker execution and redirect drift quickly.";
-    shell.wf_.tree_agents = {
+    shell.wf_->phase = team_app::Phase::Execution;
+    shell.wf_->run_mode = team_app::TeamRunMode::Full;
+    shell.wf_->current_task_utf8 = "Inspect worker execution and redirect drift quickly.";
+    shell.wf_->tree_agents = {
         {
             .id = "erasmus",
             .label = L"Erasmus",
@@ -613,7 +613,7 @@ TEST(ConsoleShellTest, OversightPromptIncludesManagedTerminalLastActionSummary) 
             .status = "supervising",
         },
     };
-    shell.wf_.worker_subplan_states["worker-1"] = team_app::WorkerSubplanState{};
+    shell.wf_->worker_subplan_states["worker-1"] = team_app::WorkerSubplanState{};
     auto opened = host_ptr->createSession({
         .id = "worker-1-session",
         .role = "worker",
@@ -701,13 +701,13 @@ TEST(ConsoleShellTest, RestoreSessionFromPathKeepsSubstantiveArchivedWorkflowIns
     out.close();
 
     shell.processCommand("restore " + state_path.string());
-    EXPECT_EQ(shell.wf_.current_task_utf8, "Improve Team App task processing.");
-    EXPECT_EQ(shell.wf_.target_project_path, "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos");
-    EXPECT_TRUE(shell.wf_.active_plan_draft.has_value());
-    EXPECT_FALSE(shell.wf_.review_gates.empty());
-    EXPECT_EQ(shell.wf_.phase, team_app::Phase::Planning);
-    ASSERT_NE(team_app::findTreeAgent(shell.wf_.tree_agents, "erasmus"), nullptr);
-    EXPECT_EQ(team_app::findTreeAgent(shell.wf_.tree_agents, "erasmus")->status, "paused");
+    EXPECT_EQ(shell.wf_->current_task_utf8, "Improve Team App task processing.");
+    EXPECT_EQ(shell.wf_->target_project_path, "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos");
+    EXPECT_TRUE(shell.wf_->active_plan_draft.has_value());
+    EXPECT_FALSE(shell.wf_->review_gates.empty());
+    EXPECT_EQ(shell.wf_->phase, team_app::Phase::Planning);
+    ASSERT_NE(team_app::findTreeAgent(shell.wf_->tree_agents, "erasmus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(shell.wf_->tree_agents, "erasmus")->status, "paused");
 
     std::filesystem::remove_all(temp_root, ec);
 }
@@ -953,7 +953,7 @@ TEST(ConsoleShellTest, RestoreSessionFromPathResumesPendingAgentsWithTreeRoles) 
     ASSERT_EQ(host_ptr->created_states.size(), 1u);
     EXPECT_EQ(host_ptr->created_states[0].value("id", std::string{}), "worker-1");
     EXPECT_EQ(host_ptr->created_states[0].value("role", std::string{}), "worker");
-    EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
+    EXPECT_TRUE(shell.wf_->pending_agent_resumes.empty());
 
     std::filesystem::remove_all(temp_root, ec);
 }
@@ -979,11 +979,11 @@ TEST(ConsoleShellTest, RunOversightDispatchesNonEmptyLeaderPromptInExecution) {
     RecordingRestoreHost* host_ptr = host.get();
     team_app::ConsoleShell shell(std::move(host));
 
-    shell.wf_.phase = team_app::Phase::Execution;
-    shell.wf_.run_mode = team_app::TeamRunMode::Full;
-    shell.wf_.current_task_utf8 = "Inspect worker execution and redirect drift quickly.";
-    shell.wf_.target_project_path = "C:\\repo\\team";
-    shell.wf_.tree_agents = {
+    shell.wf_->phase = team_app::Phase::Execution;
+    shell.wf_->run_mode = team_app::TeamRunMode::Full;
+    shell.wf_->current_task_utf8 = "Inspect worker execution and redirect drift quickly.";
+    shell.wf_->target_project_path = "C:\\repo\\team";
+    shell.wf_->tree_agents = {
         {
             .id = "erasmus",
             .label = L"Erasmus",
@@ -1011,11 +1011,11 @@ TEST(ConsoleShellTest, RunOversightDispatchesNonEmptyLeaderPromptInExecution) {
             .status = "supervising",
         },
     };
-    shell.wf_.worker_subplan_states["worker-1"].plan = "Implement the runtime checkpoint writer.";
-    shell.wf_.worker_subplan_states["worker-1"].subworkers_launched = false;
-    shell.wf_.worker_subplan_states["worker-1"].review_round = 2;
-    shell.wf_.last_completed_response["worker-1"] = "Worker progress transcript";
-    shell.wf_.fenrus_history = "Fenrus peer review notes";
+    shell.wf_->worker_subplan_states["worker-1"].plan = "Implement the runtime checkpoint writer.";
+    shell.wf_->worker_subplan_states["worker-1"].subworkers_launched = false;
+    shell.wf_->worker_subplan_states["worker-1"].review_round = 2;
+    shell.wf_->last_completed_response["worker-1"] = "Worker progress transcript";
+    shell.wf_->fenrus_history = "Fenrus peer review notes";
     shell.ctrl_.markRelevantSupervisorsDirty("worker-1");
 
     EXPECT_TRUE(shell.ctrl_.runOversight(true));
@@ -1180,9 +1180,9 @@ TEST(ConsoleShellTest, RestoreSessionFromPathReopensAmbiguousCompletedValidation
     ASSERT_EQ(host_ptr->created_states.size(), 1u);
     EXPECT_EQ(host_ptr->created_states[0].value("id", std::string{}), "erasmus");
     EXPECT_EQ(host_ptr->created_states[0].value("role", std::string{}), "leader");
-    EXPECT_EQ(shell.wf_.phase, team_app::Phase::Execution);
-    EXPECT_TRUE(team_app::trimCopy(shell.wf_.validation_result).empty());
-    ASSERT_TRUE(shell.wf_.pending_agent_resumes.empty());
+    EXPECT_EQ(shell.wf_->phase, team_app::Phase::Execution);
+    EXPECT_TRUE(team_app::trimCopy(shell.wf_->validation_result).empty());
+    ASSERT_TRUE(shell.wf_->pending_agent_resumes.empty());
 
     std::filesystem::remove_all(temp_root, ec);
 }
@@ -1248,9 +1248,9 @@ TEST(ConsoleShellTest, RestoreSessionFromPathReopensCompletedValidationResultWit
     ASSERT_EQ(host_ptr->created_states.size(), 1u);
     EXPECT_EQ(host_ptr->created_states[0].value("id", std::string{}), "erasmus");
     EXPECT_EQ(host_ptr->created_states[0].value("role", std::string{}), "leader");
-    EXPECT_EQ(shell.wf_.phase, team_app::Phase::Execution);
-    EXPECT_TRUE(team_app::trimCopy(shell.wf_.validation_result).empty());
-    EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
+    EXPECT_EQ(shell.wf_->phase, team_app::Phase::Execution);
+    EXPECT_TRUE(team_app::trimCopy(shell.wf_->validation_result).empty());
+    EXPECT_TRUE(shell.wf_->pending_agent_resumes.empty());
 
     std::filesystem::remove_all(temp_root, ec);
 }
@@ -1260,9 +1260,9 @@ TEST(ConsoleShellTest, AutomaticResumeSkipsManualPendingResumes) {
     RecordingRestoreHost* host_ptr = host.get();
     team_app::ConsoleShell shell(std::move(host));
 
-    shell.wf_.target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
-    shell.wf_.network_available = true;
-    shell.wf_.tree_agents = {
+    shell.wf_->target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
+    shell.wf_->network_available = true;
+    shell.wf_->tree_agents = {
         {
             "erasmus",
             L"Erasmus",
@@ -1279,13 +1279,13 @@ TEST(ConsoleShellTest, AutomaticResumeSkipsManualPendingResumes) {
             },
         },
     };
-    shell.wf_.pending_agent_resumes["erasmus"] = team_app::PendingResume{
+    shell.wf_->pending_agent_resumes["erasmus"] = team_app::PendingResume{
         .prompt = "Resume leader manual retry",
         .tag = "erasmus-task-1",
         .detail = "Waiting for manual resume after restore",
         .automatic_retry = false,
     };
-    shell.wf_.pending_agent_resumes["worker-1"] = team_app::PendingResume{
+    shell.wf_->pending_agent_resumes["worker-1"] = team_app::PendingResume{
         .prompt = "Resume worker automatic retry",
         .tag = "worker-1-task-1",
         .detail = "Retry worker task automatically",
@@ -1298,9 +1298,9 @@ TEST(ConsoleShellTest, AutomaticResumeSkipsManualPendingResumes) {
     ASSERT_EQ(host_ptr->created_states.size(), 1u);
     EXPECT_EQ(host_ptr->created_states.front().value("id", std::string{}), "worker-1");
     EXPECT_EQ(host_ptr->created_states.front().value("role", std::string{}), "worker");
-    ASSERT_TRUE(shell.wf_.pending_agent_resumes.contains("erasmus"));
-    EXPECT_FALSE(shell.wf_.pending_agent_resumes.at("erasmus").automatic_retry);
-    EXPECT_FALSE(shell.wf_.pending_agent_resumes.contains("worker-1"));
+    ASSERT_TRUE(shell.wf_->pending_agent_resumes.contains("erasmus"));
+    EXPECT_FALSE(shell.wf_->pending_agent_resumes.at("erasmus").automatic_retry);
+    EXPECT_FALSE(shell.wf_->pending_agent_resumes.contains("worker-1"));
 }
 
 TEST(ConsoleShellTest, ManualResumeDispatchUsesLeaderRoleFromWorkflowTree) {
@@ -1308,9 +1308,9 @@ TEST(ConsoleShellTest, ManualResumeDispatchUsesLeaderRoleFromWorkflowTree) {
     RecordingRestoreHost* host_ptr = host.get();
     team_app::ConsoleShell shell(std::move(host));
 
-    shell.wf_.target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
-    shell.wf_.network_available = true;
-    shell.wf_.tree_agents = {
+    shell.wf_->target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
+    shell.wf_->network_available = true;
+    shell.wf_->tree_agents = {
         {
             "erasmus",
             L"Erasmus",
@@ -1319,7 +1319,7 @@ TEST(ConsoleShellTest, ManualResumeDispatchUsesLeaderRoleFromWorkflowTree) {
             {},
         },
     };
-    shell.wf_.pending_agent_resumes["erasmus"] = team_app::PendingResume{
+    shell.wf_->pending_agent_resumes["erasmus"] = team_app::PendingResume{
         .prompt = "Resume leader manual retry",
         .tag = "erasmus-task-1",
         .detail = "Waiting for manual resume after restore",
@@ -1332,7 +1332,7 @@ TEST(ConsoleShellTest, ManualResumeDispatchUsesLeaderRoleFromWorkflowTree) {
     ASSERT_EQ(host_ptr->created_states.size(), 1u);
     EXPECT_EQ(host_ptr->created_states.front().value("id", std::string{}), "erasmus");
     EXPECT_EQ(host_ptr->created_states.front().value("role", std::string{}), "leader");
-    EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
+    EXPECT_TRUE(shell.wf_->pending_agent_resumes.empty());
 }
 
 TEST(ConsoleShellTest, AutomaticResumeUsesRestoredQueueForInertSessionBeforeQueueingPrompt) {
@@ -1340,12 +1340,12 @@ TEST(ConsoleShellTest, AutomaticResumeUsesRestoredQueueForInertSessionBeforeQueu
     RecordingRestoreHost* host_ptr = host.get();
     team_app::ConsoleShell shell(std::move(host));
 
-    shell.wf_.target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
-    shell.wf_.network_available = true;
-    shell.wf_.tree_agents = {
+    shell.wf_->target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
+    shell.wf_->network_available = true;
+    shell.wf_->tree_agents = {
         {"fenrus", L"Fenrus", "leader", "paused", {}},
     };
-    shell.wf_.pending_agent_resumes["fenrus"] = team_app::PendingResume{
+    shell.wf_->pending_agent_resumes["fenrus"] = team_app::PendingResume{
         .prompt = "Resume restored review",
         .tag = "fenrus-review-1",
         .detail = "Restore and continue this step.",
@@ -1355,7 +1355,7 @@ TEST(ConsoleShellTest, AutomaticResumeUsesRestoredQueueForInertSessionBeforeQueu
     team_app::runtime::SessionCreateRequest request;
     request.id = "fenrus";
     request.role = "leader";
-    request.working_directory = shell.wf_.target_project_path;
+    request.working_directory = shell.wf_->target_project_path;
     auto opened = host_ptr->createSession(request);
     ASSERT_NE(opened.session, nullptr);
     auto* session = host_ptr->findRecordingSessionByPrefix("fenrus");
@@ -1368,7 +1368,7 @@ TEST(ConsoleShellTest, AutomaticResumeUsesRestoredQueueForInertSessionBeforeQueu
     team_app::WorkflowDelegate& delegate = shell;
     delegate.requestResumePendingAgentPrompts("System", true);
 
-    EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
+    EXPECT_TRUE(shell.wf_->pending_agent_resumes.empty());
     EXPECT_TRUE(session->hasLiveProcess());
     EXPECT_TRUE(session->awaitingResponse());
 }
@@ -1469,8 +1469,8 @@ TEST(ConsoleShellTest, RestoreSessionFromPathRepairsWorkflowEvenWithInertRestore
     ASSERT_TRUE(fenrus_state.contains("queued_tasks"));
     ASSERT_TRUE(fenrus_state["queued_tasks"].is_array());
     ASSERT_EQ(fenrus_state["queued_tasks"].size(), 1u);
-    EXPECT_EQ(shell.wf_.phase, team_app::Phase::Execution);
-    EXPECT_TRUE(shell.wf_.completion_review_states.contains("worker-1"));
+    EXPECT_EQ(shell.wf_->phase, team_app::Phase::Execution);
+    EXPECT_TRUE(shell.wf_->completion_review_states.contains("worker-1"));
 
     std::filesystem::remove_all(temp_root, ec);
 }
@@ -1514,9 +1514,9 @@ TEST(ConsoleShellTest, RestoreCommandAcceptsSessionIdOutsideRecentList) {
     out.close();
 
     shell.processCommand("restore session-42");
-    EXPECT_EQ(shell.wf_.session_title, "Archived session");
-    EXPECT_EQ(shell.wf_.current_task_utf8, "Recover the session by id.");
-    EXPECT_EQ(shell.wf_.target_project_path, "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos");
+    EXPECT_EQ(shell.wf_->session_title, "Archived session");
+    EXPECT_EQ(shell.wf_->current_task_utf8, "Recover the session by id.");
+    EXPECT_EQ(shell.wf_->target_project_path, "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos");
 
     std::filesystem::remove_all(temp_root, ec);
 }
@@ -1532,11 +1532,11 @@ TEST(ConsoleShellTest, SnapshotPathsSerializeAsStrings) {
     shell.restore_state_path_ = shell.run_artifact_dir_ / "session_restore.json";
     shell.selected_agent_id_ = "erasmus";
     shell.selected_terminal_agent_id_ = "worker-1";
-    shell.wf_.session_id = "session-123";
-    shell.wf_.session_title = "Snapshot test";
-    shell.wf_.current_task_utf8 = "Verify path serialization";
-    shell.wf_.tree_agents.push_back({"erasmus", L"Erasmus", "leader", "working", {}});
-    shell.wf_.recent_restore_entries.push_back(team_app::RecentRestoreEntry{
+    shell.wf_->session_id = "session-123";
+    shell.wf_->session_title = "Snapshot test";
+    shell.wf_->current_task_utf8 = "Verify path serialization";
+    shell.wf_->tree_agents.push_back({"erasmus", L"Erasmus", "leader", "working", {}});
+    shell.wf_->recent_restore_entries.push_back(team_app::RecentRestoreEntry{
         .state_path = std::filesystem::path("C:/tmp/team-run/older_restore.json"),
         .run_dir = std::filesystem::path("C:/tmp/team-run"),
         .session_id = "older-session",
@@ -1578,7 +1578,7 @@ TEST(ConsoleShellTest, BuildTerminalSnapshotsFallsBackToSessionOutputBufferWhenT
     auto* host_ptr = host.get();
     team_app::ConsoleShell shell(std::move(host));
 
-    shell.wf_.tree_agents = {
+    shell.wf_->tree_agents = {
         {"worker-1", L"Worker 1", "worker", "working", {}},
     };
 
