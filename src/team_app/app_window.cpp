@@ -1,6 +1,7 @@
 #include "app_window.h"
 #include "app_window_followup_internal.h"
 #include "app_window_restore_internal.h"
+#include "terminal_control.h"  // Phase D1: needed here since app_window.h fwd-decls TerminalControl.
 #include "console_wrapper_cleanup.h"
 #include "console_snapshot_merge.h"
 #include "launch_profile_utils.h"
@@ -11,6 +12,7 @@
 #include "review_attention_utils.h"
 #include "task_project_path.h"
 #include "team_prompt_builder.h"
+#include "team_workflow_controller.h"
 #include "win_cmdline.h"
 
 #include "darktheme.h"
@@ -3190,6 +3192,13 @@ void appendStateAuditIssueMarkdown(const std::filesystem::path& run_dir,
 
 } // namespace
 
+AppWindow::AppWindow()
+    : ctrl_storage_(std::make_shared<team_app::TeamWorkflowController>(wf_)),
+      ctrl_(*ctrl_storage_),
+      terminal_view_(std::make_unique<team_app::TerminalControl>()) {}
+
+AppWindow::~AppWindow() = default;
+
 int AppWindow::run(HINSTANCE hInstance, int nCmdShow) {
     ctrl_.setDelegate(this);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -4111,10 +4120,22 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     SendMessageW(terminal_trace_check_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     Button_SetCheck(terminal_trace_check_, terminal_show_low_signal_ ? BST_CHECKED : BST_UNCHECKED);
 
-    terminal_view_.create(parent, hInst, IDC_TERMINAL_VIEW);
-    terminal_view_.setUiFont(font_mono_);
-    terminal_view_.setBoldFont(font_mono_bold_);
-    terminal_view_.setInputSink([this](const std::string& text) {
+    terminal_preset_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP,
+        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TERMINAL_PRESET), hInst, nullptr);
+    enableDarkChrome(terminal_preset_combo_);
+    SendMessageW(terminal_preset_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+    configureDropDownListCombo(terminal_preset_combo_);
+
+    terminal_preset_send_ = CreateWindowExW(0, L"BUTTON", L"Run Preset",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TERMINAL_PRESET_SEND), hInst, nullptr);
+    SendMessageW(terminal_preset_send_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+
+    terminal_view_->create(parent, hInst, IDC_TERMINAL_VIEW);
+    terminal_view_->setUiFont(font_mono_);
+    terminal_view_->setBoldFont(font_mono_bold_);
+    terminal_view_->setInputSink([this](const std::string& text) {
         if (selected_terminal_agent_id_.empty()) {
             return;
         }
@@ -4143,6 +4164,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TERMINAL_SEND), hInst, nullptr);
     SendMessageW(terminal_send_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
+    refreshTerminalPresetOptions();
 
     summary_text_ = summary_view_.create(parent, hInst, IDC_SUMMARY_TEXT);
     summary_view_.setUiFont(font_mono_);
@@ -5310,6 +5332,11 @@ void AppWindow::onCommand(WORD id, WORD code) {
             sendTerminalInputToSelectedAgent();
         }
         break;
+    case IDC_TERMINAL_PRESET_SEND:
+        if (code == BN_CLICKED) {
+            sendTerminalPresetToSelectedAgent();
+        }
+        break;
     case IDC_TERMINAL_MODE:
         if (code == CBN_SELCHANGE) {
             TerminalPresentationMode mode = TerminalPresentationMode::Raw;
@@ -5325,6 +5352,11 @@ void AppWindow::onCommand(WORD id, WORD code) {
                 break;
             }
             setTerminalPresentationMode(mode);
+        }
+        break;
+    case IDC_TERMINAL_PRESET:
+        if (code == CBN_DBLCLK) {
+            sendTerminalPresetToSelectedAgent();
         }
         break;
     case IDC_TERMINAL_TRACE:
@@ -5902,326 +5934,6 @@ void AppWindow::beginShutdown() {
     }
 }
 
-void AppWindow::sendTerminalInputToSelectedAgent() {
-    if (selected_terminal_agent_id_.empty()) {
-        return;
-    }
-    std::wstring text = controlText(terminal_input_);
-    if (text.empty()) {
-        return;
-    }
-    SetWindowTextW(terminal_input_, L"");
-
-    const TreeAgent* agent = findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_);
-    std::wstring label = agent ? agent->label : displayNameForAgentId(selected_terminal_agent_id_);
-    bool plan_related = wf_.phase == Phase::Planning || (agent && agent->status == "planning");
-    addChatLine(L"User", L"[To " + label + L"] " + text, kUserColor, plan_related);
-    if (isResumeCommand(text)) {
-        resumePendingAgentPrompts(L"User", false);
-        return;
-    }
-    if (console_wrapper_mode_) {
-        nlohmann::json response;
-        std::string error;
-        if (!sendCommandToConsoleRuntime(
-                nlohmann::json{{"cmd", "send_terminal"},
-                               {"agent_id", selected_terminal_agent_id_},
-                               {"text", toUtf8(text)}},
-                5000,
-                response,
-                error)) {
-            addChatLine(L"System",
-                        L"Failed to dispatch terminal input to the console runtime.\n" +
-                            toWide(error),
-                        kErrorColor);
-        } else {
-            console_force_ui_apply_ = true;
-        }
-        return;
-    }
-    ctrl_.routePromptToAgent(selected_terminal_agent_id_, toUtf8(text), false,
-        "manual-" + selected_terminal_agent_id_);
-}
-
-std::string AppWindow::nextTag(const std::string& prefix) {
-    return ctrl_.nextTag(prefix);
-}
-
-std::string AppWindow::resolveAgentIdForProcess(const std::string& process_id) const {
-    return ctrl_.resolveAgentIdForProcess(process_id);
-}
-
-AgentProcess* AppWindow::latestProcessForAgent(const std::string& agent_id) const {
-    AgentProcess* latest = nullptr;
-    for (auto* proc : runtimeSessions()) {
-        if (proc && resolveAgentIdForProcess(proc->id) == agent_id) {
-            latest = proc;
-        }
-    }
-    return latest;
-}
-
-std::vector<AgentProcess*> AppWindow::runtimeSessions() const {
-    return const_cast<AgentManager&>(agents_).getAll();
-}
-
-AgentProcess* AppWindow::runtimeSessionByProcessId(const std::string& process_id) const {
-    if (process_id.empty()) {
-        return nullptr;
-    }
-    for (auto* proc : runtimeSessions()) {
-        if (proc && proc->id == process_id) {
-            return proc;
-        }
-    }
-    return nullptr;
-}
-
-std::string AppWindow::spawnRuntimeSession(const std::string& process_id,
-                                           const std::string& role,
-                                           const std::wstring& label,
-                                           const LaunchProfile& profile,
-                                           const std::string& prompt,
-                                           const std::string& cwd) {
-    if (!runtime_host_) {
-        return {};
-    }
-    team_app::runtime::SessionCreateRequest request;
-    request.id = process_id;
-    request.role = role;
-    request.label = label;
-    request.launch_profile.preset = profile.preset;
-    request.launch_profile.use_default = profile.use_default;
-    request.launch_profile.follow_default_launcher = profile.follow_default_launcher;
-    request.launch_profile.command = profile.command;
-    request.launch_profile.args = profile.args;
-    request.launch_profile.model = profile.model;
-    request.launch_profile.reasoning_effort = profile.reasoning_effort;
-    request.launch_profile.cwd = profile.cwd;
-    request.launch_profile.dangerous_mode = profile.dangerous_mode;
-    request.launch_profile.interactive_backend = profile.interactive_backend;
-    request.launch_profile.wizard_bridge_mode = profile.wizard_bridge_mode;
-    request.initial_prompt = prompt;
-    request.working_directory = cwd;
-    auto opened = runtime_host_->createSession(request);
-    return opened.ok() ? std::string(opened.session->id()) : std::string{};
-}
-
-std::string AppWindow::restoreRuntimeSession(const nlohmann::json& state) {
-    if (!runtime_host_) {
-        return {};
-    }
-    auto opened = runtime_host_->restoreSession(state);
-    return opened.ok() ? std::string(opened.session->id()) : std::string{};
-}
-
-void AppWindow::restoreDeferredRuntimeSessionsForAgent(const std::string& agent_id) {
-    if (agent_id.empty() || deferred_restore_session_states_.empty()) {
-        return;
-    }
-
-    const unsigned long long start_tick = GetTickCount64();
-    bool restored_any = false;
-    for (auto it = deferred_restore_session_states_.begin();
-         it != deferred_restore_session_states_.end();) {
-        const std::string process_id = it->value("id", std::string{});
-        if (resolveAgentIdForProcess(process_id) != agent_id) {
-            ++it;
-            continue;
-        }
-        restoreRuntimeSession(*it);
-        it = deferred_restore_session_states_.erase(it);
-        restored_any = true;
-    }
-
-    if (restored_any) {
-        appendUiTraceTiming("restore_session_replay",
-                            GetTickCount64() - start_tick,
-                            "agent=" + agent_id +
-                                " | remaining=" +
-                                std::to_string(deferred_restore_session_states_.size()));
-    }
-}
-
-void AppWindow::clearRuntimeSessions() {
-    if (runtime_host_) {
-        runtime_host_->clearAll();
-    } else {
-        agents_.clearAll();
-    }
-}
-
-bool AppWindow::queueRuntimePrompt(const std::string& process_id, const std::string& prompt,
-                                   const std::string& tag, bool resume_context,
-                                   bool prioritize) {
-    if (!runtime_host_) {
-        return false;
-    }
-    team_app::runtime::Session* session = runtime_host_->findSession(process_id);
-    if (!session) {
-        return false;
-    }
-    return session->queuePrompt({prompt, tag, resume_context, prioritize}).ok();
-}
-
-bool AppWindow::sendRuntimeInput(const std::string& agent_id, const std::string& text,
-                                 bool append_newline) {
-    AgentProcess* proc = latestProcessForAgent(agent_id);
-    if (!proc || proc->isDone()) {
-        return false;
-    }
-    proc->sendInput(text, append_newline);
-    return true;
-}
-
-void AppWindow::resizeRuntimeSession(const std::string& agent_id, short cols, short rows) {
-    AgentProcess* proc = latestProcessForAgent(agent_id);
-    if (proc && proc->isInteractive()) {
-        proc->resizeTerminal(cols, rows);
-    }
-}
-
-bool AppWindow::pollRuntimeOutput() {
-    if (!runtime_host_) {
-        return false;
-    }
-    unsigned long long start_tick = GetTickCount64();
-    bool saw_output = false;
-    runtime_host_->pollOutput([this, &saw_output](team_app::runtime::Session& session,
-                                                  const std::string& output) {
-        const std::string agent_id = resolveAgentIdForProcess(std::string(session.id()));
-        if (agent_id.empty()) {
-            return;
-        }
-        if (!output.empty()) {
-            saw_output = true;
-        }
-        if (automationCommandPending()) {
-            if (selected_terminal_agent_id_ == agent_id) {
-                terminal_selection_dirty_ = true;
-            }
-            return;
-        }
-        // Keep output polling cheap on the UI thread. Hidden terminals refresh on demand
-        // when the user selects them; eagerly rebuilding every cached terminal causes
-        // visible tab-switch lag during multi-worker runs.
-        if (selected_terminal_agent_id_ == agent_id) {
-            updateReadableTerminalCache(agent_id);
-        }
-        if (selected_terminal_agent_id_ == agent_id && current_tab_ == 1) {
-            refreshSelectedReadableTerminalView();
-        }
-    });
-    appendUiTraceTiming("output_poll", GetTickCount64() - start_tick);
-    return saw_output;
-}
-
-bool AppWindow::pumpRuntimeSessions(bool flush_ui_on_output) {
-    if (console_wrapper_mode_) {
-        return false;
-    }
-    // Re-entrancy guard: handleCompletedPrompt and pollAutomation can post
-    // messages that recurse back into this pump while we still hold raw
-    // pointers from runtimeSessions().
-    if (output_poll_in_progress_) {
-        return false;
-    }
-    output_poll_in_progress_ = true;
-    struct PollGuard { bool& flag; ~PollGuard() { flag = false; } } guard{ output_poll_in_progress_ };
-
-    const bool saw_output = pollRuntimeOutput();
-    bool state_transition = false;
-    bool has_more_work = false;
-    const auto service_automation_if_pending = [this]() {
-        if (!automationCommandPending()) {
-            return;
-        }
-        pollAutomation();
-    };
-
-    int transition_budget = 8;
-    for (auto* proc : runtimeSessions()) {
-        while (transition_budget > 0) {
-            auto completed = proc->drainCompletedPrompt();
-            if (!completed) {
-                break;
-            }
-            handleCompletedPrompt(proc->id, *completed);
-            service_automation_if_pending();
-            state_transition = true;
-            --transition_budget;
-        }
-        if (transition_budget == 0) {
-            has_more_work = true;
-            break;
-        }
-        if (proc->hasFinishedRun() && !proc->completionHandled) {
-            handleAgentTermination(proc->id);
-            service_automation_if_pending();
-            markRuntimeSessionCompletionHandled(proc->id);
-            state_transition = true;
-            --transition_budget;
-            if (transition_budget == 0) {
-                has_more_work = true;
-                break;
-            }
-        }
-    }
-    if (state_transition) {
-        service_automation_if_pending();
-        ctrl_.runStateConsistencyAudit(StateAuditTrigger::Transition);
-        service_automation_if_pending();
-        ctrl_.runOversight(false);
-        service_automation_if_pending();
-        maybeRunEranaAdvisoryPass();
-        service_automation_if_pending();
-        markSummaryDirty();
-    }
-    if (state_transition || has_more_work || (flush_ui_on_output && saw_output)) {
-        flushDeferredUiRefreshes(false);
-    }
-    if (has_more_work) {
-        PostMessage(hwnd_, WM_TIMER, IDT_OUTPUT_POLL, 0);
-    }
-    return saw_output || state_transition || has_more_work;
-}
-
-std::optional<nlohmann::json> AppWindow::snapshotRuntimeSession(const std::string& process_id) const {
-    AgentProcess* proc = runtimeSessionByProcessId(process_id);
-    if (!proc) {
-        return std::nullopt;
-    }
-    return proc->snapshotState();
-}
-
-bool AppWindow::resumeRuntimeSession(const std::string& process_id) {
-    if (!runtime_host_) {
-        return false;
-    }
-    team_app::runtime::Session* session = runtime_host_->findSession(process_id);
-    return session ? session->resumeRestoredQueue() : false;
-}
-
-bool AppWindow::interruptRuntimeSession(const std::string& agent_id, const std::string& reason,
-                                        bool requeue_active_task) {
-    AgentProcess* proc = latestProcessForAgent(agent_id);
-    if (!proc || !proc->usesExecTransport() || !proc->awaitingResponse()) {
-        return false;
-    }
-    return proc->interruptActiveRun(reason, requeue_active_task);
-}
-
-bool AppWindow::abortRuntimeSession(const std::string& agent_id, const std::string& reason) {
-    AgentProcess* proc = latestProcessForAgent(agent_id);
-    return proc ? proc->abortStalledRun(reason) : false;
-}
-
-void AppWindow::markRuntimeSessionCompletionHandled(const std::string& process_id) {
-    if (AgentProcess* proc = runtimeSessionByProcessId(process_id)) {
-        proc->completionHandled = proc->hasFinishedRun();
-    }
-}
-
 bool AppWindow::hasPendingResume(const std::string& agent_id) const {
     return ctrl_.hasPendingResume(agent_id);
 }
@@ -6586,6 +6298,9 @@ std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) c
     }
 
     if (auto* proc = latestProcessForAgent(agent_id)) {
+        if (proc->usesCodexExecTransport() && !managed.present) {
+            notes.push_back("managed_terminal_missing_for_exec_session");
+        }
         if (proc->waitingForServerReply()) {
             notes.push_back("request accepted by agent CLI; waiting_for_server_reply_seconds=" +
                 std::to_string(proc->serverWaitDurationMs() / 1000ULL));
@@ -7357,6 +7072,13 @@ std::string AppWindow::buildOversightPromptFor(const std::string& supervisor_id)
                 prompt << "=== " << promptIdentityForAgent(peer_id) << " ===\n";
                 prompt << "status: " << peer_status << "\n";
                 prompt << "status_reason: " << buildAgentStatusReason(peer_id) << "\n";
+                appendManagedTerminalPromptBlock(
+                    prompt,
+                    peer_id,
+                    [&](const std::string& agent_id) {
+                        return terminalControlSnapshotForAgent(agent_id);
+                    },
+                    last_terminal_control_action_by_agent_);
                 prompt << "attention: " << peer_attention << "\n";
                 prompt << "recent_transcript:\n";
                 prompt << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n\n";
@@ -7390,6 +7112,13 @@ std::string AppWindow::buildOversightPromptFor(const std::string& supervisor_id)
             prompt << "=== " << child_id << " ===\n";
             prompt << "status: " << (done ? "done" : (child ? child->status : (proc && proc->awaitingResponse() ? "running" : "idle"))) << "\n";
             prompt << "status_reason: " << buildAgentStatusReason(child_id) << "\n";
+            appendManagedTerminalPromptBlock(
+                prompt,
+                child_id,
+                [&](const std::string& agent_id) {
+                    return terminalControlSnapshotForAgent(agent_id);
+                },
+                last_terminal_control_action_by_agent_);
             if (run_ms > 0) {
                 prompt << "run_seconds: " << (run_ms / 1000) << "\n";
             }
@@ -7434,7 +7163,15 @@ std::string AppWindow::buildOversightPromptFor(const std::string& supervisor_id)
         << "Peer leader state:\n"
         << "=== " << promptIdentityForAgent(peer_id) << " ===\n"
         << "status: " << peer_status << "\n"
-        << "status_reason: " << buildAgentStatusReason(peer_id) << "\n"
+        << "status_reason: " << buildAgentStatusReason(peer_id) << "\n";
+    appendManagedTerminalPromptBlock(
+        prompt,
+        peer_id,
+        [&](const std::string& agent_id) {
+            return terminalControlSnapshotForAgent(agent_id);
+        },
+        last_terminal_control_action_by_agent_);
+    prompt
         << "attention: " << peer_attention << "\n"
         << "recent_transcript:\n"
         << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n";
@@ -7838,7 +7575,7 @@ void AppWindow::handleCompletedPrompt(const std::string& process_id, const Compl
 
     const std::string base_id = resolveAgentIdForProcess(proc->id);
     proc->clearFailedRun();
-    terminal_view_.invalidate();
+    terminal_view_->invalidate();
 
     // Delegate all tag-based dispatch to the platform-neutral controller.
     ctrl_.handleCompletedPrompt(base_id, prompt.tag, prompt.response);
@@ -10019,7 +9756,7 @@ HWND AppWindow::automationControl(const std::string& name) const {
     if (key == "terminal_send") return terminal_send_;
     if (key == "summary" || key == "summary_text") return summary_text_;
     if (key == "status" || key == "status_bar") return status_bar_;
-    if (key == "terminal_view") return terminal_view_.hwnd();
+    if (key == "terminal_view") return terminal_view_->hwnd();
     return nullptr;
 }
 
@@ -10136,7 +9873,7 @@ bool AppWindow::automationSendKey(const std::string& control, const std::string&
         }
     }
 
-    if (hwnd == terminal_view_.hwnd()) {
+    if (hwnd == terminal_view_->hwnd()) {
         WPARAM vk = 0;
         if (normalized == "backspace") vk = VK_BACK;
         else if (normalized == "escape") vk = VK_ESCAPE;
@@ -10459,7 +10196,7 @@ std::string AppWindow::automationControlText(const std::string& control, std::st
     if (hwnd == summary_text_) {
         return toUtf8(summary_document_.plainText());
     }
-    if (hwnd == terminal_view_.hwnd()) {
+    if (hwnd == terminal_view_->hwnd()) {
         if (console_wrapper_mode_) {
             const std::string agent_id = trimCopy(selected_terminal_agent_id_);
             if (const auto it = remote_terminal_snapshots_.find(agent_id);
@@ -11007,8 +10744,12 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
     snapshot["pending_resume_agents"] = nlohmann::json::array();
     snapshot["agent_status_by_agent"] = std::move(statuses);
     snapshot["agent_status_reason_by_agent"] = std::move(reasons);
-    snapshot["managed_terminal_by_agent"] =
-        buildManagedTerminalByAgent(buildManagedTerminalSnapshot(), agent_ids);
+    nlohmann::json managed_terminal_by_agent = buildManagedTerminalByAgentPayload(
+        agent_ids,
+        buildManagedTerminalSnapshot(),
+        [&](const std::string& agent_id) { return terminalControlSnapshotForAgent(agent_id); },
+        last_terminal_control_action_by_agent_);
+    snapshot["managed_terminal_by_agent"] = std::move(managed_terminal_by_agent);
     snapshot["agent_approval_state_by_agent"] = std::move(approvals);
     snapshot["desired_launch_profile_by_agent"] = std::move(desired_profiles);
     snapshot["tree_agents"] = std::move(tree_agents);
@@ -11133,8 +10874,12 @@ std::string AppWindow::buildSnapshot() {
                 agent_ids.push_back(agent->id);
             }
         }
-        parsed["managed_terminal_by_agent"] =
-            buildManagedTerminalByAgent(buildManagedTerminalSnapshot(), agent_ids);
+        nlohmann::json managed_terminal_by_agent = buildManagedTerminalByAgentPayload(
+            agent_ids,
+            buildManagedTerminalSnapshot(),
+            [&](const std::string& agent_id) { return terminalControlSnapshotForAgent(agent_id); },
+            last_terminal_control_action_by_agent_);
+        parsed["managed_terminal_by_agent"] = std::move(managed_terminal_by_agent);
         snapshot = parsed.dump();
     }
     appendUiTraceTiming("snapshot_build", GetTickCount64() - start_tick);
@@ -11337,12 +11082,12 @@ void AppWindow::flushDeferredTerminalSelectionRefresh() {
     }
 
     AgentProcess* proc = latestProcessForAgent(target_agent);
-    if (!proc || !proc->isInteractive() || !terminal_view_.hwnd()) {
+    if (!proc || !proc->isInteractive() || !terminal_view_->hwnd()) {
         return;
     }
 
-    const short cols = static_cast<short>(std::max(40, terminal_view_.visibleCols()));
-    const short rows = static_cast<short>(std::max(10, terminal_view_.visibleRows()));
+    const short cols = static_cast<short>(std::max(40, terminal_view_->visibleCols()));
+    const short rows = static_cast<short>(std::max(10, terminal_view_->visibleRows()));
     const auto requested = std::make_pair(cols, rows);
     auto it = terminal_last_requested_size_by_agent_.find(target_agent);
     if (it != terminal_last_requested_size_by_agent_.end() && it->second == requested) {
@@ -12252,8 +11997,12 @@ std::string AppWindow::buildLightweightSnapshotJson() {
         task_state["pending_resumes"] = wf_.pending_agent_resumes.size();
         snapshot["task_state"] = std::move(task_state);
         snapshot["pending_resumes"] = wf_.pending_agent_resumes.size();
-        snapshot["managed_terminal_by_agent"] =
-            buildManagedTerminalByAgent(buildManagedTerminalSnapshot(), agent_ids);
+        nlohmann::json managed_terminal_by_agent = buildManagedTerminalByAgentPayload(
+            agent_ids,
+            buildManagedTerminalSnapshot(),
+            [&](const std::string& agent_id) { return terminalControlSnapshotForAgent(agent_id); },
+            last_terminal_control_action_by_agent_);
+        snapshot["managed_terminal_by_agent"] = std::move(managed_terminal_by_agent);
         return snapshot.dump();
     }
 
@@ -12325,8 +12074,12 @@ std::string AppWindow::buildLightweightSnapshotJson() {
     snapshot["pending_resume_agents"] = std::move(pending_resume_agents);
     snapshot["agent_status_by_agent"] = std::move(statuses);
     snapshot["agent_status_reason_by_agent"] = std::move(reasons);
-    snapshot["managed_terminal_by_agent"] =
-        buildManagedTerminalByAgent(buildManagedTerminalSnapshot(), agent_ids);
+    nlohmann::json managed_terminal_by_agent = buildManagedTerminalByAgentPayload(
+        agent_ids,
+        buildManagedTerminalSnapshot(),
+        [&](const std::string& agent_id) { return terminalControlSnapshotForAgent(agent_id); },
+        last_terminal_control_action_by_agent_);
+    snapshot["managed_terminal_by_agent"] = std::move(managed_terminal_by_agent);
     snapshot["tree_agents"] = std::move(tree_agents);
     snapshot["tree_children_by_agent"] = std::move(tree_children_by_agent);
     snapshot["pending_resumes"] = wf_.pending_agent_resumes.size();
@@ -12567,7 +12320,7 @@ void AppWindow::sendTerminalForAutomation(const std::string& agent_id,
     if (console_wrapper_mode_) {
         nlohmann::json response;
         std::string error;
-        (void)sendCommandToConsoleRuntime(
+        const bool ok = sendCommandToConsoleRuntime(
             nlohmann::json{{"cmd", "send_terminal"},
                            {"agent_id", agent_id},
                            {"text", text}},
@@ -12575,11 +12328,20 @@ void AppWindow::sendTerminalForAutomation(const std::string& agent_id,
             response,
             error);
         console_force_ui_apply_ = true;
+        recordTerminalControlAction(agent_id,
+                                    "automation",
+                                    text,
+                                    ok ? (trimCopy(response.value("terminal_control_mode", std::string{})) ==
+                                                  "queued_turn"
+                                              ? "queued"
+                                              : "sent")
+                                       : "console_dispatch_failed");
         return;
     }
     markTerminalSelectionManual();
     selected_terminal_agent_id_ = agent_id;
     selected_agent_id_ = agent_id;
+    pending_terminal_action_actor_ = "automation";
     SetWindowTextW(terminal_input_, toWide(text).c_str());
     PostMessageW(terminal_send_, BM_CLICK, 0, 0);
 }

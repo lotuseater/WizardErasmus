@@ -3,6 +3,7 @@
 #include "platform_utils.h"
 #include "task_project_path.h"
 #include "team_prompt_builder.h"
+#include "team_workflow_controller.h"
 
 #include "resources.h"
 

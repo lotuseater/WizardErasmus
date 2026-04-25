@@ -1,6 +1,7 @@
 #include "app_window.h"
 
 #include "resources.h"
+#include "terminal_control.h"  // Phase D1: app_window.h fwd-decls TerminalControl.
 
 #include <algorithm>
 #include <functional>
@@ -168,8 +169,10 @@ void AppWindow::refreshContentZOrder() {
     raise(agent_tab_ctrl_);
     raise(terminal_meta_label_);
     raise(terminal_mode_combo_);
+    raise(terminal_preset_combo_);
+    raise(terminal_preset_send_);
     raise(terminal_trace_check_);
-    raise(terminal_view_.hwnd());
+    raise(terminal_view_->hwnd());
     raise(terminal_rich_);
     raise(terminal_hint_label_);
     raise(terminal_input_);
@@ -205,6 +208,9 @@ void AppWindow::invalidateCurrentTabControls() {
     if (current_tab_ == 1) {
         invalidateVisibleControl(agent_tab_ctrl_);
         invalidateVisibleControl(terminal_meta_label_);
+        invalidateVisibleControl(terminal_mode_combo_);
+        invalidateVisibleControl(terminal_preset_combo_);
+        invalidateVisibleControl(terminal_preset_send_);
         invalidateVisibleControl(terminal_trace_check_);
         invalidateVisibleControl(terminal_rich_);
         invalidateVisibleControl(terminal_input_);
@@ -306,15 +312,27 @@ void AppWindow::onSize(int w, int h) {
     int tcw = agent_rc.right - agent_rc.left;
     int tch = agent_rc.bottom - agent_rc.top;
     constexpr int terminal_mode_w = 110;
+    constexpr int terminal_preset_w = 188;
+    constexpr int terminal_preset_send_w = 100;
     constexpr int terminal_trace_w = 116;
-    const int terminal_meta_w = std::max(120, tcw - terminal_mode_w - terminal_trace_w - 16);
+    const int terminal_meta_w = std::max(
+        120,
+        tcw - terminal_mode_w - terminal_preset_w - terminal_preset_send_w - terminal_trace_w - 28);
     MoveWindow(terminal_meta_label_, tcx, tcy + 2, terminal_meta_w, terminal_header_h, FALSE);
     moveDropDownListCombo(terminal_mode_combo_, tcx + terminal_meta_w + 8, tcy, terminal_mode_w, 28);
+    moveDropDownListCombo(terminal_preset_combo_,
+        tcx + terminal_meta_w + terminal_mode_w + 16, tcy, terminal_preset_w, 28);
+    MoveWindow(terminal_preset_send_,
+        tcx + terminal_meta_w + terminal_mode_w + terminal_preset_w + 24,
+        tcy,
+        terminal_preset_send_w,
+        28,
+        FALSE);
     MoveWindow(terminal_trace_check_, tcx + tcw - terminal_trace_w, tcy + 4, terminal_trace_w, 22, FALSE);
 
     int terminal_body_y = tcy + terminal_header_h + 6;
     int terminal_body_h = std::max(50, tch - input_h - hint_h - terminal_header_h - 16);
-    MoveWindow(terminal_view_.hwnd(), tcx, terminal_body_y, tcw, terminal_body_h, FALSE);
+    MoveWindow(terminal_view_->hwnd(), tcx, terminal_body_y, tcw, terminal_body_h, FALSE);
     MoveWindow(terminal_rich_, tcx, terminal_body_y, tcw, terminal_body_h, FALSE);
     MoveWindow(terminal_hint_label_, tcx, tcy + tch - input_h - hint_h - 6, std::max(80, tcw - send_w - 6), hint_h, FALSE);
     MoveWindow(terminal_input_, tcx, tcy + tch - input_h, std::max(50, tcw - send_w - 4), input_h, FALSE);
@@ -405,9 +423,11 @@ void AppWindow::showTab(int index) {
     show(agent_tab_ctrl_, terminals);
     show(terminal_meta_label_, terminals);
     show(terminal_mode_combo_, terminals);
+    show(terminal_preset_combo_, terminals);
+    show(terminal_preset_send_, terminals);
     show(terminal_trace_check_, terminals &&
         terminal_mode_ != TerminalPresentationMode::Raw);
-    show(terminal_view_.hwnd(), terminals &&
+    show(terminal_view_->hwnd(), terminals &&
         terminal_mode_ != TerminalPresentationMode::Readable);
     show(terminal_rich_, terminals &&
         terminal_mode_ != TerminalPresentationMode::Raw);
@@ -456,7 +476,7 @@ void AppWindow::refreshTerminalPresentationVisibility() {
     bool transcript_fallback_available = false;
     if (terminals && !selected_terminal_agent_id_.empty()) {
         if (AgentProcess* proc = latestProcessForAgent(selected_terminal_agent_id_)) {
-            raw_terminal_available = proc->isInteractive();
+            raw_terminal_available = !proc->isDone();
         }
         transcript_fallback_available = !trimCopy(buildAgentTranscript(selected_terminal_agent_id_)).empty();
     }
@@ -467,9 +487,11 @@ void AppWindow::refreshTerminalPresentationVisibility() {
 
     showWindowIfNeeded(terminal_meta_label_, terminals);
     showWindowIfNeeded(terminal_mode_combo_, terminals);
+    showWindowIfNeeded(terminal_preset_combo_, terminals);
+    showWindowIfNeeded(terminal_preset_send_, terminals);
     showWindowIfNeeded(terminal_trace_check_, terminals &&
         (terminal_mode_ != TerminalPresentationMode::Raw || raw_mode_uses_transcript_fallback));
-    showWindowIfNeeded(terminal_view_.hwnd(), terminals &&
+    showWindowIfNeeded(terminal_view_->hwnd(), terminals &&
         terminal_mode_ != TerminalPresentationMode::Readable &&
         !raw_mode_uses_transcript_fallback);
     showWindowIfNeeded(terminal_rich_, terminals &&
@@ -575,6 +597,44 @@ void AppWindow::applyAgentSelection(const std::string& agent_id,
     requestConsoleSelectionSync(agent_id, true);
 }
 
+void AppWindow::applyAutomationAgentSelection(const std::string& agent_id,
+                                              bool switch_to_terminal) {
+    if (agent_id.empty()) {
+        return;
+    }
+
+    automation_terminal_render_cooldown_until_tick_ =
+        static_cast<unsigned long long>(GetTickCount64()) + 1500ULL;
+
+    markTerminalSelectionManual();
+    selected_agent_id_ = agent_id;
+    selected_terminal_agent_id_ = agent_id;
+    terminal_last_rendered_size_ = 0;
+    terminal_last_rendered_agent_id_.clear();
+    terminal_last_rendered_transcript_.clear();
+    terminal_last_rendered_meta_text_.clear();
+    terminal_last_rendered_truncated_ = false;
+
+    if (switch_to_terminal) {
+        if (current_tab_ != 1) {
+            deferred_automation_tab_index_ = 1;
+            if (!deferred_automation_tab_select_posted_) {
+                deferred_automation_tab_select_posted_ = true;
+                PostMessageW(hwnd_, kDeferredAutomationTabSelectMessage, 0, 0);
+            }
+        } else {
+            syncTerminalTabs();
+            updateTerminalSelection(true);
+        }
+    } else {
+        terminal_tabs_dirty_ = true;
+        queueTerminalSelectionRefresh(false);
+    }
+
+    requestConsoleSelectionSync(agent_id, switch_to_terminal);
+    queueTreeRefresh();
+}
+
 void AppWindow::updateTerminalSelection(bool defer_expensive_refresh) {
     if (!agent_tab_ctrl_) {
         return;
@@ -595,8 +655,8 @@ void AppWindow::updateTerminalSelection(bool defer_expensive_refresh) {
         }
     }
 
-    terminal_view_.setBuffer(proc ? &proc->terminal : nullptr);
-    terminal_view_.invalidate();
+    terminal_view_->setBuffer(proc ? &proc->terminal : nullptr);
+    terminal_view_->invalidate();
     setWindowTextIfChanged(terminal_meta_label_, buildTerminalMetaText(selected_terminal_agent_id_));
     if (defer_expensive_refresh && current_tab_ == 1) {
         const bool selected_agent_changed =
@@ -625,34 +685,43 @@ void AppWindow::updateTerminalSelection(bool defer_expensive_refresh) {
     refreshTerminalPresentationVisibility();
     EnableWindow(terminal_mode_combo_, !selected_terminal_agent_id_.empty());
     EnableWindow(terminal_trace_check_, !selected_terminal_agent_id_.empty());
+    const ManagedTerminalSnapshot control_snapshot = selectedTerminalControlSnapshot();
+    refreshTerminalPresetOptions();
+    EnableWindow(terminal_preset_combo_, control_snapshot.terminal_writable);
+    EnableWindow(terminal_preset_send_, control_snapshot.terminal_writable);
+    if (terminal_preset_send_) {
+        SetWindowTextW(terminal_preset_send_,
+                       managedTerminalPresetButtonLabel(control_snapshot).c_str());
+    }
     if (terminal_input_) {
-        const bool has_terminal_target = !selected_terminal_agent_id_.empty();
+        const bool has_terminal_target = control_snapshot.terminal_writable;
+        const std::wstring cue = managedTerminalComposerCue(control_snapshot);
         if ((IsWindowEnabled(terminal_input_) != FALSE) == false) {
             EnableWindow(terminal_input_, TRUE);
         }
         if (terminal_input_target_enabled_ != has_terminal_target) {
             SendMessageW(terminal_input_, EM_SETREADONLY, has_terminal_target ? FALSE : TRUE, 0);
-            SendMessageW(
-                terminal_input_,
-                EM_SETCUEBANNER,
-                TRUE,
-                reinterpret_cast<LPARAM>(
-                    has_terminal_target
-                        ? L"Send a note to the selected agent"
-                        : L"Select an agent to enable input"));
             terminal_input_target_enabled_ = has_terminal_target;
         }
+        SendMessageW(terminal_input_,
+                     EM_SETCUEBANNER,
+                     TRUE,
+                     reinterpret_cast<LPARAM>(cue.c_str()));
     }
-    EnableWindow(terminal_send_, !selected_terminal_agent_id_.empty());
+    EnableWindow(terminal_send_, control_snapshot.terminal_writable);
+    if (terminal_send_) {
+        SetWindowTextW(terminal_send_,
+                       managedTerminalSendButtonLabel(control_snapshot).c_str());
+    }
 
     requestConsoleSelectionSync(selected_terminal_agent_id_, true);
 
-    if (proc && proc->isInteractive() && terminal_view_.hwnd()) {
+    if (proc && proc->isInteractive() && terminal_view_->hwnd()) {
         if (defer_expensive_refresh || current_tab_ != 1) {
             queueTerminalSelectionRefresh(true);
         } else {
-            short cols = static_cast<short>(std::max(40, terminal_view_.visibleCols()));
-            short rows = static_cast<short>(std::max(10, terminal_view_.visibleRows()));
+            short cols = static_cast<short>(std::max(40, terminal_view_->visibleCols()));
+            short rows = static_cast<short>(std::max(10, terminal_view_->visibleRows()));
             const auto requested = std::make_pair(cols, rows);
             auto it = terminal_last_requested_size_by_agent_.find(selected_terminal_agent_id_);
             if (it == terminal_last_requested_size_by_agent_.end() || it->second != requested) {

@@ -1,4 +1,6 @@
 #include "app_window.h"
+#include "managed_terminal_semantics.h"
+#include "team_workflow_controller.h"
 
 #include "resources.h"
 
@@ -963,6 +965,17 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
     std::string status_reason = buildAgentStatusReason(agent_id);
     if (!trimCopy(status_reason).empty() && status_reason != "none") {
         meta += L"  |  reason: " + utf8ToWideLocal(ellipsizeUtf8(status_reason, 120));
+    }
+    const ManagedTerminalSnapshot managed = terminalControlSnapshotForAgent(agent_id);
+    const team_app::TerminalControlAction* action = nullptr;
+    if (const auto action_it = last_terminal_control_action_by_agent_.find(agent_id);
+        action_it != last_terminal_control_action_by_agent_.end()) {
+        action = &action_it->second;
+    }
+    if (const std::string managed_hint =
+            managedTerminalUiHint(managed, action);
+        !trimCopy(managed_hint).empty()) {
+        meta += L"  |  " + utf8ToWideLocal(ellipsizeUtf8(managed_hint, 140));
     }
     const auto completed_it = wf_.last_completed_response.find(agent_id);
     if (!latestProcessForAgent(agent_id) &&

@@ -24,10 +24,11 @@
 #include "session_restore_service.h"
 #include "document_model.h"
 #include "document_view.h"
-#include "terminal_control.h"
+#include "managed_terminal_semantics.h"
+#include "team_app_core_terminal.h"
+// Phase D1: terminal_control.h removed; TerminalControl held by unique_ptr.
 #include "team_shell_preview.h"
 #include "team_types.h"
-#include "team_workflow_controller.h"
 #include "team_workflow_delegate.h"
 #include "team_workflow_state.h"
 
@@ -42,10 +43,17 @@ using team_app::RecentRestoreEntry;
 using team_app::SessionPreview;
 using team_app::TokenMetrics;
 
+namespace team_app {
+class TeamWorkflowController;
+class TerminalControl;
+}
+
 class AppWindow : public team_app::WorkflowDelegate,
                   public team_app::EnvironmentService::Delegate,
                   public team_app::AutomationController::Delegate {
 public:
+    AppWindow();
+    ~AppWindow();  // Defined in app_window.cpp where TerminalControl is complete.
     static constexpr UINT kDeferredAutomationSelectMessage = WM_APP + 0x34;
     static constexpr UINT kDeferredAutomationTabSelectMessage = WM_APP + 0x35;
 
@@ -327,6 +335,13 @@ private:
     void setTerminalPresentationMode(TerminalPresentationMode mode);
     std::wstring buildReadableTerminalTranscript(const std::string& agent_id, bool show_low_signal) const;
     std::wstring buildTerminalMetaText(const std::string& agent_id) const;
+    WorkflowDelegate::ManagedTerminalSnapshot terminalControlSnapshotForAgent(
+        const std::string& agent_id) const;
+    void recordTerminalControlAction(const std::string& agent_id,
+                                     const std::string& actor,
+                                     const std::string& text,
+                                     const std::string& result);
+    WorkflowDelegate::ManagedTerminalSnapshot selectedTerminalControlSnapshot() const;
     std::string derivedVisibleStatus(const std::string& agent_id) const;
     std::string buildAgentStatusReason(const std::string& agent_id) const;
     std::string buildApprovalState(const std::string& agent_id) const;
@@ -345,6 +360,7 @@ private:
     void markRelevantSupervisorsDirty(const std::string& agent_id);
     std::vector<std::string> teamChatDirectiveTargetIds() const;
     void sendTerminalInputToSelectedAgent();
+    void sendTerminalPresetToSelectedAgent();
     std::string nextTag(const std::string& prefix);
     std::string resolveAgentIdForProcess(const std::string& process_id) const;
     AgentProcess* latestProcessForAgent(const std::string& agent_id) const;
@@ -375,6 +391,9 @@ private:
     void markRuntimeSessionCompletionHandled(const std::string& process_id);
     bool hasPendingResume(const std::string& agent_id) const;
     std::string buildAgentAttentionSummary(const std::string& agent_id) const;
+    void refreshTerminalPresetOptions();
+    [[nodiscard]] std::string selectedTerminalPresetCommand() const;
+    [[nodiscard]] bool selectedTerminalSessionWritable() const;
     std::vector<std::string> directChildAgentIds(const std::string& parent_id) const;
     std::vector<std::string> leaderExecutionWorkerIds() const;
     std::vector<std::string> executionSupervisorIds() const;
@@ -549,6 +568,8 @@ private:
     HWND terminal_meta_label_ = nullptr;
     HWND terminal_mode_combo_ = nullptr;
     HWND terminal_trace_check_ = nullptr;
+    HWND terminal_preset_combo_ = nullptr;
+    HWND terminal_preset_send_ = nullptr;
     HWND terminal_hint_label_ = nullptr;
     HWND terminal_rich_ = nullptr;
     HWND terminal_input_ = nullptr;
@@ -565,7 +586,9 @@ private:
     team_app::DocumentView chat_view_;
     team_app::DocumentView readable_terminal_view_;
     team_app::DocumentView summary_view_;
-    team_app::TerminalControl terminal_view_;
+    // Phase D1 pImpl: held by unique_ptr so app_window.h does not need
+    // terminal_control.h. Initialized in the AppWindow ctor body in app_window.cpp.
+    std::unique_ptr<team_app::TerminalControl> terminal_view_;
     team_app::DocumentModel chat_document_;
     team_app::DocumentModel terminal_placeholder_document_;
     team_app::DocumentModel summary_document_;
@@ -616,7 +639,8 @@ private:
 
     // ── Workflow state (platform-neutral) ────────────────────────
     team_app::TeamWorkflowState wf_;
-    team_app::TeamWorkflowController ctrl_{wf_};
+    std::shared_ptr<team_app::TeamWorkflowController> ctrl_storage_;
+    team_app::TeamWorkflowController& ctrl_;
 
     // ── Win32-specific state ─────────────────────────────────────
     std::map<std::string, LaunchProfile> agent_overrides_;
@@ -696,6 +720,7 @@ private:
     std::optional<bool> automation_trust_decision_;
     unsigned long long restore_request_generation_ = 0;
     bool terminal_input_target_enabled_ = false;
+    std::string pending_terminal_action_actor_ = "operator";
     bool tree_refresh_dirty_ = false;
     bool terminal_tabs_dirty_ = false;
     bool terminal_selection_dirty_ = false;
@@ -748,6 +773,7 @@ private:
         int filtered_hidden_lines = 0;
     };
     std::map<std::string, TerminalReadableCache> terminal_readable_cache_;
+    std::map<std::string, team_app::TerminalControlAction> last_terminal_control_action_by_agent_;
     std::map<std::string, std::pair<short, short>> terminal_last_requested_size_by_agent_;
     std::deque<std::string> tree_item_agent_ids_;
     std::map<std::string, std::string> runtime_dispatch_failure_details_;
