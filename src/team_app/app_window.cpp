@@ -2,7 +2,9 @@
 #include "app_window_followup_internal.h"
 #include "app_window_restore_internal.h"
 #include "terminal_control.h"  // Phase D1: needed here since app_window.h fwd-decls TerminalControl.
-#include "document_view.h"     // Phase D2: needed since app_window.h fwd-decls DocumentView.
+#include "document_view.h"        // Phase D2: needed since app_window.h fwd-decls DocumentView.
+#include "team_workflow_state.h"  // Phase D3: needed since app_window.h fwd-decls TeamWorkflowState.
+#include "runtime_api.h"          // Phase F2: needed since app_window.h fwd-decls runtime::Host.
 #include "console_wrapper_cleanup.h"
 #include "console_snapshot_merge.h"
 #include "launch_profile_utils.h"

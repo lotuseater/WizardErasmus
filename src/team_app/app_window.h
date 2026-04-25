@@ -20,7 +20,7 @@
 #include "agent_process.h"
 #include "automation_controller.h"
 #include "environment_service.h"
-#include "runtime_api.h"
+// Phase F2: runtime_api.h removed; runtime::Host held by unique_ptr below.
 #include "session_restore_service.h"
 // Phase D2: document_view.h removed; the 3 chat/summary/readable_terminal
 // DocumentView members are unique_ptr'd. document_model.h stays — two
@@ -50,6 +50,7 @@ class TeamWorkflowController;
 class TerminalControl;
 class DocumentView;
 struct TeamWorkflowState;
+namespace runtime { class Host; }
 }
 
 class AppWindow : public team_app::WorkflowDelegate,
