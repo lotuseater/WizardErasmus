@@ -4,11 +4,15 @@
 #include "environment_service.h"
 #include "launch_profile.h"
 #include "managed_terminal_semantics.h"
-#include "runtime_api.h"
+// Phase G2: runtime_api.h removed; runtime::Host held only by unique_ptr below.
+// Phase G2: team_app_core_terminal.h removed; helpers used only from .cpp.
 #include "session_restore_service.h"
-#include "team_app_core_terminal.h"
 #include "team_shell_preview.h"
 #include "team_workflow_delegate.h"
+
+namespace team_app {
+namespace runtime { class Host; }
+}
 
 #include <atomic>
 #include <filesystem>

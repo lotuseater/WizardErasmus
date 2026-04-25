@@ -1,6 +1,8 @@
 #include "console_shell.h"
 
 #include "app_window_followup_internal.h"
+#include "runtime_api.h"             // Phase G2: console_shell.h fwd-decls runtime::Host.
+#include "team_app_core_terminal.h"  // Phase G2: console_shell.h dropped this; keep here.
 #include "console_wrapper_cleanup.h"
 #include "launch_profile_utils.h"
 #include "local_environment_note.h"
