@@ -2,6 +2,7 @@
 
 #include "resources.h"
 #include "terminal_control.h"  // Phase D1: app_window.h fwd-decls TerminalControl.
+#include "document_view.h"     // Phase D2: app_window.h fwd-decls DocumentView.
 
 #include <algorithm>
 #include <functional>
@@ -670,13 +671,13 @@ void AppWindow::updateTerminalSelection(bool defer_expensive_refresh) {
             if (const TreeAgent* agent = findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_)) {
                 label = agent->label;
             }
-            terminal_placeholder_document_.clear();
-            terminal_placeholder_document_.appendLine(L"READABLE TERMINAL VIEW", kAccent, true);
-            terminal_placeholder_document_.appendLine(
+            terminal_placeholder_document_->clear();
+            terminal_placeholder_document_->appendLine(L"READABLE TERMINAL VIEW", kAccent, true);
+            terminal_placeholder_document_->appendLine(
                 L"Loading " + label + L" terminal timeline...",
                 kDimText,
                 false);
-            readable_terminal_view_.setModel(&terminal_placeholder_document_);
+            readable_terminal_view_->setModel(terminal_placeholder_document_.get());
         }
         queueTerminalSelectionRefresh(true);
     } else if (current_tab_ == 1) {

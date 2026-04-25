@@ -22,8 +22,10 @@
 #include "environment_service.h"
 #include "runtime_api.h"
 #include "session_restore_service.h"
+// Phase D2: document_view.h removed; the 3 chat/summary/readable_terminal
+// DocumentView members are unique_ptr'd. document_model.h stays — two
+// nested struct fields below still hold DocumentModel by value.
 #include "document_model.h"
-#include "document_view.h"
 #include "managed_terminal_semantics.h"
 #include "team_app_core_terminal.h"
 // Phase D1: terminal_control.h removed; TerminalControl held by unique_ptr.
@@ -46,6 +48,7 @@ using team_app::TokenMetrics;
 namespace team_app {
 class TeamWorkflowController;
 class TerminalControl;
+class DocumentView;
 }
 
 class AppWindow : public team_app::WorkflowDelegate,
@@ -583,15 +586,16 @@ private:
     HWND status_divider_2_ = nullptr;
     HWND status_top_glow_ = nullptr;
 
-    team_app::DocumentView chat_view_;
-    team_app::DocumentView readable_terminal_view_;
-    team_app::DocumentView summary_view_;
-    // Phase D1 pImpl: held by unique_ptr so app_window.h does not need
-    // terminal_control.h. Initialized in the AppWindow ctor body in app_window.cpp.
+    // Phase D1+D2 pImpl: held by unique_ptr so app_window.h does not need
+    // terminal_control.h or document_view.h. document_model.h still pulled
+    // in (above) because nested filtered/trace_document members hold by value.
+    std::unique_ptr<team_app::DocumentView> chat_view_;
+    std::unique_ptr<team_app::DocumentView> readable_terminal_view_;
+    std::unique_ptr<team_app::DocumentView> summary_view_;
     std::unique_ptr<team_app::TerminalControl> terminal_view_;
-    team_app::DocumentModel chat_document_;
-    team_app::DocumentModel terminal_placeholder_document_;
-    team_app::DocumentModel summary_document_;
+    std::unique_ptr<team_app::DocumentModel> chat_document_;
+    std::unique_ptr<team_app::DocumentModel> terminal_placeholder_document_;
+    std::unique_ptr<team_app::DocumentModel> summary_document_;
     HICON app_icon_small_ = nullptr;
     HICON app_icon_large_ = nullptr;
 

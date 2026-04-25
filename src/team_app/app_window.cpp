@@ -2,6 +2,7 @@
 #include "app_window_followup_internal.h"
 #include "app_window_restore_internal.h"
 #include "terminal_control.h"  // Phase D1: needed here since app_window.h fwd-decls TerminalControl.
+#include "document_view.h"     // Phase D2: needed since app_window.h fwd-decls DocumentView.
 #include "console_wrapper_cleanup.h"
 #include "console_snapshot_merge.h"
 #include "launch_profile_utils.h"
@@ -4068,10 +4069,10 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     ti.pszText = const_cast<wchar_t*>(L"Summary");
     TabCtrl_InsertItem(tab_ctrl_, 2, &ti);
 
-    chat_display_ = chat_view_.create(parent, hInst, IDC_CHAT_DISPLAY);
-    chat_view_.setUiFont(font_mono_);
-    chat_view_.setBoldFont(font_mono_bold_);
-    chat_view_.setModel(&chat_document_);
+    chat_display_ = chat_view_->create(parent, hInst, IDC_CHAT_DISPLAY);
+    chat_view_->setUiFont(font_mono_);
+    chat_view_->setBoldFont(font_mono_bold_);
+    chat_view_->setModel(chat_document_.get());
 
     chat_hint_label_ = CreateWindowExW(0, L"STATIC", L"Message  Enter sends. Shift+Enter adds a newline. Up/Down recalls history.",
         WS_CHILD | WS_VISIBLE,
@@ -4142,9 +4143,9 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
         sendRuntimeInput(selected_terminal_agent_id_, text, false);
     });
 
-    terminal_rich_ = readable_terminal_view_.create(parent, hInst, IDC_TERMINAL_RICH);
-    readable_terminal_view_.setUiFont(font_mono_);
-    readable_terminal_view_.setBoldFont(font_mono_bold_);
+    terminal_rich_ = readable_terminal_view_->create(parent, hInst, IDC_TERMINAL_RICH);
+    readable_terminal_view_->setUiFont(font_mono_);
+    readable_terminal_view_->setBoldFont(font_mono_bold_);
 
     terminal_hint_label_ = CreateWindowExW(0, L"STATIC", L"Selected Agent Input  Enter sends. Shift+Enter adds a newline.",
         WS_CHILD | WS_VISIBLE,
@@ -4166,10 +4167,10 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     SendMessageW(terminal_send_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
     refreshTerminalPresetOptions();
 
-    summary_text_ = summary_view_.create(parent, hInst, IDC_SUMMARY_TEXT);
-    summary_view_.setUiFont(font_mono_);
-    summary_view_.setBoldFont(font_mono_bold_);
-    summary_view_.setModel(&summary_document_);
+    summary_text_ = summary_view_->create(parent, hInst, IDC_SUMMARY_TEXT);
+    summary_view_->setUiFont(font_mono_);
+    summary_view_->setBoldFont(font_mono_bold_);
+    summary_view_->setModel(summary_document_.get());
 
     orig_chat_proc_ = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(chat_input_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(chatSubclass)));
@@ -10188,13 +10189,13 @@ std::string AppWindow::automationControlText(const std::string& control, std::st
         return {};
     }
     if (hwnd == chat_display_) {
-        return toUtf8(chat_document_.plainText());
+        return toUtf8(chat_document_->plainText());
     }
     if (hwnd == terminal_rich_) {
         return readableTerminalTextForSelectedAgent();
     }
     if (hwnd == summary_text_) {
-        return toUtf8(summary_document_.plainText());
+        return toUtf8(summary_document_->plainText());
     }
     if (hwnd == terminal_view_->hwnd()) {
         if (console_wrapper_mode_) {
@@ -10280,21 +10281,21 @@ nlohmann::json AppWindow::automationViewMetrics(const std::string& control, std:
     }
 
     if (hwnd == chat_display_) {
-        auto view_metrics = chat_view_.metrics();
+        auto view_metrics = chat_view_->metrics();
         metrics["first_visible_line"] = view_metrics.first_visible_line;
         metrics["total_lines"] = view_metrics.total_lines;
         metrics["pinned_to_bottom"] = view_metrics.pinned_to_bottom;
         return metrics;
     }
     if (hwnd == terminal_rich_) {
-        auto view_metrics = readable_terminal_view_.metrics();
+        auto view_metrics = readable_terminal_view_->metrics();
         metrics["first_visible_line"] = view_metrics.first_visible_line;
         metrics["total_lines"] = view_metrics.total_lines;
         metrics["pinned_to_bottom"] = view_metrics.pinned_to_bottom;
         return metrics;
     }
     if (hwnd == summary_text_) {
-        auto view_metrics = summary_view_.metrics();
+        auto view_metrics = summary_view_->metrics();
         metrics["first_visible_line"] = view_metrics.first_visible_line;
         metrics["total_lines"] = view_metrics.total_lines;
         metrics["pinned_to_bottom"] = view_metrics.pinned_to_bottom;

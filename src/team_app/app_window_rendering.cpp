@@ -3,6 +3,7 @@
 #include "team_workflow_controller.h"
 
 #include "resources.h"
+#include "document_view.h"  // Phase D2: app_window.h fwd-decls DocumentView.
 
 #include <algorithm>
 #include <cctype>
@@ -542,27 +543,27 @@ std::string providerNameForAgent(std::string_view agent_id, const LaunchProfile&
 }  // namespace
 
 void AppWindow::renderChatLine(const ChatLine& line) {
-    if (chat_document_.lineCount() > 0) {
-        chat_document_.appendBlankLine();
+    if (chat_document_->lineCount() > 0) {
+        chat_document_->appendBlankLine();
     }
     std::wstring sender = toUpperCopy(line.sender);
-    chat_document_.appendLine(L"[" + sender + L"]", line.color, true);
-    appendStructuredDocument(chat_document_, line.text, line.color, false, true);
+    chat_document_->appendLine(L"[" + sender + L"]", line.color, true);
+    appendStructuredDocument(*chat_document_, line.text, line.color, false, true);
 }
 
 void AppWindow::reloadChatDisplay() {
     unsigned long long start_tick = GetTickCount64();
-    chat_document_.clear();
+    chat_document_->clear();
     {
         std::lock_guard lock(chat_mutex_);
         for (const auto& line : wf_.chat_lines) {
             renderChatLine(line);
         }
     }
-    chat_view_.setModel(&chat_document_);
-    chat_view_.scrollToBottom();
+    chat_view_->setModel(chat_document_.get());
+    chat_view_->scrollToBottom();
     appendUiTraceTiming("chat_update", GetTickCount64() - start_tick,
-        "lines=" + std::to_string(chat_document_.lineCount()));
+        "lines=" + std::to_string(chat_document_->lineCount()));
 }
 
 std::filesystem::path AppWindow::teamPlanPath() const {
@@ -767,31 +768,31 @@ void AppWindow::refreshTeamPlanFile() {
 void AppWindow::renderSummaryView() {
     unsigned long long start_tick = GetTickCount64();
     const SessionPreview preview = buildSharedSessionPreview();
-    summary_document_.clear();
-    summary_document_.appendLine(L"SUMMARY", kAccent, true);
+    summary_document_->clear();
+    summary_document_->appendLine(L"SUMMARY", kAccent, true);
     if (!trimCopy(preview.summary_detail).empty()) {
-        summary_document_.appendLine(toWide(preview.summary_detail), kDimText, false);
-        summary_document_.appendBlankLine();
+        summary_document_->appendLine(toWide(preview.summary_detail), kDimText, false);
+        summary_document_->appendBlankLine();
     }
     if (trimCopy(preview.summary).empty()) {
-        summary_document_.appendLine(L"Waiting for the current team run to finish.", kDimText, false);
+        summary_document_->appendLine(L"Waiting for the current team run to finish.", kDimText, false);
     } else {
-        appendStructuredDocument(summary_document_, toWide(preview.summary), kTextColor, false, true);
+        appendStructuredDocument(*summary_document_, toWide(preview.summary), kTextColor, false, true);
     }
 
-    summary_view_.setModel(&summary_document_);
-    summary_view_.scrollToTop();
+    summary_view_->setModel(summary_document_.get());
+    summary_view_->scrollToTop();
     summary_dirty_ = false;
     appendUiTraceTiming("summary_update", GetTickCount64() - start_tick,
-        "lines=" + std::to_string(summary_document_.lineCount()));
+        "lines=" + std::to_string(summary_document_->lineCount()));
 }
 
 void AppWindow::setSummaryPlaceholderText(const std::wstring& detail) {
-    summary_document_.clear();
-    summary_document_.appendLine(L"SUMMARY", kAccent, true);
-    summary_document_.appendLine(detail, kDimText, false);
-    summary_view_.setModel(&summary_document_);
-    summary_view_.scrollToTop();
+    summary_document_->clear();
+    summary_document_->appendLine(L"SUMMARY", kAccent, true);
+    summary_document_->appendLine(detail, kDimText, false);
+    summary_view_->setModel(summary_document_.get());
+    summary_view_->scrollToTop();
 }
 
 bool AppWindow::areAllTreeAgentsSettled() const {
@@ -799,7 +800,7 @@ bool AppWindow::areAllTreeAgentsSettled() const {
 }
 
 bool AppWindow::summaryNeedsRefresh() const {
-    std::wstring text = trimCopy(summary_document_.plainText());
+    std::wstring text = trimCopy(summary_document_->plainText());
     if (text.empty()) {
         return true;
     }
@@ -1177,11 +1178,11 @@ void AppWindow::updateReadableTerminalCache(const std::string& agent_id) {
 
 const team_app::DocumentModel* AppWindow::selectedReadableTerminalDocument() const {
     if (selected_terminal_agent_id_.empty()) {
-        return &terminal_placeholder_document_;
+        return terminal_placeholder_document_.get();
     }
     auto it = terminal_readable_cache_.find(selected_terminal_agent_id_);
     if (it == terminal_readable_cache_.end()) {
-        return &terminal_placeholder_document_;
+        return terminal_placeholder_document_.get();
     }
     return terminal_show_low_signal_ ? &it->second.trace_document : &it->second.filtered_document;
 }
@@ -1199,16 +1200,16 @@ std::string AppWindow::readableTerminalTextForSelectedAgent() const {
 }
 
 void AppWindow::refreshSelectedReadableTerminalView() {
-    readable_terminal_view_.setModel(selectedReadableTerminalDocument());
+    readable_terminal_view_->setModel(selectedReadableTerminalDocument());
 }
 
 void AppWindow::renderSelectedTerminalReadable() {
     if (selected_terminal_agent_id_.empty()) {
-        terminal_placeholder_document_.clear();
-        terminal_placeholder_document_.appendLine(L"READABLE TERMINAL VIEW", kAccent, true);
-        terminal_placeholder_document_.appendLine(L"Select an agent to see the readable terminal timeline.", kDimText, false);
-        readable_terminal_view_.setModel(&terminal_placeholder_document_);
-        readable_terminal_view_.scrollToBottom();
+        terminal_placeholder_document_->clear();
+        terminal_placeholder_document_->appendLine(L"READABLE TERMINAL VIEW", kAccent, true);
+        terminal_placeholder_document_->appendLine(L"Select an agent to see the readable terminal timeline.", kDimText, false);
+        readable_terminal_view_->setModel(terminal_placeholder_document_.get());
+        readable_terminal_view_->scrollToBottom();
         terminal_last_rendered_size_ = 0;
         terminal_last_rendered_agent_id_.clear();
         terminal_last_rendered_transcript_.clear();
@@ -1224,7 +1225,7 @@ void AppWindow::renderSelectedTerminalReadable() {
     updateReadableTerminalCache(selected_terminal_agent_id_);
     refreshSelectedReadableTerminalView();
     if (agent_changed) {
-        readable_terminal_view_.scrollToBottom();
+        readable_terminal_view_->scrollToBottom();
     }
 
     const auto cache_it = terminal_readable_cache_.find(selected_terminal_agent_id_);
@@ -1252,7 +1253,7 @@ void AppWindow::addChatLine(const std::wstring& sender, const std::wstring& text
         line = wf_.chat_lines.back();
     }
     renderChatLine(line);
-    chat_view_.setModel(&chat_document_);
+    chat_view_->setModel(chat_document_.get());
     markSummaryDirty();
     refreshTeamPlanFile();
 }
