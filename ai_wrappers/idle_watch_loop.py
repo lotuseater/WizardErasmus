@@ -70,10 +70,10 @@ PLAN_FIRST_PASS_OVERRIDE: str = (
 # clamp the loop period below that so the watchdog never races us.
 TEAM_APP_MAX_PERIOD: float = 90.0
 
-# Whenever we fire a silence-nudge we first try to switch Codex into plan
-# mode so the nudge ("go on", by default) produces a plan rather than
-# plunging straight into code.  Empty string disables the switch.
-DEFAULT_PLAN_MODE_PREFIX: str = "/plan"
+# Silence nudges should continue the active work. Plan mode remains available
+# through --plan-mode-prefix, but it is opt-in so loops do not trap resumed
+# implementation sessions in read-only Plan mode.
+DEFAULT_PLAN_MODE_PREFIX: str = ""
 DEFAULT_PROMPT_CLEAR_KEYS: str = ""
 DEFAULT_PERMISSIONS_BOOTSTRAP: str = "/permissions"
 DEFAULT_LAUNCH_COMMAND: str = "codex"
@@ -1402,8 +1402,8 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
                         "2/5/10/30 s manual matrix).")
     p.add_argument("--plan-mode-prefix", type=str, default=DEFAULT_PLAN_MODE_PREFIX,
                    help="Slash-command typed before each silence nudge to "
-                        "switch Codex into plan mode (default '/plan'). "
-                        "Pass an empty string to disable.")
+                        "switch Codex into plan mode. Empty by default; "
+                        "pass '/plan' to opt in.")
     p.add_argument("--prompt-clear-keys", type=str, default=DEFAULT_PROMPT_CLEAR_KEYS,
                    help=f"Keys pressed before loop-typed prompt text to clear "
                         f"stale input (default {DEFAULT_PROMPT_CLEAR_KEYS!r}). "

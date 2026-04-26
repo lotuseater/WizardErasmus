@@ -291,6 +291,8 @@ kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
 kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
 user32.VkKeyScanW.argtypes = [ctypes.wintypes.WCHAR]
 user32.VkKeyScanW.restype = ctypes.c_short
+user32.MapVirtualKeyW.argtypes = [ctypes.wintypes.UINT, ctypes.wintypes.UINT]
+user32.MapVirtualKeyW.restype = ctypes.wintypes.UINT
 
 
 def _virtual_screen():
@@ -1989,7 +1991,7 @@ def _make_console_key_event(*, key_down, vk=0, char="", control_state=0):
     record.Event.KeyEvent.bKeyDown = 1 if key_down else 0
     record.Event.KeyEvent.wRepeatCount = 1
     record.Event.KeyEvent.wVirtualKeyCode = int(vk)
-    record.Event.KeyEvent.wVirtualScanCode = 0
+    record.Event.KeyEvent.wVirtualScanCode = int(user32.MapVirtualKeyW(int(vk), 0)) if vk else 0
     record.Event.KeyEvent.uChar.UnicodeChar = char or "\x00"
     record.Event.KeyEvent.dwControlKeyState = int(control_state)
     return record
@@ -2012,6 +2014,7 @@ def _console_records_for_keys(keys):
                 records.append(_make_console_key_event(key_down=True, char=ch, control_state=control_state))
                 records.append(_make_console_key_event(key_down=False, char=ch, control_state=control_state))
         for modifier in reversed(modifiers):
+            control_state &= ~_modifier_state_for_vk(modifier)
             records.append(_make_console_key_event(key_down=False, vk=modifier, control_state=control_state))
     return records
 
@@ -2040,6 +2043,7 @@ def _console_records_for_text(text):
         records.append(_make_console_key_event(key_down=True, vk=vk, char=ch, control_state=control_state))
         records.append(_make_console_key_event(key_down=False, vk=vk, char=ch, control_state=control_state))
         for modifier in reversed(modifiers):
+            control_state &= ~_modifier_state_for_vk(modifier)
             records.append(_make_console_key_event(key_down=False, vk=modifier, control_state=control_state))
     return records
 

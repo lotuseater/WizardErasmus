@@ -234,7 +234,7 @@ def test_build_dab_press_keys_never_focuses_when_background_does_not_change(monk
     assert calls == [("post_keys", "{DOWN}")]
 
 
-def test_build_dab_press_keys_uses_terminal_sequence_for_shift_tab(monkeypatch, tmp_path):
+def test_build_dab_press_keys_uses_console_key_events_for_shift_tab(monkeypatch, tmp_path):
     monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
     session = managed_terminal.create_session(
         provider="codex",
@@ -248,13 +248,12 @@ def test_build_dab_press_keys_uses_terminal_sequence_for_shift_tab(monkeypatch, 
     managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
     calls: list[tuple[str, str]] = []
 
-    monkeypatch.setattr(dab_bridge, "dab_console_text", lambda pid, text: calls.append(("console_text", text)) or {"status": "ok"})
     monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: calls.append(("console_keys", keys)) or {"status": "ok"})
 
     press = dab_bridge.build_dab_press_keys(99, session_id=str(session["session_id"]))
     press("shift+{TAB}")
 
-    assert calls == [("console_text", "\x1b[Z")]
+    assert calls == [("console_keys", "shift+{TAB}")]
 
 
 def test_build_dab_injector_can_refuse_focus_fallback(monkeypatch):
