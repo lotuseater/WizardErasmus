@@ -1053,15 +1053,15 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
         captured["regex"] = regex
         return {"status": "ok", "hwnd": 4242}
 
-    monkeypatch.setattr(
-        iwl,
-        "_build_dab_triple",
-        lambda window_regex, hwnd=None, session_id=None, allow_focus_fallback=False: (
+    def fake_build_dab_triple(window_regex, hwnd=None, session_id=None, allow_focus_fallback=False):
+        captured["bootstrap_allow_focus_fallback"] = allow_focus_fallback
+        return (
             lambda: "terminal",
             lambda text: captured.setdefault("bootstrap_injections", []).append(text),
             lambda keys: captured.setdefault("bootstrap_keys", []).append(keys),
-        ),
-    )
+        )
+
+    monkeypatch.setattr(iwl, "_build_dab_triple", fake_build_dab_triple)
 
     rc = run_wrapper_loop(
         ["--period", "60"],
@@ -1086,6 +1086,7 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
     ]
     assert captured["regex"].startswith("^")
     assert captured["bootstrap_called"] is True
+    assert captured["bootstrap_allow_focus_fallback"] is True
     assert created_sessions[0]["provider"] == "codex"
     assert ("sess-1", {"hwnd": 4242, "window_title": created_sessions[0]["window_title"], "state": "attached"}) in captured["session_updates"]
 

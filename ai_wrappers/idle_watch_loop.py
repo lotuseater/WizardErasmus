@@ -1248,6 +1248,7 @@ def run_wrapper_loop(
         None,
         hwnd,
         session_id=str(session["session_id"]),
+        allow_focus_fallback=True,
     )
     if wait_for_codex_session_ready(
         bootstrap_observer,
