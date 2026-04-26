@@ -18,7 +18,7 @@
 
 #### component_2 (score 21, loc 1153)
 
-- symbols (14): maxPlanReviewRounds, handleCompletedPrompt, hasPendingResume, teamChatDirectiveTargetIds, superviseeIds, markSupervisorDirty, spawnWorkers, setPhase, updateAgentStatus, markRelevantSupervisorsDirty, directChildAgentIds, leaderExecutionWorkerIds, ... +2
+- symbols (14): maxPlanReviewRounds, handleCompletedPrompt, hasPendingResume, spawnWorkers, updateAgentStatus, setPhase, superviseeIds, markRelevantSupervisorsDirty, teamChatDirectiveTargetIds, markSupervisorDirty, leaderExecutionWorkerIds, directChildAgentIds, ... +2
 - helper fan-in (8): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, looksLikeOperationalInProgressReply
 - internal cross-calls (8): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, looksLikeOperationalInProgressReply
 - external call names: 117
@@ -59,7 +59,7 @@
 ## src\team_app\app_window.cpp
 
 - language: `cpp`
-- symbols: 265 (129 methods, 136 helpers/functions)
+- symbols: 264 (128 methods, 136 helpers/functions)
 
 ### Ranked Candidates
 
@@ -130,8 +130,8 @@
 
 - symbols (1): automationInvoke
 - helper fan-in (2): jsonStringField, parseAutomationInvokeAction
-- internal cross-calls (13): appendUiTraceTiming, automationSelectTreeAgent, closeInstanceForAutomation, interruptActiveAgentRun, jsonStringField, parseAutomationInvokeAction, recoverCompletedOperationalWorkersFromArtifacts, requestResumePendingAgentPrompts, restoreSessionForAutomation, scheduleRebuildAllInstances, scheduleSelfRebuild, submitFollowUpForAutomation, submitInitialPromptForAutomation
-- external call names: 20
+- internal cross-calls (12): appendUiTraceTiming, automationSelectTreeAgent, closeInstanceForAutomation, interruptActiveAgentRun, jsonStringField, parseAutomationInvokeAction, requestResumePendingAgentPrompts, restoreSessionForAutomation, scheduleRebuildAllInstances, scheduleSelfRebuild, submitFollowUpForAutomation, submitInitialPromptForAutomation
+- external call names: 21
 - Win32 call count: 1
 - blockers: none
 
@@ -153,33 +153,33 @@
 - Win32 call count: 3
 - blockers: none
 
-#### component_2 (score 0, loc 4409)
+#### component_2 (score 0, loc 4261)
 
-- symbols (100): setStatusText, applyConsoleSnapshot, onGoClicked, queueTeamCreation, pollConsoleRuntime, refreshSessionTitleUi, teamRunModeFromComboIndex, queueTerminalSelectionRefresh, toWide, comboIndexForTeamRunMode, flushPendingConsoleUiState, resetTerminalSelectionTracking, ... +88
-- helper fan-in (49): appendTreeChildrenByAgent, buildTreeAgentFromSnapshotMaps, chatLineFromAutomationJson, compactSessionIdDisplayWide, controlText, defaultSessionTitleLabel, defaultWindowCaption, deriveSessionTitle, describeCurrentException, detectProjectPath, displayNameForAgentId, effectiveInstanceId, ellipsizeWide, ensureSelfInstanceInList, envUnsignedLongLongOrDefault, extractCommandOptionInt, extractCommandOptionValue, extractWorkOnlyInPath, findTreeItemById, isExecPreset
-- internal cross-calls (49): appendTreeChildrenByAgent, buildTreeAgentFromSnapshotMaps, chatLineFromAutomationJson, compactSessionIdDisplayWide, controlText, defaultSessionTitleLabel, defaultWindowCaption, deriveSessionTitle, describeCurrentException, detectProjectPath, displayNameForAgentId, effectiveInstanceId, ellipsizeWide, ensureSelfInstanceInList, envUnsignedLongLongOrDefault, extractCommandOptionInt, extractCommandOptionValue, extractWorkOnlyInPath, findTreeItemById, isExecPreset
-- external call names: 233
+- symbols (97): setStatusText, pollConsoleRuntime, queueTeamCreation, applyConsoleSnapshot, onGoClicked, startConsoleInspectRequest, pollConsoleSelectionSync, applyConsoleInspectPayload, appendRunLogEvent, processStartupAutomationRequests, toWide, submitInitialPromptForAutomation, ... +85
+- helper fan-in (45): appendTreeChildrenByAgent, buildTreeAgentFromSnapshotMaps, chatLineFromAutomationJson, compactSessionIdDisplayWide, controlText, defaultSessionTitleLabel, defaultWindowCaption, deriveSessionTitle, describeCurrentException, detectProjectPath, displayNameForAgentId, effectiveInstanceId, ellipsizeWide, ensureSelfInstanceInList, envUnsignedLongLongOrDefault, findTreeItemById, isExecPreset, jsonArrayValueOr, jsonBoolValueOr, jsonObjectValueOr
+- internal cross-calls (45): appendTreeChildrenByAgent, buildTreeAgentFromSnapshotMaps, chatLineFromAutomationJson, compactSessionIdDisplayWide, controlText, defaultSessionTitleLabel, defaultWindowCaption, deriveSessionTitle, describeCurrentException, detectProjectPath, displayNameForAgentId, effectiveInstanceId, ellipsizeWide, ensureSelfInstanceInList, envUnsignedLongLongOrDefault, findTreeItemById, isExecPreset, jsonArrayValueOr, jsonBoolValueOr, jsonObjectValueOr
+- external call names: 212
 - Win32 call count: 41
 - blockers: large helper fan-in; prefer header promotion plus atomic duplicate cleanup
 
-#### misc (score 0, loc 2928)
+#### misc (score 0, loc 2809)
 
-- symbols (105): AppWindow, setStatusText, refreshSessionTitleUi, abandonProjectScanThread, startProjectScan, isResumeCommand, cliPresetLabel, codexStartupPauseDetail, codexStartupPauseMessage, preserveCodexPromptForRetry, recoverCompletedOperationalWorkersFromArtifacts, agentHasActiveOrPendingTurn, ... +93
-- helper fan-in (31): appendStartupTraceLine, compactSessionIdDisplayWide, controlText, defaultSessionTitleLabel, defaultWindowCaption, describeCurrentException, effectiveInstanceId, ellipsizeWide, ensureSelfInstanceInList, envUnsignedLongLongOrDefault, extractCommandOptionInt, extractCommandOptionValue, extractWorkOnlyInPath, findTreeItemById, isExecPreset, jsonObjectValueOr, jsonStringField, jsonStringValueOr, launchProfileToJson, meaningfulOutputSize
-- internal cross-calls (41): appendStartupTraceLine, applyConsoleChatSnapshot, applyConsoleInspectPayload, applyConsoleSnapshot, applyConsoleSummaryText, applyConsoleTerminalSnapshots, buildAgentTranscript, buildManagedTerminalSnapshot, buildSharedSessionPreview, compactSessionIdDisplayWide, controlText, defaultSessionTitleLabel, defaultWindowCaption, describeCurrentException, effectiveInstanceId, ellipsizeWide, ensureSelfInstanceInList, envUnsignedLongLongOrDefault, extractCommandOptionInt, extractCommandOptionValue
-- external call names: 204
+- symbols (104): AppWindow, setStatusText, refreshSessionTitleUi, abandonProjectScanThread, startProjectScan, isResumeCommand, cliPresetLabel, codexStartupPauseDetail, codexStartupPauseMessage, preserveCodexPromptForRetry, agentHasActiveOrPendingTurn, requestEranaWarmup, ... +92
+- helper fan-in (27): appendStartupTraceLine, compactSessionIdDisplayWide, controlText, defaultSessionTitleLabel, defaultWindowCaption, describeCurrentException, effectiveInstanceId, ellipsizeWide, ensureSelfInstanceInList, envUnsignedLongLongOrDefault, findTreeItemById, isExecPreset, jsonObjectValueOr, jsonStringField, jsonStringValueOr, launchProfileToJson, meaningfulOutputSize, parseAutomationInvokeAction, readActiveTeamAppInstances, resolveSelfInstanceIdForResponse
+- internal cross-calls (37): appendStartupTraceLine, applyConsoleChatSnapshot, applyConsoleInspectPayload, applyConsoleSnapshot, applyConsoleSummaryText, applyConsoleTerminalSnapshots, buildAgentTranscript, buildManagedTerminalSnapshot, buildSharedSessionPreview, compactSessionIdDisplayWide, controlText, defaultSessionTitleLabel, defaultWindowCaption, describeCurrentException, effectiveInstanceId, ellipsizeWide, ensureSelfInstanceInList, envUnsignedLongLongOrDefault, findTreeItemById, isExecPreset
+- external call names: 192
 - Win32 call count: 44
 - blockers: large helper fan-in; prefer header promotion plus atomic duplicate cleanup
 
 ### Largest Symbols
 
-- `AppWindow::buildLightweightSnapshotJson` (method) lines 6714-7080, loc 367
-- `AppWindow::applyConsoleSnapshot` (method) lines 4405-4732, loc 328
-- `AppWindow::buildWrapperShellSnapshot` (method) lines 5676-5987, loc 312
-- `AppWindow::automationInvoke` (method) lines 5146-5362, loc 217
-- `AppWindow::onGoClicked` (method) lines 3716-3905, loc 190
+- `AppWindow::buildLightweightSnapshotJson` (method) lines 6595-6961, loc 367
+- `AppWindow::applyConsoleSnapshot` (method) lines 4286-4613, loc 328
+- `AppWindow::buildWrapperShellSnapshot` (method) lines 5557-5868, loc 312
+- `AppWindow::automationInvoke` (method) lines 5027-5243, loc 217
+- `AppWindow::onGoClicked` (method) lines 3597-3786, loc 190
 - `launchHiddenTeamAppInstanceProcess` (helper) lines 1154-1308, loc 155
-- `AppWindow::restoreSessionForAutomation` (method) lines 7707-7850, loc 144
-- `AppWindow::recoverCompletedOperationalWorkersFromArtifacts` (method) lines 3283-3401, loc 119
-- `AppWindow::startConsoleInspectRequest` (method) lines 4047-4156, loc 110
+- `AppWindow::restoreSessionForAutomation` (method) lines 7588-7731, loc 144
+- `AppWindow::startConsoleInspectRequest` (method) lines 3928-4037, loc 110
 - `AppWindow::startProjectScan` (method) lines 3033-3140, loc 108
+- `AppWindow::submitFollowUpForAutomation` (method) lines 7425-7527, loc 103

@@ -51,6 +51,7 @@ set(team_app_windows_sources
     main.cpp
     team_app.rc
     app_window.cpp
+    app_window_artifact_recovery.cpp
     app_window_input.cpp
     app_window_instance_launch.cpp
     app_window_lifecycle.cpp
