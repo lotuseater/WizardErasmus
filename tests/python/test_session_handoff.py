@@ -260,6 +260,58 @@ def test_build_resume_loop_command_uses_wrapper_default_period():
     assert command == ["codex", "resume", "019d-test", "loop"]
 
 
+def test_build_attach_loop_command_targets_existing_console_without_focus():
+    command = session_handoff.build_attach_loop_command(
+        session_id="claude-tab",
+        hwnd=6623234,
+        target_pid=22572,
+        provider="claude",
+        period=60,
+    )
+
+    assert command[:3] == [session_handoff.sys.executable, "-m", "ai_wrappers.self_loop_attach"]
+    assert "--hwnd" in command and "6623234" in command
+    assert "--target-pid" in command and "22572" in command
+    assert "--target-provider" in command and "claude" in command
+    assert command[-3:] == ["--", "--period", "60"]
+
+
+def test_launch_attach_loop_requires_process_pid_for_no_focus():
+    payload = session_handoff.launch_attach_loop(
+        session_id="claude-tab",
+        hwnd=6623234,
+        target_pid=0,
+        provider="claude",
+        period=None,
+        max_seconds=0.0,
+        dry_run=True,
+    )
+
+    assert payload["status"] == "error"
+    assert "--process-pid" in payload["msg"]
+
+
+def test_cli_attach_loop_dry_run_does_not_require_discovery(capsys):
+    rc = session_handoff.main([
+        "attach-loop",
+        "--provider",
+        "claude",
+        "--session-id",
+        "claude-tab",
+        "--hwnd",
+        "6623234",
+        "--process-pid",
+        "22572",
+        "--dry-run",
+        "--json",
+    ])
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "dry_run"
+    assert payload["target_pid"] == 22572
+
+
 def test_build_resume_loop_command_rejects_managed_sidecar_without_resume_target():
     candidate = session_handoff.SessionCandidate(
         provider="codex",

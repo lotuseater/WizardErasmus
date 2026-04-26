@@ -909,6 +909,14 @@ def test_run_cli_dummy_mode_plan_mode_is_default(no_real_sleep, capsys):
     assert "go on" in err
 
 
+def test_run_cli_dummy_mode_claude_skips_codex_plan_prefix(no_real_sleep, capsys):
+    rc = run_cli(["--mode", "dummy", "--period", "1", "--max-ticks", "2", "--provider", "claude"])
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "/plan" not in err
+    assert "go on" in err
+
+
 def test_run_cli_dummy_mode_respects_custom_text(no_real_sleep, capsys):
     rc = run_cli([
         "--mode", "dummy", "--period", "1", "--max-ticks", "1",

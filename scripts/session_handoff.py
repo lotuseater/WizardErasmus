@@ -751,6 +751,84 @@ def launch_resume(
     return result
 
 
+def build_attach_loop_command(
+    *,
+    session_id: str,
+    hwnd: int,
+    target_pid: int,
+    provider: str = "claude",
+    period: float | None = None,
+    max_seconds: float = 0.0,
+) -> list[str]:
+    if not session_id:
+        raise ValueError("attach-loop requires --session-id as the self-host marker id")
+    if not hwnd:
+        raise ValueError("attach-loop requires --hwnd")
+    if not target_pid:
+        raise ValueError("attach-loop requires --process-pid for no-focus console input")
+    command = [
+        sys.executable,
+        "-m",
+        "ai_wrappers.self_loop_attach",
+        "--session-id",
+        session_id,
+        "--hwnd",
+        str(int(hwnd)),
+        "--target-pid",
+        str(int(target_pid)),
+        "--target-provider",
+        provider or "claude",
+    ]
+    loop_args: list[str] = []
+    if period is not None:
+        loop_args.extend(["--period", _format_number(period)])
+    if max_seconds:
+        loop_args.extend(["--max-seconds", _format_number(max_seconds)])
+    if loop_args:
+        command.append("--")
+        command.extend(loop_args)
+    return command
+
+
+def launch_attach_loop(
+    *,
+    session_id: str,
+    hwnd: int,
+    target_pid: int,
+    provider: str,
+    period: float | None,
+    max_seconds: float,
+    dry_run: bool,
+) -> dict[str, Any]:
+    try:
+        command = build_attach_loop_command(
+            session_id=session_id,
+            hwnd=hwnd,
+            target_pid=target_pid,
+            provider=provider or "claude",
+            period=period,
+            max_seconds=max_seconds,
+        )
+    except ValueError as exc:
+        return {"status": "error", "msg": str(exc)}
+    payload: dict[str, Any] = {
+        "status": "dry_run" if dry_run else "launched",
+        "command": command,
+        "session_id": session_id,
+        "hwnd": int(hwnd),
+        "target_pid": int(target_pid),
+        "provider": provider or "claude",
+    }
+    if dry_run:
+        return payload
+    kwargs: dict[str, Any] = {"cwd": str(REPO_ROOT)}
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    proc = subprocess.Popen(command, **kwargs)
+    payload["pid"] = proc.pid
+    return payload
+
+
 def _import_dab_bridge():
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
@@ -874,7 +952,7 @@ def _excluded_current_session(args: argparse.Namespace) -> set[str]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Find, resume, loop, monitor, and close Codex/Claude terminal sessions.")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("discover", "inspect", "resume", "resume-loop", "close-original", "monitor", "handoff", "snapshot", "close-tab"):
+    for name in ("discover", "inspect", "resume", "resume-loop", "attach-loop", "close-original", "monitor", "handoff", "snapshot", "close-tab"):
         p = sub.add_parser(name)
         if name != "snapshot":
             _add_selectors(p)
@@ -887,12 +965,13 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--forbid-text", action="append", default=[])
             p.add_argument("--dry-run", action="store_true")
             p.add_argument("--confirm-close-tab", action="store_true")
-        if name in {"resume", "resume-loop", "handoff"}:
+        if name in {"resume", "resume-loop", "handoff", "attach-loop"}:
             p.add_argument("--dry-run", action="store_true")
             p.add_argument("--period", type=float, default=None, help="Loop period seconds; omit to use the wrapper default")
             p.add_argument("--max-seconds", type=float, default=0.0)
-            p.add_argument("--visible-terminal", action="store_true", help="Open the resumed session in a visible Windows Terminal window")
-            p.add_argument("--terminal-window", default=DEFAULT_VISIBLE_TERMINAL_WINDOW, help="Windows Terminal window name for visible loop tabs")
+            if name != "attach-loop":
+                p.add_argument("--visible-terminal", action="store_true", help="Open the resumed session in a visible Windows Terminal window")
+                p.add_argument("--terminal-window", default=DEFAULT_VISIBLE_TERMINAL_WINDOW, help="Windows Terminal window name for visible loop tabs")
         if name in {"close-original", "handoff"}:
             p.add_argument("--close-original", action="store_true")
             p.add_argument("--confirm-close-original", action="store_true")
@@ -941,6 +1020,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             json_mode=args.json,
         )
         return 0
+
+    if args.command == "attach-loop":
+        payload = launch_attach_loop(
+            session_id=args.session_id,
+            hwnd=args.hwnd or 0,
+            target_pid=args.process_pid or 0,
+            provider=args.provider or "claude",
+            period=args.period,
+            max_seconds=args.max_seconds,
+            dry_run=args.dry_run,
+        )
+        _print(payload, json_mode=args.json)
+        return 0 if payload.get("status") in {"launched", "dry_run"} else 2
 
     candidate = _select_one(args)
     if args.command == "inspect":

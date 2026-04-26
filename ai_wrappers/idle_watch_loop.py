@@ -1579,6 +1579,8 @@ def run_cli(argv: Sequence[str]) -> int:
             return 3
 
     plan_prefix = "" if args.no_plan_mode_switch else args.plan_mode_prefix
+    if str(args.provider).casefold() == "claude" and not args.no_plan_mode_switch:
+        plan_prefix = ""
     menu_detector = None if args.no_menu_detect else default_menu_detector
     if args.initial_nudge:
         maybe_send_initial_nudge(
