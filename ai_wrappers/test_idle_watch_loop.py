@@ -230,7 +230,7 @@ def _make_loop(
 def test_default_period_and_nudge_match_spec():
     assert DEFAULT_PERIOD == 300.0
     assert DEFAULT_NUDGE == "go on"
-    assert DEFAULT_PROMPT_CLEAR_KEYS == "ctrl+u"
+    assert DEFAULT_PROMPT_CLEAR_KEYS == ""
     assert DEFAULT_PROMPT_IDLE_TIMEOUT == 60.0
     assert DEFAULT_PLAN_MODE_STUCK_TIMEOUT == 60.0
     assert DEFAULT_PLAN_MODE_EXIT_KEYS == "{ESC}"
@@ -284,7 +284,7 @@ Completed verification.
 
     assert clock.now == 60.0
     assert loop.last_event == "prompt_idle_injected"
-    assert [text for _, text in injections] == [DEFAULT_NUDGE]
+    assert [text for _, text in injections] == ["{ENTER}"]
 
 
 def test_non_prompt_silence_still_uses_full_period():
@@ -306,9 +306,10 @@ def test_non_prompt_silence_still_uses_full_period():
 
 def test_changed_snapshot_skips_nudge_that_tick_and_refreshes_baseline():
     # Tick 1: baseline (call 1) = A, sleep, observe (call 2) = A, inject,
-    #         refresh (call 3) = A. Tick 2: observe (call 4) = B → changed.
+    #         prompt-check (call 3) = A, refresh (call 4) = A.
+    #         Tick 2: observe (call 5) = B → changed.
     loop, clock, injections = _make_loop(
-        snapshots=["A", "A", "A", "B", "B"], period=2.0,
+        snapshots=["A", "A", "A", "A", "B"], period=2.0,
     )
     loop.run(max_ticks=2)
     assert clock.sleep_calls == [2.0, 2.0]
@@ -386,12 +387,12 @@ def test_plan_mode_prefix_is_typed_before_each_nudge():
     assert loop.nudge_count == 2
 
 
-def test_nudge_clears_stale_prompt_text_before_typing():
+def test_nudge_submits_existing_prompt_text_without_typing_over_it():
     clock = FakeClock()
     injections: list[str] = []
     keypresses: list[str] = []
     loop = IdleWatchLoop(
-        observer=_sequence_observer(["SILENT"] * 20),
+        observer=_sequence_observer(["› Run /review on my current changes"] * 20),
         injector=lambda text: injections.append(text),
         press_keys=lambda keys: keypresses.append(keys),
         period=1.0,
@@ -403,8 +404,8 @@ def test_nudge_clears_stale_prompt_text_before_typing():
 
     loop.run(max_ticks=1)
 
-    assert keypresses == [DEFAULT_PROMPT_CLEAR_KEYS, DEFAULT_PROMPT_CLEAR_KEYS]
-    assert injections == ["/plan", DEFAULT_NUDGE]
+    assert keypresses == ["{ENTER}"]
+    assert injections == []
 
 
 def test_plan_mode_prefix_custom_command():
@@ -735,8 +736,8 @@ def test_bootstrap_loop_session_answers_trust_then_requests_permissions_and_sele
     )
 
     assert ok is True
-    assert injections == [DEFAULT_PERMISSIONS_BOOTSTRAP]
-    assert keypresses == ["{ENTER}", DEFAULT_PROMPT_CLEAR_KEYS, "{DOWN}", "{DOWN}", "{ENTER}"]
+    assert injections == []
+    assert keypresses == ["{ENTER}"]
 
 
 def test_bootstrap_loop_session_answers_directory_trust_then_requests_permissions_and_selects_full():
@@ -761,8 +762,8 @@ def test_bootstrap_loop_session_answers_directory_trust_then_requests_permission
     )
 
     assert ok is True
-    assert injections == [DEFAULT_PERMISSIONS_BOOTSTRAP]
-    assert keypresses == ["{ENTER}", DEFAULT_PROMPT_CLEAR_KEYS, "{DOWN}", "{DOWN}", "{ENTER}"]
+    assert injections == []
+    assert keypresses == ["{ENTER}"]
 
 
 def test_bootstrap_loop_session_answers_sandbox_setup_before_permissions():
@@ -787,8 +788,8 @@ def test_bootstrap_loop_session_answers_sandbox_setup_before_permissions():
     )
 
     assert ok is True
-    assert injections == [DEFAULT_PERMISSIONS_BOOTSTRAP]
-    assert keypresses == ["{ENTER}", DEFAULT_PROMPT_CLEAR_KEYS, "{DOWN}", "{DOWN}", "{ENTER}"]
+    assert injections == []
+    assert keypresses == ["{ENTER}"]
 
 
 def test_bootstrap_permissions_session_uses_current_highlight_for_full_access():
@@ -907,9 +908,7 @@ def test_run_cli_dummy_mode_runs_to_max_ticks(no_real_sleep, capsys):
                   "--no-plan-mode-switch"])
     assert rc == 0
     err = capsys.readouterr().err
-    # Each tick clears stale input, then types the nudge.
-    assert err.count("[INJECT") == 6
-    assert DEFAULT_PROMPT_CLEAR_KEYS in err
+    assert err.count("[INJECT") == 3
     assert "go on" in err
 
 
@@ -917,9 +916,7 @@ def test_run_cli_dummy_mode_plan_mode_is_default(no_real_sleep, capsys):
     rc = run_cli(["--mode", "dummy", "--period", "1", "--max-ticks", "2"])
     assert rc == 0
     err = capsys.readouterr().err
-    # Each tick clears stale input, emits /plan, clears again, then nudges.
-    assert err.count("[INJECT") == 8
-    assert DEFAULT_PROMPT_CLEAR_KEYS in err
+    assert err.count("[INJECT") == 4
     assert "/plan" in err
     assert "go on" in err
 
@@ -1443,8 +1440,26 @@ def test_maybe_send_initial_nudge_sends_plan_prefix_then_nudge():
 
     assert sent is True
     assert injections == ["/plan", "go on"]
-    assert keypresses == [DEFAULT_PROMPT_CLEAR_KEYS, DEFAULT_PROMPT_CLEAR_KEYS]
+    assert keypresses == []
     assert sleeps == [0.5]
+
+
+def test_maybe_send_initial_nudge_submits_existing_prompt_text():
+    injections: list[str] = []
+    keypresses: list[str] = []
+
+    sent = maybe_send_initial_nudge(
+        lambda: "Codex session ready\n› Summarize recent commits",
+        injections.append,
+        press_keys=keypresses.append,
+        nudge="go on",
+        plan_mode_prefix="/plan",
+        sleep_fn=lambda _seconds: None,
+    )
+
+    assert sent is True
+    assert keypresses == ["{ENTER}"]
+    assert injections == []
 
 
 def test_maybe_send_initial_nudge_uses_claude_provider():

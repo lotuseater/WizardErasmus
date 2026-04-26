@@ -74,7 +74,7 @@ TEAM_APP_MAX_PERIOD: float = 90.0
 # mode so the nudge ("go on", by default) produces a plan rather than
 # plunging straight into code.  Empty string disables the switch.
 DEFAULT_PLAN_MODE_PREFIX: str = "/plan"
-DEFAULT_PROMPT_CLEAR_KEYS: str = "ctrl+u"
+DEFAULT_PROMPT_CLEAR_KEYS: str = ""
 DEFAULT_PERMISSIONS_BOOTSTRAP: str = "/permissions"
 DEFAULT_LAUNCH_COMMAND: str = "codex"
 DEFAULT_LAUNCH_TITLE_PREFIX: str = "Codex Loop"
@@ -361,6 +361,21 @@ def _highlighted_option_number(snapshot: str) -> Optional[int]:
     return None
 
 
+def active_prompt_text(snapshot: str) -> str:
+    """Return text already queued at the active prompt, if visible."""
+    text = current_prompt_region(snapshot)
+    for line in reversed(text.splitlines()):
+        match = re.match(r"^\s*[›>]\s+(.+?)\s*$", line)
+        if match:
+            value = match.group(1).strip()
+            if re.match(r"^\d+\.\s+\S", value):
+                return ""
+            return value
+        if re.match(r"^\s*[›>]\s*$", line):
+            return ""
+    return ""
+
+
 def _menu_navigation_keys(snapshot: str, decision: MenuDecision) -> list[str]:
     if decision.target_number is None:
         return ["{DOWN}"] * decision.down_presses
@@ -553,6 +568,10 @@ class IdleWatchLoop:
         return True
 
     def _inject_nudge(self) -> None:
+        if active_prompt_text(self.observer()):
+            self._send_keys("{ENTER}")
+            self.nudge_count += 1
+            return
         if self.prompt_clear_keys:
             self._send_keys(self.prompt_clear_keys)
         if self.plan_mode_prefix:
@@ -1184,10 +1203,8 @@ def bootstrap_loop_session(
             sleep_fn(poll_period)
             continue
         if not permissions_requested:
-            if prompt_clear_keys and press_keys is not None:
-                press_keys(prompt_clear_keys)
-            injector(permissions_command)
             permissions_requested = True
+            return True
         if clock() >= deadline:
             return False
         sleep_fn(poll_period)
@@ -1526,6 +1543,12 @@ def maybe_send_initial_nudge(
     snapshot = observer()
     if classify_terminal_state(snapshot, menu_detector, provider) != "codex":
         return False
+    if active_prompt_text(snapshot):
+        if press_keys is not None:
+            press_keys("{ENTER}")
+        else:
+            injector("{ENTER}")
+        return True
     if prompt_clear_keys and press_keys is not None:
         press_keys(prompt_clear_keys)
     if plan_mode_prefix:
