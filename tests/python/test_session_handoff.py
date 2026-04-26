@@ -48,12 +48,21 @@ def _write_codex_session(root: Path, *, session_id: str, cwd: str, user: str, as
     return path
 
 
-def _write_managed(root: Path, *, session_id: str, provider: str = "codex", cwd: str = r"C:\Repo", title: str = "Repo") -> Path:
+def _write_managed(
+    root: Path,
+    *,
+    session_id: str,
+    provider: str = "codex",
+    cwd: str = r"C:\Repo",
+    title: str = "Repo",
+    child_args: list[str] | None = None,
+) -> Path:
     path = root / "wizard_sidecars" / "managed_terminals" / f"{session_id}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "session_id": session_id,
         "provider": provider,
+        "child_args": child_args or [],
         "cwd": cwd,
         "window_title": title,
         "hwnd": 123,
@@ -127,6 +136,27 @@ def test_managed_sidecar_is_independently_discoverable(tmp_path, monkeypatch):
     assert len(rows) == 1
     assert rows[0].managed_session_id == "codex-1"
     assert rows[0].hwnd == 123
+
+
+def test_managed_sidecar_exposes_real_resume_target_from_child_args(tmp_path, monkeypatch):
+    home = tmp_path / ".codex"
+    _write_managed(
+        home,
+        session_id="codex-managed-1",
+        cwd=r"C:\Repo\SlavaTask",
+        title="SlavaTask",
+        child_args=["--ask-for-approval", "never", "resume", "019d-real-session"],
+    )
+    monkeypatch.setenv("CODEX_HOME", str(home))
+
+    rows = session_handoff.score_candidates(
+        session_handoff.discover_all(include_windows=False),
+        managed_session_id="codex-managed-1",
+    )
+
+    assert len(rows) == 1
+    assert rows[0].managed_session_id == "codex-managed-1"
+    assert rows[0].session_id == "019d-real-session"
 
 
 def test_claude_history_is_independently_discoverable(tmp_path, monkeypatch):
@@ -228,6 +258,18 @@ def test_build_resume_loop_command_uses_wrapper_default_period():
     command = session_handoff.build_resume_command(candidate, loop=True)
 
     assert command == ["codex", "resume", "019d-test", "loop"]
+
+
+def test_build_resume_loop_command_rejects_managed_sidecar_without_resume_target():
+    candidate = session_handoff.SessionCandidate(
+        provider="codex",
+        score=1,
+        managed_session_id="codex-managed-1",
+        cwd=r"C:\Repo",
+    )
+
+    with pytest.raises(ValueError, match="managed sidecar id is not resumable"):
+        session_handoff.build_resume_command(candidate, loop=True)
 
 
 def test_windows_terminal_launch_command_preserves_argv_boundaries():
@@ -388,3 +430,30 @@ def test_cli_resume_loop_dry_run_omits_period_by_default(tmp_path, monkeypatch, 
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "dry_run"
     assert payload["command"] == ["codex", "resume", "aaa", "loop"]
+
+
+def test_cli_resume_loop_dry_run_managed_sidecar_uses_real_resume_target(tmp_path, monkeypatch, capsys):
+    codex_home = tmp_path / ".codex"
+    _write_managed(
+        codex_home,
+        session_id="codex-managed-1",
+        cwd=r"C:\Repo",
+        child_args=["--sandbox", "danger-full-access", "resume", "019d-real-session"],
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    rc = session_handoff.main(
+        [
+            "resume-loop",
+            "--managed-session-id",
+            "codex-managed-1",
+            "--first",
+            "--dry-run",
+            "--json",
+        ]
+    )
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "dry_run"
+    assert payload["command"] == ["codex", "resume", "019d-real-session", "loop"]

@@ -324,6 +324,20 @@ def _discover_claude_session_id(session_id: str, claude_home: Path | None = None
     return candidates
 
 
+def _resume_target_from_child_args(child_args: Any) -> str:
+    if not isinstance(child_args, list):
+        return ""
+    args = [str(item) for item in child_args]
+    for index, token in enumerate(args):
+        if token != "resume" or index + 1 >= len(args):
+            continue
+        target = args[index + 1]
+        if target == "loop" or target.startswith("--") or target.startswith("codex-"):
+            return ""
+        return target
+    return ""
+
+
 def _discover_managed(root: Path | None = None) -> list[SessionCandidate]:
     base = root or _managed_root()
     if not base.is_dir():
@@ -340,6 +354,7 @@ def _discover_managed(root: Path | None = None) -> list[SessionCandidate]:
             SessionCandidate(
                 provider=str(payload.get("provider") or "terminal"),
                 score=0,
+                session_id=_resume_target_from_child_args(payload.get("child_args")),
                 managed_session_id=str(payload.get("session_id") or ""),
                 cwd=str(payload.get("cwd") or ""),
                 title=str(payload.get("window_title") or ""),
@@ -669,9 +684,9 @@ def build_resume_command(
                 command.append("loop")
             return command
         raise ValueError(f"Unsupported provider for resume: {candidate.provider}")
-    target = candidate.session_id or candidate.managed_session_id
+    target = candidate.session_id
     if not target:
-        raise ValueError("Candidate has no resume session id")
+        raise ValueError("Candidate has no Codex/Claude resume session id; a managed sidecar id is not resumable")
     command = ["codex", "resume", target]
     if loop:
         command.append("loop")
@@ -696,7 +711,10 @@ def launch_resume(
     dry_run: bool,
     visible_terminal: bool = False,
 ) -> dict[str, Any]:
-    command = build_resume_command(candidate, loop=loop, period=period, max_seconds=max_seconds)
+    try:
+        command = build_resume_command(candidate, loop=loop, period=period, max_seconds=max_seconds)
+    except ValueError as exc:
+        return {"status": "error", "msg": str(exc), "candidate": asdict(candidate)}
     cwd = candidate.cwd or os.getcwd()
     launch_command = _windows_terminal_command(command, cwd) if visible_terminal and os.name == "nt" else command
     result = {
