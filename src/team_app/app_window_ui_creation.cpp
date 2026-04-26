@@ -11,6 +11,8 @@
 
 using namespace team_app;
 
+extern AppWindow* g_app;
+
 namespace {
 
 // Helpers copied from app_window.cpp's anonymous namespace. Anonymous namespace
@@ -38,6 +40,16 @@ void enableDarkEditChrome(HWND hwnd) {
     }
     enableDarkChrome(hwnd, L"");
     SetWindowTheme(hwnd, L"", L"");
+}
+
+void repaintEditChrome(HWND hwnd) {
+    if (!hwnd) {
+        return;
+    }
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
+    if (HWND parent = GetParent(hwnd)) {
+        InvalidateRect(parent, nullptr, FALSE);
+    }
 }
 
 void configureDropDownListCombo(HWND hwnd) {
@@ -161,6 +173,62 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     SendMessageW(command_edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
     SendMessageW(command_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Optional launch command override, e.g. codex.exe or python wrapper"));
 
+}
+
+LRESULT CALLBACK AppWindow::chatSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE ||
+        msg == WM_THEMECHANGED || msg == WM_STYLECHANGED) {
+        repaintEditChrome(hwnd);
+    }
+    if (msg == WM_KEYDOWN && (wp == VK_UP || wp == VK_DOWN) &&
+        g_app->canUseHistoryNavigation(hwnd, wp == VK_UP)) {
+        if (g_app->navigateUserMessageHistory(wp == VK_UP)) {
+            return 0;
+        }
+    }
+    if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+            return CallWindowProcW(g_app->orig_chat_proc_, hwnd, msg, wp, lp);
+        }
+        PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_CHAT_SEND, BN_CLICKED), 0);
+        return 0;
+    }
+    if (msg == WM_CHAR && wp == VK_RETURN && (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+        return 0;
+    }
+    if (msg == WM_GETDLGCODE) {
+        return DLGC_WANTALLKEYS | CallWindowProcW(g_app->orig_chat_proc_, hwnd, msg, wp, lp);
+    }
+    LRESULT result = CallWindowProcW(g_app->orig_chat_proc_, hwnd, msg, wp, lp);
+    if (msg == WM_PASTE || msg == WM_SETTEXT) {
+        SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+    }
+    return result;
+}
+
+LRESULT CALLBACK AppWindow::terminalSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE ||
+        msg == WM_THEMECHANGED || msg == WM_STYLECHANGED) {
+        repaintEditChrome(hwnd);
+    }
+    if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+            return CallWindowProcW(g_app->orig_terminal_proc_, hwnd, msg, wp, lp);
+        }
+        PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_TERMINAL_SEND, BN_CLICKED), 0);
+        return 0;
+    }
+    if (msg == WM_CHAR && wp == VK_RETURN && (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+        return 0;
+    }
+    if (msg == WM_GETDLGCODE) {
+        return DLGC_WANTALLKEYS | CallWindowProcW(g_app->orig_terminal_proc_, hwnd, msg, wp, lp);
+    }
+    LRESULT result = CallWindowProcW(g_app->orig_terminal_proc_, hwnd, msg, wp, lp);
+    if (msg == WM_PASTE || msg == WM_SETTEXT) {
+        SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+    }
+    return result;
 }
 
 LRESULT CALLBACK AppWindow::sidebarArtSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

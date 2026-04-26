@@ -27,7 +27,7 @@
 
 #### component_2 (score 15, loc 1486)
 
-- symbols (18): maxPlanReviewRounds, handleCompletedPrompt, superviseeIds, markRelevantSupervisorsDirty, teamChatDirectiveTargetIds, finishWorkerSubplanReview, markSupervisorDirty, spawnWorkers, setPhase, updateAgentStatus, hasPendingResume, launchWorkerExecution, ... +6
+- symbols (18): maxPlanReviewRounds, handleCompletedPrompt, finishWorkerSubplanReview, markSupervisorDirty, setPhase, hasPendingResume, teamChatDirectiveTargetIds, spawnWorkers, markRelevantSupervisorsDirty, superviseeIds, updateAgentStatus, launchSubworkersFor, ... +6
 - helper fan-in (12): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, isExactCommandOperationalTask, laneRoundObjectiveFor, looksLikeOperationalInProgressReply, subplanHasLaunchableStructure, updateWorkerLaneState
 - internal cross-calls (12): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, isExactCommandOperationalTask, laneRoundObjectiveFor, looksLikeOperationalInProgressReply, subplanHasLaunchableStructure, updateWorkerLaneState
 - external call names: 130
@@ -68,18 +68,9 @@
 ## src\team_app\app_window.cpp
 
 - language: `cpp`
-- symbols: 303 (153 methods, 150 helpers/functions)
+- symbols: 300 (151 methods, 149 helpers/functions)
 
 ### Ranked Candidates
-
-#### component_16 (score 44, loc 56)
-
-- symbols (2): chatSubclass, terminalSubclass
-- helper fan-in (1): repaintEditChrome
-- internal cross-calls (1): repaintEditChrome
-- external call names: 9
-- Win32 call count: 4
-- blockers: none
 
 #### single_launchInstanceForAutomation (score 43, loc 123)
 
@@ -180,15 +171,24 @@
 - Win32 call count: 0
 - blockers: none
 
+#### single_applyConsoleSnapshot (score 25, loc 328)
+
+- symbols (1): applyConsoleSnapshot
+- helper fan-in (10): buildTreeAgentFromSnapshotMaps, jsonArrayValueOr, jsonBoolValueOr, jsonObjectValueOr, jsonStringValueOr, launchPresetFromName, launchProfileFromJson, phaseFromLabel, recentRestoreEntryFromAutomationJson, treeAgentFromAutomationJson
+- internal cross-calls (18): buildTreeAgentFromSnapshotMaps, comboIndexForTeamRunMode, jsonArrayValueOr, jsonBoolValueOr, jsonObjectValueOr, jsonStringValueOr, launchPresetFromName, launchProfileFromJson, phaseFromLabel, queueTerminalSelectionRefresh, recentRestoreEntryFromAutomationJson, refreshSessionTitleUi, setStatusText, syncConsoleStartupProfileFromUi, syncSingleAgentTerminalMirror, teamRunModeFromComboIndex, toWide, treeAgentFromAutomationJson
+- external call names: 28
+- Win32 call count: 0
+- blockers: large helper fan-in; prefer header promotion plus atomic duplicate cleanup
+
 ### Largest Symbols
 
-- `AppWindow::buildLightweightSnapshotJson` (method) lines 8264-8630, loc 367
-- `AppWindow::applyConsoleSnapshot` (method) lines 5517-5844, loc 328
-- `AppWindow::buildWrapperShellSnapshot` (method) lines 7098-7409, loc 312
-- `AppWindow::automationInvoke` (method) lines 6568-6784, loc 217
-- `AppWindow::handleAgentTermination` (method) lines 4163-4360, loc 198
-- `AppWindow::resumePendingAgentPrompts` (method) lines 3513-3706, loc 194
-- `AppWindow::onGoClicked` (method) lines 4530-4719, loc 190
-- `AppWindow::syncSingleAgentTerminalMirror` (method) lines 5875-6051, loc 177
+- `AppWindow::buildLightweightSnapshotJson` (method) lines 8198-8564, loc 367
+- `AppWindow::applyConsoleSnapshot` (method) lines 5507-5834, loc 328
+- `AppWindow::buildWrapperShellSnapshot` (method) lines 7088-7399, loc 312
+- `AppWindow::automationInvoke` (method) lines 6558-6774, loc 217
+- `AppWindow::handleAgentTermination` (method) lines 4153-4350, loc 198
+- `AppWindow::resumePendingAgentPrompts` (method) lines 3503-3696, loc 194
+- `AppWindow::onGoClicked` (method) lines 4520-4709, loc 190
+- `AppWindow::syncSingleAgentTerminalMirror` (method) lines 5865-6041, loc 177
 - `launchHiddenTeamAppInstanceProcess` (helper) lines 1206-1360, loc 155
-- `AppWindow::restoreSessionForAutomation` (method) lines 9380-9523, loc 144
+- `AppWindow::restoreSessionForAutomation` (method) lines 9314-9457, loc 144
