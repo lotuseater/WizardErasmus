@@ -797,7 +797,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         cmd_path,
         resp_path,
         10,
-        {{"cmd", "set_agent_model_override"}, {"agent_id", "worker-1"}, {"model", "gpt-5.4"}});
+        {{"cmd", "set_agent_model_override"}, {"agent_id", "worker-1"}, {"model", "gpt-5.5"}});
     EXPECT_EQ(set_model.value("status", std::string{}), "ok");
 
     const json inspect_model = sendAutomationRequest(
@@ -815,7 +815,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         "codex");
     EXPECT_EQ(
         model_snapshot["desired_launch_profile_by_agent"]["worker-1"].value("model", std::string{}),
-        "gpt-5.4");
+        "gpt-5.5");
 
     const json set_startup_profile = sendAutomationRequest(
         cmd_path,
@@ -827,7 +827,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
          {"fenrus_launcher", "default"},
          {"dangerous_mode", false},
          {"command", "codex"},
-         {"model", "gpt-5.4"},
+         {"model", "gpt-5.5"},
          {"reasoning_effort", "high"}});
     EXPECT_EQ(set_startup_profile.value("status", std::string{}), "ok");
     EXPECT_EQ(set_startup_profile.value("team_mode", std::string{}), "full");
@@ -850,7 +850,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
     EXPECT_EQ(startup_snapshot["default_profile"].value("preset", std::string{}), "codex");
     EXPECT_EQ(
         startup_snapshot["default_profile"].value("model", std::string{}),
-        "gpt-5.4");
+        "gpt-5.5");
     EXPECT_EQ(
         startup_snapshot["default_profile"].value("reasoning_effort", std::string{}),
         "high");

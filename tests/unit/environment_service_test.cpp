@@ -268,7 +268,7 @@ TEST(EnvironmentServiceTest, TreatsDoubleQuotedTrustedProjectAsAlreadyTrusted) {
     const std::filesystem::path config_path = configPathFor(temp_home.path());
     const std::string normalized = std::filesystem::absolute(project).generic_string();
     writeText(config_path,
-              "model = \"gpt-5.4\"\n\n"
+              "model = \"gpt-5.5\"\n\n"
               "[projects.\"" + normalized + "\"]\n"
               "trust_level = \"trusted\"\n");
 
@@ -299,7 +299,7 @@ TEST(EnvironmentServiceTest, TreatsSingleQuotedTrustLevelAsAlreadyTrusted) {
     const std::filesystem::path config_path = configPathFor(temp_home.path());
     const std::string normalized = std::filesystem::absolute(project).generic_string();
     writeText(config_path,
-              "model = \"gpt-5.4\"\n\n"
+              "model = \"gpt-5.5\"\n\n"
               "[projects.\"" + normalized + "\"]\n"
               "trust_level = 'trusted'\n");
 
@@ -330,7 +330,7 @@ TEST(EnvironmentServiceTest, DeduplicatesMixedQuoteProjectSectionsWhenWritingTru
     const std::filesystem::path config_path = configPathFor(temp_home.path());
     const std::string normalized = std::filesystem::absolute(project).generic_string();
     writeText(config_path,
-              "model = \"gpt-5.4\"\n\n"
+              "model = \"gpt-5.5\"\n\n"
               "[projects.\"" + normalized + "\"]\n"
               "sandbox_mode = \"workspace-write\"\n\n"
               "[projects.'" + normalized + "']\n"
@@ -365,7 +365,7 @@ TEST(EnvironmentServiceTest, TreatsWindowsLongPathTrustedProjectAsAlreadyTrusted
     const std::filesystem::path config_path = configPathFor(temp_home.path());
     const std::string normalized = std::filesystem::absolute(project).generic_string();
     writeText(config_path,
-              "model = \"gpt-5.4\"\n\n"
+              "model = \"gpt-5.5\"\n\n"
               "[projects.'\\\\?\\" + normalized + "']\n"
               "trust_level = \"trusted\"\n");
 
@@ -496,7 +496,7 @@ TEST(EnvironmentServiceTest, ReconcileProjectTrustStateClearsStaleRestorePromptW
     const std::filesystem::path config_path = configPathFor(temp_home.path());
     const std::string normalized = std::filesystem::absolute(project).generic_string();
     writeText(config_path,
-              "model = \"gpt-5.4\"\n\n"
+              "model = \"gpt-5.5\"\n\n"
               "[projects.\"" + normalized + "\"]\n"
               "trust_level = \"trusted\"\n");
 
@@ -645,7 +645,7 @@ TEST(EnvironmentServiceTest, LocalTrustedRegistryRewritesMissingCodexTrustWithou
     ASSERT_EQ(wf_write.trust_status, "trusted");
 
     const std::filesystem::path config_path = configPathFor(temp_home.path());
-    writeText(config_path, "model = \"gpt-5.4\"\n");
+    writeText(config_path, "model = \"gpt-5.5\"\n");
 
     delegate.confirm_called = false;
     team_app::TeamWorkflowState wf_read;
@@ -687,7 +687,7 @@ TEST(EnvironmentServiceTest, ReconcileProjectTrustStateUsesLocalRegistryToClearR
     ASSERT_TRUE(first.ok);
 
     const std::filesystem::path config_path = configPathFor(temp_home.path());
-    writeText(config_path, "model = \"gpt-5.4\"\n");
+    writeText(config_path, "model = \"gpt-5.5\"\n");
 
     team_app::TeamWorkflowState wf_restore;
     wf_restore.target_project_path = project.string();

@@ -42,7 +42,7 @@ TEST(LaunchProfileUtilsTest, SerializesAndDeserializesLaunchProfilesWithoutChang
     profile.user_explicit = true;
     profile.command = "/tmp/wizard-custom";
     profile.args = "--json --safe";
-    profile.model = "gpt-5.4";
+    profile.model = "gpt-5.5";
     profile.reasoning_effort = "high";
     profile.cwd = "/tmp/project";
     profile.dangerous_mode = false;
@@ -54,7 +54,7 @@ TEST(LaunchProfileUtilsTest, SerializesAndDeserializesLaunchProfilesWithoutChang
     EXPECT_EQ(json.at("interactive_backend"), "legacy");
     EXPECT_EQ(json.at("wizard_bridge_mode"), "broad");
     EXPECT_EQ(json.at("command"), "/tmp/wizard-custom");
-    EXPECT_EQ(json.at("model"), "gpt-5.4");
+    EXPECT_EQ(json.at("model"), "gpt-5.5");
     EXPECT_EQ(json.at("reasoning_effort"), "high");
 
     const LaunchProfile restored = team_app::deserializeLaunchProfile(json);
@@ -76,7 +76,7 @@ TEST(LaunchProfileUtilsTest, AppliesBestPerPresetDefaultsWithoutUiState) {
     LaunchProfile codex;
     codex.preset = LaunchPreset::Codex;
     codex = team_app::normalizeLaunchProfileDefaultsPortable(codex);
-    EXPECT_EQ(codex.model, "gpt-5.4");
+    EXPECT_EQ(codex.model, "gpt-5.5");
     EXPECT_EQ(codex.reasoning_effort, "xhigh");
 
     LaunchProfile claude;
@@ -136,17 +136,17 @@ TEST(LaunchProfileUtilsTest, ForceModelEnvOverridesDefaultAcrossPresets) {
         EXPECT_EQ(claude.model, "haiku");
     }
     {
-        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "gpt-5.4");
+        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "gpt-5.5");
         LaunchProfile codex;
         codex.preset = LaunchPreset::Codex;
         codex = team_app::normalizeLaunchProfileDefaultsPortable(codex);
-        EXPECT_EQ(codex.model, "gpt-5.4");
+        EXPECT_EQ(codex.model, "gpt-5.5");
     }
     {
         // Incompatible forced value (gpt-* on ClaudeCode) must be dropped by
         // the per-preset normalizer — we fall back to the preset default rather
         // than ship an invalid model to the launcher.
-        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "gpt-5.4");
+        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "gpt-5.5");
         LaunchProfile claude;
         claude.preset = LaunchPreset::ClaudeCode;
         claude = team_app::normalizeLaunchProfileDefaultsPortable(claude);
@@ -165,7 +165,7 @@ TEST(LaunchProfileUtilsTest, ForceModelEnvOverridesDefaultAcrossPresets) {
 
 TEST(LaunchProfileUtilsTest, InfersLauncherFamilyFromExplicitModelOverrides) {
     EXPECT_EQ(
-        team_app::inferredPresetForModelOverridePortable("gpt-5.4", LaunchPreset::ClaudeLegacy),
+        team_app::inferredPresetForModelOverridePortable("gpt-5.5", LaunchPreset::ClaudeLegacy),
         LaunchPreset::Codex);
     EXPECT_EQ(
         team_app::inferredPresetForModelOverridePortable("claude-3.7-sonnet", LaunchPreset::Codex),
@@ -221,7 +221,7 @@ TEST(LaunchProfileUtilsTest, HeuristicCatchesStickyNamedRoleOverrides) {
     LaunchProfile override_profile = previous_default;
     override_profile.use_default = false;
     override_profile.follow_default_launcher = false;
-    override_profile.model = "gpt-5.4";
+    override_profile.model = "gpt-5.5";
 
     EXPECT_TRUE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
         "erasmus", override_profile, previous_default));

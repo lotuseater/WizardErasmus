@@ -2205,7 +2205,7 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
             "follow_default_launcher": False,
             "command": "",
             "args": "",
-            "model": "gpt-5.4",
+            "model": "gpt-5.5",
             "cwd": "",
             "dangerous_mode": True,
             "interactive_backend": "pty",

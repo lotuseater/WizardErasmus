@@ -104,7 +104,7 @@ TEST(TeamAppWinCmdlineTest, ResumeCodexExecUsesSessionIdAndDashPromptMarker) {
         { "codex" },
         "C:\\Users\\Oleh\\Documents\\GitHub\\DonutGame",
         "thread-123",
-        "gpt-5.4",
+        "gpt-5.5",
         "xhigh",
         { "--foo", "bar" },
         true,
@@ -119,7 +119,7 @@ TEST(TeamAppWinCmdlineTest, ResumeCodexExecUsesSessionIdAndDashPromptMarker) {
     EXPECT_EQ(args[4], "--skip-git-repo-check");
     EXPECT_EQ(args[5], "--dangerously-bypass-approvals-and-sandbox");
     EXPECT_EQ(args[6], "-m");
-    EXPECT_EQ(args[7], "gpt-5.4");
+    EXPECT_EQ(args[7], "gpt-5.5");
     EXPECT_EQ(args[8], "-c");
     EXPECT_EQ(args[9], "model_reasoning_effort=\"xhigh\"");
     EXPECT_EQ(args[10], "--foo");

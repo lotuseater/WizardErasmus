@@ -242,7 +242,7 @@ LaunchProfile deserializeLaunchProfile(const nlohmann::json& payload) {
 std::string defaultModelForPresetPortable(LaunchPreset preset) {
     switch (preset) {
     case LaunchPreset::Codex:
-        return "gpt-5.4";
+        return "gpt-5.5";
     case LaunchPreset::ClaudeCode:
     case LaunchPreset::ClaudeLegacy:
         return "best";

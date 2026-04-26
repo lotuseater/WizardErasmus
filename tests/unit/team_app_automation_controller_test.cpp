@@ -652,7 +652,7 @@ TEST(TeamAppAutomationControllerTest, SetAgentModelOverrideUsesSelectedAgentWhen
 
     writeFile(
         storage.automation_cmd_path,
-        json{{"seq", 1}, {"cmd", "set_agent_model_override"}, {"model", "gpt-5.4"}}.dump());
+        json{{"seq", 1}, {"cmd", "set_agent_model_override"}, {"model", "gpt-5.5"}}.dump());
 
     controller.poll(storage.asState(), wf);
 
@@ -660,9 +660,9 @@ TEST(TeamAppAutomationControllerTest, SetAgentModelOverrideUsesSelectedAgentWhen
     ASSERT_FALSE(responses.empty());
     EXPECT_EQ(responses.back().value("status", std::string{}), "ok");
     EXPECT_EQ(responses.back().value("agent_id", std::string{}), "worker-7");
-    EXPECT_EQ(responses.back().value("model", std::string{}), "gpt-5.4");
+    EXPECT_EQ(responses.back().value("model", std::string{}), "gpt-5.5");
     EXPECT_EQ(delegate.model_override_agent, "worker-7");
-    EXPECT_EQ(delegate.model_override_value, "gpt-5.4");
+    EXPECT_EQ(delegate.model_override_value, "gpt-5.5");
 }
 
 TEST(TeamAppAutomationControllerTest, SnapshotIncludesStructuredWorkflowHealthCounters) {

@@ -122,7 +122,7 @@ def test_team_app_ps_selftest_can_apply_console_style_setting_commands():
                 "launcher gemini",
                 "fenrus default",
                 "set dangerous on",
-                "set model gpt-5.4",
+                "set model gpt-5.5",
                 "set reasoning high",
             ]
         ),
@@ -131,13 +131,13 @@ def test_team_app_ps_selftest_can_apply_console_style_setting_commands():
     assert payload["startup_profile"]["launcher"] == "gemini"
     assert "fenrus" not in payload["startup_profile"]
     assert payload["startup_profile"]["dangerous_mode"] is True
-    assert payload["startup_profile"]["model"] == "gpt-5.4"
+    assert payload["startup_profile"]["model"] == "gpt-5.5"
     assert payload["startup_profile"]["reasoning_effort"] == "high"
     assert [row["command"] for row in payload["command_results"]] == [
         "launcher gemini",
         "fenrus default",
         "set dangerous on",
-        "set model gpt-5.4",
+        "set model gpt-5.5",
         "set reasoning high",
     ]
 
