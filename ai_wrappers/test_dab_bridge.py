@@ -121,6 +121,50 @@ def test_console_injection_waits_for_slow_terminal_refresh(monkeypatch, tmp_path
     assert calls == [("console_text", "go on"), ("console_text", "\r"), ("console_keys", "{ENTER}")]
 
 
+def test_console_injection_tries_child_console_owner(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Child Console",
+        transport="dab-background-first",
+        capabilities=["write_input"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
+    calls: list[tuple[int, str, str]] = []
+    observed = {"count": 0}
+
+    def fake_children(pid: int) -> list[dict]:
+        if pid == 4242:
+            return [{"ProcessId": 5001, "Name": "cmd.exe", "CommandLine": "codex.cmd resume"}]
+        return []
+
+    def fake_observer() -> str:
+        observed["count"] += 1
+        return "after" if observed["count"] > 11 else "before"
+
+    monkeypatch.setattr(dab_bridge, "_direct_child_processes", fake_children)
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_console_text", lambda pid, text: calls.append((pid, "console_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: calls.append((pid, "console_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_text", lambda hwnd, text: calls.append((hwnd, "post_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: calls.append((hwnd, "post_keys", keys)) or {"status": "ok"})
+
+    injector = dab_bridge.build_dab_injector(99, observer=fake_observer, session_id=str(session["session_id"]))
+    injector("go on")
+
+    assert calls == [
+        (4242, "console_text", "go on"),
+        (4242, "console_text", "\r"),
+        (4242, "console_keys", "{ENTER}"),
+        (5001, "console_text", "go on"),
+        (5001, "console_text", "\r"),
+        (5001, "console_keys", "{ENTER}"),
+    ]
+
+
 def test_build_dab_injector_falls_back_to_focus_when_background_does_not_change(monkeypatch):
     calls: list[tuple[str, str]] = []
 

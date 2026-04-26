@@ -10,6 +10,8 @@ emits one JSON object per call (see ``src/mcp/wizard_mcp_server.py:run_dab``).
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import subprocess
@@ -167,12 +169,12 @@ def _inject_text_with_fallback(
     allow_focus_fallback: bool = True,
 ) -> str:
     before = observer() if observer is not None else None
-    if console_pid:
-        dab_console_text(int(console_pid), text)
+    for pid in _candidate_console_pids(console_pid):
+        dab_console_text(pid, text)
         time.sleep(0.1)
-        dab_console_text(int(console_pid), "\r")
+        dab_console_text(pid, "\r")
         time.sleep(0.05)
-        dab_console_keys(int(console_pid), "{ENTER}")
+        dab_console_keys(pid, "{ENTER}")
         if _background_change_verified(observer, before, attempts=10, delay=0.5):
             return "console_success"
     dab_post_text(hwnd, text)
@@ -197,8 +199,8 @@ def _press_keys_with_fallback(
     allow_focus_fallback: bool = True,
 ) -> str:
     before = observer() if observer is not None else None
-    if console_pid:
-        dab_console_keys(int(console_pid), keys)
+    for pid in _candidate_console_pids(console_pid):
+        dab_console_keys(pid, keys)
         if _background_change_verified(observer, before, attempts=10, delay=0.5):
             return "console_success"
     dab_post_keys(hwnd, keys)
@@ -226,6 +228,62 @@ def _background_change_verified(
         if after != before:
             return True
     return False
+
+
+def _direct_child_processes(pid: int) -> list[dict]:
+    if not pid or os.name != "nt":
+        return []
+    try:
+        result = subprocess.run(
+            [
+                "wmic",
+                "process",
+                "where",
+                f"ParentProcessId={int(pid)}",
+                "get",
+                "ProcessId,ParentProcessId,Name,CommandLine",
+                "/FORMAT:CSV",
+            ],
+            capture_output=True,
+            timeout=3,
+            text=True,
+        )
+    except Exception:
+        return []
+    if result.returncode != 0 or not result.stdout.strip():
+        return []
+    reader = csv.DictReader(io.StringIO(result.stdout.lstrip("\ufeff\r\n")))
+    return [dict(row) for row in reader if row.get("ProcessId")]
+
+
+def _candidate_console_pids(root_pid: int | None) -> list[int]:
+    if not root_pid:
+        return []
+    root = int(root_pid)
+    candidates: list[int] = [root]
+    seen = {root}
+    queue = [root]
+    while queue and len(seen) < 12:
+        current = queue.pop(0)
+        for child in _direct_child_processes(current):
+            try:
+                child_pid = int(child.get("ProcessId") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not child_pid or child_pid in seen:
+                continue
+            seen.add(child_pid)
+            name = str(child.get("Name") or "").lower()
+            command_line = str(child.get("CommandLine") or "").lower()
+            if name not in {"conhost.exe", "python.exe"}:
+                candidates.append(child_pid)
+            if (
+                name in {"pwsh.exe", "powershell.exe", "cmd.exe", "node.exe"}
+                or "codex" in command_line
+                or "claude" in command_line
+            ):
+                queue.append(child_pid)
+    return candidates
 
 
 def build_dab_injector(
