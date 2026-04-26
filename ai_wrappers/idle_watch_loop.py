@@ -93,6 +93,7 @@ _LOOP_OPTION_ARITY: dict[str, int] = {
     "--plan-mode-prefix": 1,
     "--no-plan-mode-switch": 0,
     "--initial-nudge": 0,
+    "--allow-focus-fallback": 0,
     "--help": 0,
     "-h": 0,
 }
@@ -1269,6 +1270,7 @@ def run_wrapper_loop(
     attach_args = [
         *normalized_loop_args,
         "--initial-nudge",
+        "--allow-focus-fallback",
         "--mode",
         "dab",
         "--hwnd",
@@ -1325,6 +1327,8 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
                    help="Shortcut for --plan-mode-prefix ''.")
     p.add_argument("--initial-nudge", action="store_true",
                    help="Immediately send the nudge once an attached session is ready.")
+    p.add_argument("--allow-focus-fallback", action="store_true",
+                   help="Allow session-id guarded focus+typing fallback when background delivery fails.")
     return p
 
 
@@ -1456,6 +1460,7 @@ def run_cli(argv: Sequence[str]) -> int:
                 args.window,
                 args.hwnd,
                 session_id=args.session_id,
+                allow_focus_fallback=args.allow_focus_fallback,
             )
         except Exception as exc:  # pragma: no cover - requires DAB
             print(f"[loop] DAB setup failed: {exc}", file=sys.stderr)

@@ -1082,7 +1082,7 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
     assert isinstance(launched["creationflags"], int)
     assert captured["trust_paths"] == [str(Path.cwd())]
     assert captured["argv"] == [
-        "--period", "60", "--initial-nudge", "--mode", "dab", "--hwnd", "4242", "--session-id", "sess-1",
+        "--period", "60", "--initial-nudge", "--allow-focus-fallback", "--mode", "dab", "--hwnd", "4242", "--session-id", "sess-1",
     ]
     assert captured["regex"].startswith("^")
     assert captured["bootstrap_called"] is True

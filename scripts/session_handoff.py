@@ -697,9 +697,12 @@ def build_resume_command(
     return command
 
 
-def _windows_terminal_command(command: Sequence[str], cwd: str) -> list[str]:
+DEFAULT_VISIBLE_TERMINAL_WINDOW = "WizardLoopSessions"
+
+
+def _windows_terminal_command(command: Sequence[str], cwd: str, *, window_name: str = DEFAULT_VISIBLE_TERMINAL_WINDOW) -> list[str]:
     command_text = subprocess.list2cmdline(list(command))
-    return ["wt.exe", "-w", "new", "new-tab", "-d", cwd, "powershell.exe", "-NoExit", "-Command", command_text]
+    return ["wt.exe", "-w", window_name, "new-tab", "-d", cwd, "powershell.exe", "-NoExit", "-Command", command_text]
 
 
 def launch_resume(
@@ -710,19 +713,21 @@ def launch_resume(
     max_seconds: float,
     dry_run: bool,
     visible_terminal: bool = False,
+    terminal_window: str = DEFAULT_VISIBLE_TERMINAL_WINDOW,
 ) -> dict[str, Any]:
     try:
         command = build_resume_command(candidate, loop=loop, period=period, max_seconds=max_seconds)
     except ValueError as exc:
         return {"status": "error", "msg": str(exc), "candidate": asdict(candidate)}
     cwd = candidate.cwd or os.getcwd()
-    launch_command = _windows_terminal_command(command, cwd) if visible_terminal and os.name == "nt" else command
+    launch_command = _windows_terminal_command(command, cwd, window_name=terminal_window) if visible_terminal and os.name == "nt" else command
     result = {
         "status": "dry_run" if dry_run else "launched",
         "command": command,
         "launch_command": launch_command,
         "cwd": cwd,
         "visible_terminal": visible_terminal,
+        "terminal_window": terminal_window if visible_terminal else "",
     }
     if dry_run:
         return result
@@ -879,6 +884,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--period", type=float, default=None, help="Loop period seconds; omit to use the wrapper default")
             p.add_argument("--max-seconds", type=float, default=0.0)
             p.add_argument("--visible-terminal", action="store_true", help="Open the resumed session in a visible Windows Terminal window")
+            p.add_argument("--terminal-window", default=DEFAULT_VISIBLE_TERMINAL_WINDOW, help="Windows Terminal window name for visible loop tabs")
         if name in {"close-original", "handoff"}:
             p.add_argument("--close-original", action="store_true")
             p.add_argument("--confirm-close-original", action="store_true")
@@ -939,6 +945,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_seconds=args.max_seconds,
             dry_run=args.dry_run,
             visible_terminal=args.visible_terminal,
+            terminal_window=args.terminal_window,
         )
         payload["candidate"] = asdict(candidate)
         _print(payload, json_mode=args.json)
@@ -967,6 +974,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_seconds=args.max_seconds,
             dry_run=args.dry_run,
             visible_terminal=args.visible_terminal,
+            terminal_window=args.terminal_window,
         )
         payload["steps"].append({"resume_loop": launch})
         if args.monitor_seconds:
