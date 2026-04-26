@@ -102,6 +102,7 @@ _LOOP_OPTION_ARITY: dict[str, int] = {
     "--initial-nudge": 0,
     "--no-bootstrap": 0,
     "--with-bootstrap": 0,
+    "--provider": 1,
     "--prompt-idle-timeout": 1,
     "--help": 0,
     "-h": 0,
@@ -1161,6 +1162,7 @@ def bootstrap_loop_session(
     timeout: float = DEFAULT_BOOTSTRAP_WAIT_TIMEOUT,
     poll_period: float = DEFAULT_BOOTSTRAP_POLL_PERIOD,
     permissions_command: str = DEFAULT_PERMISSIONS_BOOTSTRAP,
+    prompt_clear_keys: str = DEFAULT_PROMPT_CLEAR_KEYS,
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> bool:
@@ -1182,6 +1184,8 @@ def bootstrap_loop_session(
             sleep_fn(poll_period)
             continue
         if not permissions_requested:
+            if prompt_clear_keys and press_keys is not None:
+                press_keys(prompt_clear_keys)
             injector(permissions_command)
             permissions_requested = True
         if clock() >= deadline:
@@ -1225,7 +1229,7 @@ def classify_terminal_state(
     normalized = (provider or "codex").strip().lower()
     if normalized == "claude":
         state = classify_claude_terminal_state(snapshot)
-        if state in {"trust_prompt", "permissions_prompt", "generic_question"}:
+        if state in {"trust_prompt", "permissions_prompt", "approval_prompt", "generic_question"}:
             return "question"
         if state == "no_claude":
             return "no_codex"
@@ -1406,6 +1410,13 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
                         "is Claude (or any non-Codex CLI) launched with "
                         "permissions already configured externally — e.g. "
                         "Claude with --dangerously-skip-permissions.")
+    p.add_argument("--provider", type=str, default="codex",
+                   choices=("codex", "claude"),
+                   help="Which prompt-classifier to use. 'codex' (default) "
+                        "looks for Codex-shaped prompts; 'claude' looks for "
+                        "Claude Code prompts. Plain pwsh (no agent) will be "
+                        "classified as 'no_codex' / 'no_claude' and the loop "
+                        "will skip nudges, regardless of provider.")
     return p
 
 
@@ -1503,19 +1514,26 @@ def maybe_send_initial_nudge(
     observer: Callable[[], str],
     injector: Callable[[str], None],
     *,
+    press_keys: Optional[Callable[[str], None]] = None,
     nudge: str,
     plan_mode_prefix: str = "",
+    prompt_clear_keys: str = DEFAULT_PROMPT_CLEAR_KEYS,
+    provider: str = "codex",
     menu_detector: Optional[Callable[[str], Optional[MenuDecision]]] = default_menu_detector,
     sleep_fn: Callable[[float], None] = time.sleep,
     menu_type_gap: float = 0.5,
 ) -> bool:
     snapshot = observer()
-    if classify_terminal_state(snapshot, menu_detector) != "codex":
+    if classify_terminal_state(snapshot, menu_detector, provider) != "codex":
         return False
+    if prompt_clear_keys and press_keys is not None:
+        press_keys(prompt_clear_keys)
     if plan_mode_prefix:
         injector(plan_mode_prefix)
         if menu_type_gap:
             sleep_fn(menu_type_gap)
+        if prompt_clear_keys and press_keys is not None:
+            press_keys(prompt_clear_keys)
     injector(nudge)
     return True
 
@@ -1549,8 +1567,11 @@ def run_cli(argv: Sequence[str]) -> int:
         maybe_send_initial_nudge(
             observer,
             injector,
+            press_keys=press_keys,
             nudge=args.text,
             plan_mode_prefix=plan_prefix,
+            prompt_clear_keys=args.prompt_clear_keys,
+            provider=args.provider,
             menu_detector=menu_detector,
         )
     loop = IdleWatchLoop(
@@ -1565,6 +1586,7 @@ def run_cli(argv: Sequence[str]) -> int:
         plan_mode_prefix=plan_prefix,
         prompt_clear_keys=args.prompt_clear_keys,
         prompt_idle_timeout=args.prompt_idle_timeout,
+        provider=args.provider,
     )
     loop.run(max_ticks=args.max_ticks, max_seconds=args.max_seconds)
     return 0

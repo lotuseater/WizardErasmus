@@ -512,6 +512,12 @@ def test_classify_terminal_state_distinguishes_codex_shell_and_questions():
     assert classify_terminal_state("Codex session ready\nType your message") == "codex"
 
 
+def test_classify_terminal_state_uses_claude_provider():
+    assert classify_terminal_state("PS C:\\repo> ", provider="claude") == "no_codex"
+    assert classify_terminal_state("Claude Sonnet ready\nType your message", provider="claude") == "codex"
+    assert classify_terminal_state("Allow this action?\n1. Yes\n2. No", provider="claude") == "question"
+
+
 def test_default_menu_detector_ignores_non_menu_text():
     assert default_menu_detector("") is None
     assert default_menu_detector("Just some running codex output here.") is None
@@ -730,7 +736,7 @@ def test_bootstrap_loop_session_answers_trust_then_requests_permissions_and_sele
 
     assert ok is True
     assert injections == [DEFAULT_PERMISSIONS_BOOTSTRAP]
-    assert keypresses == ["{ENTER}", "{DOWN}", "{DOWN}", "{ENTER}"]
+    assert keypresses == ["{ENTER}", DEFAULT_PROMPT_CLEAR_KEYS, "{DOWN}", "{DOWN}", "{ENTER}"]
 
 
 def test_bootstrap_loop_session_answers_directory_trust_then_requests_permissions_and_selects_full():
@@ -756,7 +762,7 @@ def test_bootstrap_loop_session_answers_directory_trust_then_requests_permission
 
     assert ok is True
     assert injections == [DEFAULT_PERMISSIONS_BOOTSTRAP]
-    assert keypresses == ["{ENTER}", "{DOWN}", "{DOWN}", "{ENTER}"]
+    assert keypresses == ["{ENTER}", DEFAULT_PROMPT_CLEAR_KEYS, "{DOWN}", "{DOWN}", "{ENTER}"]
 
 
 def test_bootstrap_loop_session_answers_sandbox_setup_before_permissions():
@@ -782,7 +788,7 @@ def test_bootstrap_loop_session_answers_sandbox_setup_before_permissions():
 
     assert ok is True
     assert injections == [DEFAULT_PERMISSIONS_BOOTSTRAP]
-    assert keypresses == ["{ENTER}", "{DOWN}", "{DOWN}", "{ENTER}"]
+    assert keypresses == ["{ENTER}", DEFAULT_PROMPT_CLEAR_KEYS, "{DOWN}", "{DOWN}", "{ENTER}"]
 
 
 def test_bootstrap_permissions_session_uses_current_highlight_for_full_access():
@@ -1423,11 +1429,13 @@ def test_run_wrapper_loop_does_not_duplicate_user_permission_args(monkeypatch):
 
 def test_maybe_send_initial_nudge_sends_plan_prefix_then_nudge():
     injections: list[str] = []
+    keypresses: list[str] = []
     sleeps: list[float] = []
 
     sent = maybe_send_initial_nudge(
         lambda: "Codex session ready\nType your message\n› ",
         injections.append,
+        press_keys=keypresses.append,
         nudge="go on",
         plan_mode_prefix="/plan",
         sleep_fn=sleeps.append,
@@ -1435,7 +1443,24 @@ def test_maybe_send_initial_nudge_sends_plan_prefix_then_nudge():
 
     assert sent is True
     assert injections == ["/plan", "go on"]
+    assert keypresses == [DEFAULT_PROMPT_CLEAR_KEYS, DEFAULT_PROMPT_CLEAR_KEYS]
     assert sleeps == [0.5]
+
+
+def test_maybe_send_initial_nudge_uses_claude_provider():
+    injections: list[str] = []
+
+    sent = maybe_send_initial_nudge(
+        lambda: "Claude Sonnet ready\nType your message\n> ",
+        injections.append,
+        nudge="go on",
+        plan_mode_prefix="",
+        provider="claude",
+        sleep_fn=lambda _seconds: None,
+    )
+
+    assert sent is True
+    assert injections == ["go on"]
 
 
 def test_maybe_send_initial_nudge_refuses_question_screen():
