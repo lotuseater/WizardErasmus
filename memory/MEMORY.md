@@ -28,4 +28,4 @@
 - `docs/repo_navigation_index.md` is the first-pass repo map.
 - `docs/mcp_navigation_index.md` is the first-pass MCP-side map.
 - `memory/DECISIONS.md` holds policy and tradeoff decisions; keep transient rollout details out of this file.
-- For large Python/C++ file refactors, run `python tools/slicing_planner.py <file> --markdown-out docs/_generated_<name>_slicing.md` before choosing seams; pair it with the `large-file-slicing` skill and the managed `large_file_slicing` hook in reasonable cases.
+- For large Python/C++ file refactors, run `python tools/slicing_planner.py <file> --markdown-out docs/_generated_<name>_slicing.md` before choosing seams; pair it with the `large-file-slicing` skill. Claude has an advisory UserPromptSubmit hook for this; Codex native hooks stay tool-event-only.

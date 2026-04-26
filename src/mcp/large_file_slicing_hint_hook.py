@@ -32,41 +32,51 @@ def _resolve(cwd: str, raw: str) -> Path:
     return path
 
 
+def _event_text(event: dict, *keys: str) -> str:
+    for key in keys:
+        value = event.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
 def main() -> int:
     try:
         event = json.load(sys.stdin)
+        if not isinstance(event, dict):
+            return 0
+        prompt = _event_text(event, "prompt", "userPrompt", "message")
+        if not prompt or prompt.startswith("/") or not TRIGGER_RE.search(prompt):
+            return 0
+        cwd = _event_text(event, "cwd", "workingDirectory", "workspace")
+        if not cwd:
+            cwd = os.getcwd()
+        candidates = []
+        for raw in FILE_RE.findall(prompt):
+            path = _resolve(cwd, raw)
+            lines = _line_count(path)
+            if lines >= 1500:
+                rel = raw.replace("\\", "/")
+                candidates.append((rel, lines))
+        if not candidates:
+            lowered = prompt.lower()
+            if not any(term in lowered for term in ("large file", "big file", "3000", "5000", "10000")):
+                return 0
+        file_hint = "\n".join(f"- `{path}` ({lines} lines)" for path, lines in candidates[:6])
+        if not file_hint:
+            file_hint = "- no explicit large source path found; run `rg --files` and choose the target before slicing"
+        context = (
+            "<large-file-slicing>\n"
+            "Use the `large-file-slicing` skill before this refactor. In reasonable cases, run:\n"
+            "`python tools/slicing_planner.py <large .py/.cpp file> --markdown-out docs/_generated_<name>_slicing.md`\n"
+            "Then extract a ranked cohesive family or promote C++ helpers atomically before slicing.\n"
+            f"Candidate paths:\n{file_hint}\n"
+            "</large-file-slicing>"
+        )
+        print(json.dumps({"additionalContext": context}))
+        return 0
     except Exception:
         return 0
-    if not isinstance(event, dict):
-        return 0
-    prompt = str(event.get("prompt") or "")
-    if not prompt or prompt.startswith("/") or not TRIGGER_RE.search(prompt):
-        return 0
-    cwd = str(event.get("cwd") or os.getcwd())
-    candidates = []
-    for raw in FILE_RE.findall(prompt):
-        path = _resolve(cwd, raw)
-        lines = _line_count(path)
-        if lines >= 1500:
-            rel = raw.replace("\\", "/")
-            candidates.append((rel, lines))
-    if not candidates:
-        lowered = prompt.lower()
-        if not any(term in lowered for term in ("large file", "big file", "3000", "5000", "10000")):
-            return 0
-    file_hint = "\n".join(f"- `{path}` ({lines} lines)" for path, lines in candidates[:6])
-    if not file_hint:
-        file_hint = "- no explicit large source path found; run `rg --files` and choose the target before slicing"
-    context = (
-        "<large-file-slicing>\n"
-        "Use the `large-file-slicing` skill before this refactor. In reasonable cases, run:\n"
-        "`python tools/slicing_planner.py <large .py/.cpp file> --markdown-out docs/_generated_<name>_slicing.md`\n"
-        "Then extract a ranked cohesive family or promote C++ helpers atomically before slicing.\n"
-        f"Candidate paths:\n{file_hint}\n"
-        "</large-file-slicing>"
-    )
-    print(json.dumps({"additionalContext": context}))
-    return 0
 
 
 if __name__ == "__main__":

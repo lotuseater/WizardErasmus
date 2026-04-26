@@ -95,6 +95,29 @@ std::string TeamWorkflowController::validationAgentId() const {
     return s_.validation_agent_id.empty() ? std::string("fenrus") : s_.validation_agent_id;
 }
 
+std::string TeamWorkflowController::buildApprovalState(const std::string& agent_id) const {
+    auto review_it = s_.completion_review_states.find(agent_id);
+    if (review_it == s_.completion_review_states.end()) {
+        auto finished_it = s_.worker_finished.find(agent_id);
+        return (finished_it != s_.worker_finished.end() && finished_it->second) ? "approved" : "none";
+    }
+
+    const CompletionReviewState& state = review_it->second;
+    if (!state.primary_review_complete) {
+        return "awaiting_primary_review";
+    }
+    if (state.primary_wants_revision) {
+        return "revision_requested";
+    }
+    if (!state.secondary_reviewer.empty() && !state.secondary_review_complete) {
+        return "awaiting_secondary_review";
+    }
+    if (state.secondary_wants_revision) {
+        return "revision_requested";
+    }
+    return "approved";
+}
+
 std::string TeamWorkflowController::leaderBaselineStatus(const std::string& leader_id) const {
     if (!isLeaderId(leader_id)) {
         return "waiting";

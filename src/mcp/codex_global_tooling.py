@@ -30,20 +30,17 @@ HOOK_DEFINITIONS: dict[str, dict[str, Any]] = {
         "matcher": "Bash|exec_command",
         "script": REPO_ROOT / "src" / "mcp" / "commit_guard_hook.py",
     },
-    "large_file_slicing": {
-        "event": "UserPromptSubmit",
-        "matcher": "",
-        "script": REPO_ROOT / "src" / "mcp" / "large_file_slicing_hint_hook.py",
-    },
 }
+
+HOOK_RUNNER = REPO_ROOT / "src" / "mcp" / "codex_failopen_hook_runner.py"
 
 HOOK_PROFILES: dict[str, list[str]] = {
     "global_safe": ["syntax_check", "edit_quality"],
     "quality_only": ["syntax_check", "edit_quality"],
     "visual_stage": ["syntax_check", "edit_quality", "visual_verify"],
     "commit_stage": ["syntax_check", "edit_quality", "commit_guard"],
-    "refactor_safe": ["syntax_check", "edit_quality", "large_file_slicing"],
-    "full_stage": ["syntax_check", "edit_quality", "visual_verify", "commit_guard", "large_file_slicing"],
+    "refactor_safe": ["syntax_check", "edit_quality"],
+    "full_stage": ["syntax_check", "edit_quality", "visual_verify", "commit_guard"],
 }
 
 
@@ -97,7 +94,7 @@ def build_hooks_config(
             raise ValueError(f"unknown native hook: {hook_name}")
         event = definition["event"]
         matcher = definition["matcher"]
-        command = f'"{python_executable}" "{definition["script"]}"'
+        command = f'"{python_executable}" "{HOOK_RUNNER}" "{definition["script"]}"'
         event_bucket = grouped.setdefault(event, {})
         matcher_bucket = event_bucket.setdefault(matcher, [])
         matcher_bucket.append({

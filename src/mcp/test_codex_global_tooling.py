@@ -18,12 +18,21 @@ def test_build_hooks_config_for_syntax_check_contains_expected_matcher():
     entries = payload["hooks"]["PostToolUse"]
     assert entries[0]["matcher"] == "Edit|Write|MultiEdit"
     command = entries[0]["hooks"][0]["command"]
+    assert "codex_failopen_hook_runner.py" in command
     assert "syntax_check_hook.py" in command
 
 
 def test_resolve_enabled_hooks_profile_expands_global_safe():
     resolved = tooling.resolve_enabled_hooks(profile="global_safe")
     assert resolved == ["syntax_check", "edit_quality"]
+
+
+def test_refactor_safe_profile_stays_tool_event_only():
+    resolved = tooling.resolve_enabled_hooks(profile="refactor_safe")
+    payload = tooling.build_hooks_config(resolved, python_executable=sys.executable)
+
+    assert set(payload["hooks"]) == {"PostToolUse"}
+    assert "large_file_slicing_hint_hook.py" not in json.dumps(payload)
 
 
 def test_resolve_enabled_hooks_profile_and_explicit_dedup():

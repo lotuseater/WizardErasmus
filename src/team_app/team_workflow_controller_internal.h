@@ -2,6 +2,7 @@
 
 #include "team_workflow_state.h"
 
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,31 @@ inline WorkerSubplanState::LaneStateSnapshot makeLaneStateSnapshot(
     snapshot.round_objective = "Bind scope and produce the first concrete artifact.";
     snapshot.convergence_status = "needs_rework";
     return snapshot;
+}
+
+inline unsigned long long envUnsignedLongLongOrDefault(const char* name,
+                                                       unsigned long long fallback) {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    try {
+        return std::stoull(raw);
+    } catch (...) {
+        return fallback;
+    }
+}
+
+inline double envDoubleOrDefault(const char* name, double fallback) {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    try {
+        return std::stod(raw);
+    } catch (...) {
+        return fallback;
+    }
 }
 
 }  // namespace team_app

@@ -33,6 +33,7 @@ set(team_app_core_obj_sources
     team_workflow_directives.cpp
     team_workflow_phases.cpp
     team_workflow_planning_graph.cpp
+    team_workflow_oversight.cpp
     team_workflow_resume.cpp
     team_workflow_review_decisions.cpp
     team_workflow_review_gates.cpp
@@ -61,6 +62,7 @@ set(team_app_windows_sources
     app_window_layout.cpp
     app_window_rendering.cpp
     app_window_followup.cpp
+    app_window_oversight.cpp
     app_window_ui_creation.cpp  # Phase E1.1
     app_window_profile.cpp      # Phase E1.2
     document_model.cpp

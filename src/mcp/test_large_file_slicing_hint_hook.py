@@ -39,3 +39,27 @@ def test_small_or_unrelated_prompt_is_quiet(tmp_path: Path) -> None:
 
     assert proc.returncode == 0
     assert proc.stdout == ""
+
+
+def test_alternate_prompt_event_keys_emit_hint(tmp_path: Path) -> None:
+    target = tmp_path / "huge.cpp"
+    target.write_text("int x;\n" * 1600, encoding="utf-8")
+
+    proc = _run({"userPrompt": "please refactor huge.cpp", "workingDirectory": str(tmp_path)})
+
+    assert proc.returncode == 0
+    payload = json.loads(proc.stdout)
+    assert "huge.cpp" in payload["additionalContext"]
+
+
+def test_malformed_input_fails_open() -> None:
+    proc = subprocess.run(
+        [sys.executable, str(HOOK)],
+        input="not-json",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0
+    assert proc.stdout == ""
