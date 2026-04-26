@@ -156,7 +156,17 @@ def _is_generic_terminal_chrome_text(text: str) -> bool:
     )
     if any(marker in lower for marker in terminal_markers):
         return False
-    generic = {"text area", "система", "згорнути", "розгорнути", "закрити"}
+    generic = {
+        "text area",
+        "система",
+        "згорнути",
+        "розгорнути",
+        "закрити",
+        "перемістити вгору",
+        "перемістити вниз",
+        "move up",
+        "move down",
+    }
     generic_count = sum(1 for line in lines if line.lower() in generic)
     return generic_count > 0 and generic_count >= max(1, len(lines) // 2)
 

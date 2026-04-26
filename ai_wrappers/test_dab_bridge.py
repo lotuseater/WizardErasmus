@@ -64,6 +64,22 @@ def test_build_dab_observer_falls_back_from_generic_terminal_chrome(monkeypatch)
     assert calls == ["ocr"]
 
 
+def test_build_dab_observer_falls_back_from_localized_terminal_chrome(monkeypatch):
+    calls: list[str] = []
+
+    monkeypatch.setattr(dab_bridge, "dab_read_window_text", lambda hwnd: "Перемістити вгору")
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_ocr",
+        lambda hwnd: calls.append("ocr") or {"status": "ok", "text": "Plan mode (shift+tab to cycle)"},
+    )
+
+    observer = dab_bridge.build_dab_observer(42)
+
+    assert observer() == "Plan mode (shift+tab to cycle)"
+    assert calls == ["ocr"]
+
+
 def test_build_dab_injector_prefers_background_when_observer_changes(monkeypatch):
     calls: list[tuple[str, str]] = []
     snapshots = iter(["before", "after"])
