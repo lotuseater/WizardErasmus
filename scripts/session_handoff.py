@@ -742,6 +742,9 @@ def launch_resume(
         result["pid"] = proc.pid
         return result
     if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
+        command_text = subprocess.list2cmdline(list(command))
+        launch_command = ["powershell.exe", "-NoExit", "-Command", command_text]
+        result["launch_command"] = launch_command
         kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
     proc = subprocess.Popen(launch_command, **kwargs)
     result["pid"] = proc.pid
