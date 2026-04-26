@@ -34,6 +34,7 @@ set(team_app_core_obj_sources
     team_workflow_planning_graph.cpp
     team_workflow_resume.cpp
     team_workflow_review_gates.cpp
+    team_workflow_review_record.cpp
     team_workflow_status.cpp
     team_workflow_validation.cpp
     automation_controller.cpp
