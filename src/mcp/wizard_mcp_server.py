@@ -307,6 +307,9 @@ DAB_SCRIPT = os.environ.get("DAB_SCRIPT", os.path.join(
 DAB_VSCODE_SCRIPT = os.environ.get("DAB_VSCODE_SCRIPT", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "automation", "python", "dab_vscode.py"
 ))
+SESSION_HANDOFF_SCRIPT = os.environ.get("SESSION_HANDOFF_SCRIPT", os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts", "session_handoff.py"
+))
 
 # Inline DAB: import dab.py as module, call cmd_* directly.
 # Eliminates ~300-700ms subprocess overhead per call.
@@ -369,6 +372,33 @@ def run_dab_vscode(*args, timeout=30) -> dict:
         return {"status": "ok"}
     except subprocess.TimeoutExpired:
         return {"status": "error", "msg": f"DAB VS Code command timed out after {timeout}s"}
+    except Exception as e:
+        return {"status": "error", "msg": str(e)}
+
+
+def run_session_handoff(*args, timeout=60) -> dict:
+    """Run the shared session handoff CLI and return parsed JSON."""
+    try:
+        result = subprocess.run(
+            [sys.executable, SESSION_HANDOFF_SCRIPT, *[str(a) for a in args], "--json"],
+            capture_output=True,
+            timeout=timeout,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if result.stdout.strip():
+            payload = json.loads(result.stdout)
+        else:
+            payload = {"status": "ok" if result.returncode == 0 else "error"}
+        payload.setdefault("returncode", result.returncode)
+        if result.stderr.strip():
+            payload.setdefault("stderr", result.stderr.strip())
+        if result.returncode != 0 and payload.get("status") == "ok":
+            payload["status"] = "error"
+        return payload
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "msg": f"session handoff command timed out after {timeout}s"}
     except Exception as e:
         return {"status": "error", "msg": str(e)}
 
@@ -541,6 +571,134 @@ def tool(name: str, description: str, properties: dict, required: list[str] = No
         })
         return func
     return decorator
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  TERMINAL SESSION HANDOFF TOOLS
+# ═══════════════════════════════════════════════════════════════════════
+
+def _session_selector_args(args: dict) -> list[str]:
+    out: list[str] = []
+    mapping = {
+        "provider": "--provider",
+        "session_id": "--session-id",
+        "managed_session_id": "--managed-session-id",
+        "project": "--project",
+        "title": "--title",
+        "match_text": "--match-text",
+        "hwnd": "--hwnd",
+        "process_pid": "--process-pid",
+        "limit": "--limit",
+    }
+    for key, flag in mapping.items():
+        value = args.get(key)
+        if value is not None and value != "":
+            out.extend([flag, str(value)])
+    if args.get("no_windows"):
+        out.append("--no-windows")
+    if args.get("include_non_interactive"):
+        out.append("--include-non-interactive")
+    if args.get("first"):
+        out.append("--first")
+    return out
+
+
+@tool("terminal_session_discover",
+      "Find Codex/Claude terminal sessions by text, project, title, hwnd, process, or session id. "
+      "Returns ranked candidates and does not launch or close anything.",
+      {"provider": {"type": "string", "description": "codex, claude, or empty for any"},
+       "session_id": {"type": "string", "description": "Codex/Claude resume session id"},
+       "managed_session_id": {"type": "string", "description": "Wizard managed terminal sidecar id"},
+       "project": {"type": "string", "description": "Project path/name fragment"},
+       "title": {"type": "string", "description": "Window/session title fragment"},
+       "match_text": {"type": "string", "description": "Text fragment from transcript or terminal"},
+       "hwnd": {"type": "number", "description": "Window handle"},
+       "process_pid": {"type": "number", "description": "Process id"},
+       "limit": {"type": "number", "description": "Maximum returned candidates"},
+       "no_windows": {"type": "boolean", "description": "Skip live DAB window discovery"},
+       "include_non_interactive": {"type": "boolean", "description": "Include Codex exec/non-interactive history"}})
+def terminal_session_discover(args):
+    return run_session_handoff("discover", *_session_selector_args(args), timeout=90)
+
+
+@tool("terminal_session_handoff",
+      "Resume or loop-resume a selected Codex/Claude session. Closing originals is opt-in and conservative.",
+      {"provider": {"type": "string"},
+       "session_id": {"type": "string"},
+       "managed_session_id": {"type": "string"},
+       "project": {"type": "string"},
+       "title": {"type": "string"},
+       "match_text": {"type": "string"},
+       "hwnd": {"type": "number"},
+       "process_pid": {"type": "number"},
+       "loop": {"type": "boolean", "description": "Use resume-loop instead of normal resume"},
+       "period": {"type": "number", "description": "Loop period seconds"},
+       "max_seconds": {"type": "number", "description": "Optional loop max seconds"},
+       "dry_run": {"type": "boolean", "description": "Build command but do not launch"},
+       "close_original": {"type": "boolean", "description": "Close original after handoff"},
+       "confirm_close_original": {"type": "boolean", "description": "Required to actually close original"},
+       "allow_focus_fallback": {"type": "boolean", "description": "Allow focus-stealing close fallback"},
+       "force_kill_original": {"type": "boolean", "description": "Use taskkill if graceful close is impossible"},
+       "no_windows": {"type": "boolean"},
+       "first": {"type": "boolean"}},
+      [])
+def terminal_session_handoff(args):
+    command = "handoff" if args.get("loop", True) else "resume"
+    cli = [command, *_session_selector_args({**args, "first": args.get("first", True)})]
+    if args.get("dry_run"):
+        cli.append("--dry-run")
+    if args.get("period"):
+        cli.extend(["--period", str(args["period"])])
+    if args.get("max_seconds"):
+        cli.extend(["--max-seconds", str(args["max_seconds"])])
+    if args.get("close_original"):
+        cli.append("--close-original")
+    if args.get("confirm_close_original"):
+        cli.append("--confirm-close-original")
+    if args.get("allow_focus_fallback"):
+        cli.append("--allow-focus-fallback")
+    if args.get("force_kill_original"):
+        cli.append("--force-kill-original")
+    return run_session_handoff(*cli, timeout=120)
+
+
+@tool("terminal_session_monitor",
+      "Monitor a managed Codex/Claude terminal session for healthy semantic state.",
+      {"managed_session_id": {"type": "string", "description": "Wizard managed terminal sidecar id"},
+       "provider": {"type": "string"},
+       "monitor_seconds": {"type": "number", "description": "Total seconds to monitor"},
+       "monitor_interval": {"type": "number", "description": "Seconds between checks"},
+       "no_windows": {"type": "boolean"}},
+      ["managed_session_id"])
+def terminal_session_monitor(args):
+    cli = ["monitor", *_session_selector_args({**args, "first": True})]
+    if args.get("monitor_seconds") is not None:
+        cli.extend(["--monitor-seconds", str(args["monitor_seconds"])])
+    if args.get("monitor_interval") is not None:
+        cli.extend(["--monitor-interval", str(args["monitor_interval"])])
+    return run_session_handoff(*cli, timeout=max(60, int(args.get("monitor_seconds") or 0) + 30))
+
+
+@tool("terminal_session_close_original",
+      "Gracefully close a selected original terminal session. Requires confirm_close_original=true.",
+      {"managed_session_id": {"type": "string"},
+       "session_id": {"type": "string"},
+       "hwnd": {"type": "number"},
+       "provider": {"type": "string"},
+       "confirm_close_original": {"type": "boolean"},
+       "allow_focus_fallback": {"type": "boolean"},
+       "force_kill_original": {"type": "boolean"},
+       "first": {"type": "boolean"}},
+      [])
+def terminal_session_close_original(args):
+    cli = ["close-original", *_session_selector_args({**args, "first": args.get("first", True)})]
+    if args.get("confirm_close_original"):
+        cli.append("--confirm-close-original")
+    if args.get("allow_focus_fallback"):
+        cli.append("--allow-focus-fallback")
+    if args.get("force_kill_original"):
+        cli.append("--force-kill-original")
+    return run_session_handoff(*cli, timeout=60)
 
 
 # ═══════════════════════════════════════════════════════════════════════

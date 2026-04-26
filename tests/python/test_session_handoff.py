@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from scripts import session_handoff
+
+
+def _write_codex_session(root: Path, *, session_id: str, cwd: str, user: str, assistant: str = "") -> Path:
+    path = root / "sessions" / "2026" / "04" / "26" / f"rollout-2026-04-26T12-00-00-{session_id}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {
+            "timestamp": "2026-04-26T12:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": session_id,
+                "timestamp": "2026-04-26T12:00:00Z",
+                "cwd": cwd,
+                "source": "cli",
+            },
+        },
+        {
+            "timestamp": "2026-04-26T12:00:01Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": user}],
+            },
+        },
+    ]
+    if assistant:
+        rows.append(
+            {
+                "timestamp": "2026-04-26T12:00:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": assistant}],
+                },
+            }
+        )
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_managed(root: Path, *, session_id: str, provider: str = "codex", cwd: str = r"C:\Repo", title: str = "Repo") -> Path:
+    path = root / "wizard_sidecars" / "managed_terminals" / f"{session_id}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "session_id": session_id,
+        "provider": provider,
+        "cwd": cwd,
+        "window_title": title,
+        "hwnd": 123,
+        "process_pid": 456,
+        "updated_at": 1_777_000_000,
+        "state": "attached",
+        "semantic_state": "codex_ready",
+        "last_text_preview": "Codex session ready",
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _write_claude_session(root: Path, *, session_id: str, cwd: str, user: str) -> Path:
+    path = root / "projects" / "C--Repo" / f"{session_id}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-04-26T12:00:00Z", "sessionId": session_id, "content": user},
+        {
+            "type": "user",
+            "timestamp": "2026-04-26T12:00:01Z",
+            "cwd": cwd,
+            "sessionId": session_id,
+            "message": {"role": "user", "content": user},
+        },
+    ]
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    return path
+
+
+def test_discover_and_score_by_text_and_project(tmp_path, monkeypatch):
+    codex_home = tmp_path / ".codex"
+    _write_codex_session(
+        codex_home,
+        session_id="aaa",
+        cwd=r"C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus",
+        user="please work",
+        assistant="Current repo changes from this pass remain uncommitted.",
+    )
+    _write_codex_session(
+        codex_home,
+        session_id="bbb",
+        cwd=r"C:\Users\Oleh\Documents\GitHub\Other",
+        user="different",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    rows = session_handoff.score_candidates(
+        session_handoff.discover_all(include_windows=False),
+        provider="codex",
+        project="Wizard_Erasmus",
+        match_text="Current repo changes",
+    )
+
+    assert [row.session_id for row in rows] == ["aaa"]
+    assert rows[0].score >= 750
+    assert "text match" in rows[0].reason
+    assert "project match" in rows[0].reason
+
+
+def test_managed_sidecar_is_independently_discoverable(tmp_path, monkeypatch):
+    home = tmp_path / ".codex"
+    _write_managed(home, session_id="codex-1", cwd=r"C:\Repo\SlavaTask", title="SlavaTask")
+    monkeypatch.setenv("CODEX_HOME", str(home))
+
+    rows = session_handoff.score_candidates(
+        session_handoff.discover_all(include_windows=False),
+        managed_session_id="codex-1",
+    )
+
+    assert len(rows) == 1
+    assert rows[0].managed_session_id == "codex-1"
+    assert rows[0].hwnd == 123
+
+
+def test_claude_history_is_independently_discoverable(tmp_path, monkeypatch):
+    claude_home = tmp_path / ".claude"
+    _write_claude_session(claude_home, session_id="claude-abc", cwd=r"C:\Repo\ClaudeProject", user="continue the report")
+    monkeypatch.setenv("CLAUDE_HOME", str(claude_home))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+
+    rows = session_handoff.score_candidates(
+        session_handoff.discover_all(include_windows=False),
+        provider="claude",
+        project="ClaudeProject",
+        title="continue",
+    )
+
+    assert len(rows) == 1
+    assert rows[0].provider == "claude"
+    assert rows[0].session_id == "claude-abc"
+
+
+def test_non_interactive_codex_history_is_excluded_by_default(tmp_path, monkeypatch):
+    codex_home = tmp_path / ".codex"
+    path = _write_codex_session(codex_home, session_id="exec-id", cwd=r"C:\Repo", user="exec task")
+    lines = path.read_text(encoding="utf-8").splitlines()
+    meta = json.loads(lines[0])
+    meta["payload"]["source"] = "exec"
+    lines[0] = json.dumps(meta)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / ".claude"))
+
+    default_rows = session_handoff.score_candidates(session_handoff.discover_all(include_windows=False), project="Repo")
+    explicit_rows = session_handoff.score_candidates(
+        session_handoff.discover_all(include_windows=False),
+        project="Repo",
+        include_non_interactive=True,
+    )
+
+    assert default_rows == []
+    assert [row.session_id for row in explicit_rows] == ["exec-id"]
+
+
+def test_assistant_text_match_outranks_user_quote(tmp_path, monkeypatch):
+    codex_home = tmp_path / ".codex"
+    _write_codex_session(
+        codex_home,
+        session_id="old-answer",
+        cwd=r"C:\Repo",
+        user="work",
+        assistant="Current repo changes from this pass remain uncommitted.",
+    )
+    _write_codex_session(
+        codex_home,
+        session_id="new-quote",
+        cwd=r"C:\Repo",
+        user="please find text: Current repo changes from this pass remain uncommitted.",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / ".claude"))
+
+    rows = session_handoff.score_candidates(
+        session_handoff.discover_all(include_windows=False),
+        provider="codex",
+        match_text="Current repo changes from this pass remain uncommitted",
+    )
+
+    assert [row.session_id for row in rows] == ["old-answer", "new-quote"]
+    assert "assistant text match" in rows[0].reason
+
+
+def test_current_codex_thread_can_be_excluded(tmp_path, monkeypatch):
+    codex_home = tmp_path / ".codex"
+    _write_codex_session(codex_home, session_id="current", cwd=r"C:\Repo", user="current task")
+    _write_codex_session(codex_home, session_id="older", cwd=r"C:\Repo", user="older task")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / ".claude"))
+    monkeypatch.setenv("CODEX_THREAD_ID", "current")
+
+    rows = session_handoff.score_candidates(
+        session_handoff.discover_all(include_windows=False),
+        project="Repo",
+        exclude_session_ids={session_handoff.os.environ["CODEX_THREAD_ID"]},
+    )
+
+    assert [row.session_id for row in rows] == ["older"]
+
+
+def test_build_resume_loop_command():
+    candidate = session_handoff.SessionCandidate(provider="codex", score=1, session_id="019d-test", cwd=r"C:\Repo")
+
+    command = session_handoff.build_resume_command(candidate, loop=True, period=60, max_seconds=3600)
+
+    assert command == ["codex", "resume", "019d-test", "loop", "--period", "60", "--max-seconds", "3600"]
+
+
+def test_close_original_refuses_without_confirmation():
+    candidate = session_handoff.SessionCandidate(provider="codex", score=1, session_id="x", hwnd=123)
+
+    result = session_handoff.close_original(candidate, confirm=False)
+
+    assert result["status"] == "refused"
+    assert "--confirm-close-original" in result["msg"]
+
+
+def test_cli_discover_json_without_windows(tmp_path, monkeypatch, capsys):
+    codex_home = tmp_path / ".codex"
+    _write_codex_session(
+        codex_home,
+        session_id="aaa",
+        cwd=r"C:\Users\Oleh\Documents\GitHub\Serial_to_Google_Doc_topdown",
+        user="Serial task",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    rc = session_handoff.main(["discover", "--project", "Serial_to_Google_Doc_topdown", "--no-windows", "--json"])
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+    assert payload["candidates"][0]["session_id"] == "aaa"
+
+
+def test_cli_resume_loop_dry_run_selects_first(tmp_path, monkeypatch, capsys):
+    codex_home = tmp_path / ".codex"
+    _write_codex_session(codex_home, session_id="aaa", cwd=r"C:\Repo", user="Task A")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    rc = session_handoff.main(
+        [
+            "resume-loop",
+            "--session-id",
+            "aaa",
+            "--no-windows",
+            "--first",
+            "--dry-run",
+            "--period",
+            "30",
+            "--json",
+        ]
+    )
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "dry_run"
+    assert payload["command"] == ["codex", "resume", "aaa", "loop", "--period", "30"]

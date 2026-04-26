@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CODEX_READY_STATES = {"codex_ready", "plan_mode", "permissions_prompt", "trust_prompt"}
+CLAUDE_READY_STATES = {"claude_ready", "approval_prompt", "trust_prompt"}
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
+@dataclass
+class SessionCandidate:
+    provider: str
+    score: int
+    reason: list[str] = field(default_factory=list)
+    session_id: str = ""
+    managed_session_id: str = ""
+    cwd: str = ""
+    title: str = ""
+    hwnd: int | None = None
+    process_pid: int | None = None
+    source: str = ""
+    path: str = ""
+    updated_at: str = ""
+    command_name: str = ""
+    state: str = ""
+    semantic_state: str = ""
+    text_preview: str = ""
+    interactive: bool = True
+
+    def identity(self) -> str:
+        for value in (self.managed_session_id, self.session_id, self.path, f"hwnd:{self.hwnd}" if self.hwnd else ""):
+            if value:
+                return value
+        return f"{self.provider}:{self.cwd}:{self.title}:{self.process_pid or ''}"
+
+
+def _home() -> Path:
+    return Path(os.environ.get("USERPROFILE") or str(Path.home())).expanduser()
+
+
+def _codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or (_home() / ".codex")).expanduser()
+
+
+def _claude_home() -> Path:
+    return Path(os.environ.get("CLAUDE_HOME") or (_home() / ".claude")).expanduser()
+
+
+def _managed_root() -> Path:
+    explicit = os.environ.get("WIZARD_MANAGED_TERMINAL_HOME")
+    if explicit:
+        return Path(explicit).expanduser() / "wizard_sidecars" / "managed_terminals"
+    return _codex_home() / "wizard_sidecars" / "managed_terminals"
+
+
+def _json_line(line: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(line)
+    except Exception:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _payload_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text") or item.get("input_text") or item.get("output_text") or ""))
+            else:
+                parts.append(str(item))
+        return "\n".join(part for part in parts if part)
+    return ""
+
+
+def _shorten(text: str, limit: int = 500) -> str:
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[-limit:]
+
+
+def _title_is_noise(title: str) -> bool:
+    stripped = (title or "").strip()
+    if not stripped:
+        return True
+    return any(
+        stripped.startswith(prefix)
+        for prefix in (
+            "# AGENTS.md",
+            "<environment_context>",
+            "<INSTRUCTIONS>",
+            "<permissions instructions>",
+            "## Memory",
+        )
+    )
+
+
+def _norm(text: str) -> str:
+    return (text or "").casefold()
+
+
+def _path_matches(cwd: str, project: str) -> bool:
+    if not project:
+        return True
+    cwd_norm = _norm(cwd).replace("/", "\\")
+    project_norm = _norm(project).replace("/", "\\")
+    return project_norm in cwd_norm or Path(cwd).name.casefold() == project.casefold()
+
+
+def _read_tail(path: Path, max_bytes: int = 200_000) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            if size > max_bytes:
+                handle.seek(size - max_bytes)
+            return handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _file_contains(path: Path, needle: str) -> bool:
+    if not needle:
+        return True
+    wanted = needle.casefold()
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            carry = ""
+            while True:
+                chunk = handle.read(64 * 1024)
+                if not chunk:
+                    return False
+                haystack = (carry + chunk).casefold()
+                if wanted in haystack:
+                    return True
+                carry = chunk[-len(needle) :]
+    except OSError:
+        return False
+
+
+def _file_match_origin(path: Path, needle: str) -> str:
+    if not needle:
+        return ""
+    wanted = needle.casefold()
+    best = ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if wanted not in line.casefold():
+                    continue
+                row = _json_line(line)
+                payload = row.get("payload") if isinstance(row, dict) and isinstance(row.get("payload"), dict) else {}
+                row_type = str(payload.get("type") or row.get("type") if isinstance(row, dict) else "")
+                role = str(payload.get("role") or "")
+                if row_type in {"agent_message"} or role == "assistant":
+                    return "assistant"
+                if row_type in {"user_message"} or role == "user" or (isinstance(row, dict) and row.get("type") == "user"):
+                    best = best or "user"
+                else:
+                    best = best or "unknown"
+    except OSError:
+        return ""
+    return best
+
+
+def _iter_codex_session_files(codex_home: Path | None = None) -> Iterable[Path]:
+    root = codex_home or _codex_home()
+    for folder in (root / "sessions", root / "archived_sessions"):
+        if folder.is_dir():
+            yield from folder.rglob("*.jsonl")
+
+
+def _parse_codex_session(path: Path) -> SessionCandidate | None:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            first = handle.readline()
+    except OSError:
+        return None
+    meta = _json_line(first)
+    if not meta or meta.get("type") != "session_meta":
+        return None
+    payload = meta.get("payload") if isinstance(meta.get("payload"), dict) else {}
+    session_id = str(payload.get("id") or "")
+    if not session_id:
+        return None
+    title = ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            next(handle, "")
+            for _, line in zip(range(80), handle):
+                row = _json_line(line)
+                if not row:
+                    continue
+                row_payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+                if row_payload.get("type") != "message" or row_payload.get("role") != "user":
+                    continue
+                content = _payload_text(row_payload.get("content"))
+                if content and not _title_is_noise(content.splitlines()[0]):
+                    title = content.splitlines()[0][:120].strip()
+                    break
+    except OSError:
+        pass
+    if not title:
+        title = path.stem
+    return SessionCandidate(
+        provider="codex",
+        score=0,
+        session_id=session_id,
+        cwd=str(payload.get("cwd") or ""),
+        title=title,
+        source=str(payload.get("source") or "codex_history"),
+        path=str(path),
+        updated_at=str(payload.get("timestamp") or ""),
+        interactive=str(payload.get("source") or "").casefold() != "exec",
+    )
+
+
+def _discover_codex_history(codex_home: Path | None = None) -> list[SessionCandidate]:
+    candidates: list[SessionCandidate] = []
+    for path in _iter_codex_session_files(codex_home):
+        parsed = _parse_codex_session(path)
+        if parsed:
+            candidates.append(parsed)
+    return candidates
+
+
+def _iter_claude_session_files(claude_home: Path | None = None) -> Iterable[Path]:
+    root = claude_home or _claude_home()
+    projects = root / "projects"
+    if projects.is_dir():
+        yield from projects.rglob("*.jsonl")
+
+
+def _parse_claude_session(path: Path) -> SessionCandidate | None:
+    session_id = path.stem
+    cwd = ""
+    title = ""
+    updated_at = ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for _, line in zip(range(120), handle):
+                row = _json_line(line)
+                if not row:
+                    continue
+                session_id = str(row.get("sessionId") or session_id)
+                cwd = str(row.get("cwd") or cwd)
+                updated_at = str(row.get("timestamp") or updated_at)
+                content = ""
+                message = row.get("message")
+                if isinstance(message, dict) and message.get("role") == "user":
+                    content = _payload_text(message.get("content"))
+                elif row.get("type") == "queue-operation":
+                    content = str(row.get("content") or "")
+                if content and not _title_is_noise(content.splitlines()[0]):
+                    title = content.splitlines()[0][:120].strip()
+                    if cwd:
+                        break
+    except OSError:
+        return None
+    if not session_id:
+        return None
+    if not title:
+        title = path.stem
+    return SessionCandidate(
+        provider="claude",
+        score=0,
+        session_id=session_id,
+        cwd=cwd,
+        title=title,
+        source="claude_history",
+        path=str(path),
+        updated_at=updated_at,
+    )
+
+
+def _discover_claude_history(claude_home: Path | None = None) -> list[SessionCandidate]:
+    candidates: list[SessionCandidate] = []
+    for path in _iter_claude_session_files(claude_home):
+        parsed = _parse_claude_session(path)
+        if parsed:
+            candidates.append(parsed)
+    return candidates
+
+
+def _discover_managed(root: Path | None = None) -> list[SessionCandidate]:
+    base = root or _managed_root()
+    if not base.is_dir():
+        return []
+    rows: list[SessionCandidate] = []
+    for path in base.glob("*.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        rows.append(
+            SessionCandidate(
+                provider=str(payload.get("provider") or "terminal"),
+                score=0,
+                managed_session_id=str(payload.get("session_id") or ""),
+                cwd=str(payload.get("cwd") or ""),
+                title=str(payload.get("window_title") or ""),
+                hwnd=int(payload["hwnd"]) if payload.get("hwnd") is not None else None,
+                process_pid=int(payload["process_pid"]) if payload.get("process_pid") else None,
+                source="managed_terminal",
+                path=str(path),
+                updated_at=str(payload.get("updated_at") or ""),
+                command_name=str(payload.get("command_name") or ""),
+                state=str(payload.get("state") or ""),
+                semantic_state=str(payload.get("semantic_state") or ""),
+                text_preview=str(payload.get("last_text_preview") or ""),
+            )
+        )
+    return rows
+
+
+def _run_json_command(args: Sequence[str], *, timeout: float = 10.0) -> dict[str, Any]:
+    try:
+        proc = subprocess.run(
+            list(args),
+            cwd=str(REPO_ROOT),
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception as exc:
+        return {"status": "error", "msg": str(exc)}
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except Exception:
+        data = {"status": "error", "stdout": proc.stdout, "stderr": proc.stderr}
+    data.setdefault("returncode", proc.returncode)
+    return data
+
+
+def _discover_windows() -> list[SessionCandidate]:
+    dab = REPO_ROOT / "src" / "automation" / "python" / "dab.py"
+    result = _run_json_command([sys.executable, str(dab), "list_windows"], timeout=10)
+    rows: list[SessionCandidate] = []
+    for window in result.get("windows") or []:
+        if not isinstance(window, dict):
+            continue
+        title = str(window.get("title") or "")
+        if not re.search(r"(codex|claude|wizard|slavatask|serial_to_google_doc)", title, re.I):
+            continue
+        rows.append(
+            SessionCandidate(
+                provider="terminal",
+                score=0,
+                title=title,
+                hwnd=int(window["hwnd"]) if window.get("hwnd") else None,
+                source="window",
+            )
+        )
+    return rows
+
+
+def discover_all(*, include_windows: bool = True) -> list[SessionCandidate]:
+    rows = [*_discover_codex_history(), *_discover_claude_history(), *_discover_managed()]
+    if include_windows:
+        rows.extend(_discover_windows())
+    return rows
+
+
+def score_candidates(
+    candidates: Iterable[SessionCandidate],
+    *,
+    provider: str = "",
+    session_id: str = "",
+    managed_session_id: str = "",
+    project: str = "",
+    title: str = "",
+    match_text: str = "",
+    hwnd: int | None = None,
+    process_pid: int | None = None,
+    include_non_interactive: bool = False,
+    exclude_session_ids: set[str] | None = None,
+) -> list[SessionCandidate]:
+    provider_norm = _norm(provider)
+    excluded = exclude_session_ids or set()
+    scored: dict[str, SessionCandidate] = {}
+    for original in candidates:
+        row = SessionCandidate(**asdict(original))
+        if row.session_id and row.session_id in excluded:
+            continue
+        if not include_non_interactive and not row.interactive:
+            continue
+        if provider_norm and _norm(row.provider) not in {provider_norm, "terminal"}:
+            continue
+        if session_id and row.session_id != session_id:
+            continue
+        if managed_session_id and row.managed_session_id != managed_session_id:
+            continue
+        if hwnd is not None and row.hwnd != hwnd:
+            continue
+        if process_pid is not None and row.process_pid != process_pid:
+            continue
+        if project and not _path_matches(row.cwd, project) and project.casefold() not in row.title.casefold():
+            continue
+        if title and title.casefold() not in row.title.casefold():
+            continue
+        searchable = "\n".join([row.title, row.cwd, row.text_preview, row.session_id, row.managed_session_id])
+        matched_file_text = False
+        match_origin = ""
+        if match_text and match_text.casefold() not in searchable.casefold() and row.path:
+            path = Path(row.path)
+            if _file_contains(path, match_text):
+                matched_file_text = True
+                match_origin = _file_match_origin(path, match_text)
+                row.text_preview = _shorten(_read_tail(path))
+                searchable = "\n".join([searchable, row.text_preview])
+        if match_text and not matched_file_text and match_text.casefold() not in searchable.casefold():
+            continue
+        if row.session_id and session_id:
+            row.score += 1000
+            row.reason.append("exact session id")
+        if row.managed_session_id and managed_session_id:
+            row.score += 1000
+            row.reason.append("exact managed session id")
+        if match_text:
+            row.score += 500
+            row.reason.append("text match")
+            if match_origin == "assistant":
+                row.score += 120
+                row.reason.append("assistant text match")
+            elif match_origin == "user":
+                row.score -= 40
+                row.reason.append("user text match")
+        if project:
+            row.score += 250
+            row.reason.append("project match")
+        if title:
+            row.score += 180
+            row.reason.append("title match")
+        if hwnd is not None:
+            row.score += 160
+            row.reason.append("hwnd match")
+        if process_pid is not None:
+            row.score += 160
+            row.reason.append("process match")
+        if row.source == "managed_terminal":
+            row.score += 30
+            row.reason.append("managed sidecar")
+        if row.session_id:
+            row.score += 80
+            row.reason.append("resumable session id")
+        key = row.identity()
+        existing = scored.get(key)
+        if existing is None or row.score > existing.score:
+            scored[key] = row
+    out = list(scored.values())
+    out.sort(key=lambda item: (item.score, item.updated_at), reverse=True)
+    return out
+
+
+def build_resume_command(candidate: SessionCandidate, *, loop: bool, period: float = 60.0, max_seconds: float = 0.0) -> list[str]:
+    provider = candidate.provider.casefold()
+    if provider not in {"codex", "terminal", ""}:
+        if provider == "claude":
+            command = ["claude", "resume"]
+            if candidate.session_id:
+                command.append(candidate.session_id)
+            if loop:
+                command.append("loop")
+            return command
+        raise ValueError(f"Unsupported provider for resume: {candidate.provider}")
+    target = candidate.session_id or candidate.managed_session_id
+    if not target:
+        raise ValueError("Candidate has no resume session id")
+    command = ["codex", "resume", target]
+    if loop:
+        command.extend(["loop", "--period", str(int(period) if float(period).is_integer() else period)])
+        if max_seconds:
+            command.extend(["--max-seconds", str(int(max_seconds) if float(max_seconds).is_integer() else max_seconds)])
+    return command
+
+
+def launch_resume(candidate: SessionCandidate, *, loop: bool, period: float, max_seconds: float, dry_run: bool) -> dict[str, Any]:
+    command = build_resume_command(candidate, loop=loop, period=period, max_seconds=max_seconds)
+    result = {"status": "dry_run" if dry_run else "launched", "command": command, "cwd": candidate.cwd or os.getcwd()}
+    if dry_run:
+        return result
+    kwargs: dict[str, Any] = {"cwd": candidate.cwd or None}
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
+        kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+    proc = subprocess.Popen(command, **kwargs)
+    result["pid"] = proc.pid
+    return result
+
+
+def _import_dab_bridge():
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from ai_wrappers import _dab_bridge  # type: ignore
+
+    return _dab_bridge
+
+
+def inspect_candidate(candidate: SessionCandidate) -> dict[str, Any]:
+    if candidate.managed_session_id:
+        bridge = _import_dab_bridge()
+        return bridge.terminal_status(session_id=candidate.managed_session_id)
+    return {"status": "ok", "session": asdict(candidate)}
+
+
+def close_original(candidate: SessionCandidate, *, confirm: bool, force_kill: bool = False, allow_focus_fallback: bool = False) -> dict[str, Any]:
+    if not confirm:
+        return {"status": "refused", "msg": "pass --confirm-close-original to close a live original session"}
+    if candidate.managed_session_id:
+        bridge = _import_dab_bridge()
+        if allow_focus_fallback:
+            return bridge.terminal_send_keys("^w", session_id=candidate.managed_session_id)
+        if candidate.process_pid:
+            return {
+                "status": "refused",
+                "msg": "managed close without focus is not guaranteed for terminal tabs; pass --allow-focus-fallback",
+                "session": asdict(candidate),
+            }
+    if candidate.hwnd and allow_focus_fallback:
+        dab = REPO_ROOT / "src" / "automation" / "python" / "dab.py"
+        return _run_json_command([sys.executable, str(dab), "send_keys", str(candidate.hwnd), "^w"], timeout=10)
+    if force_kill and candidate.process_pid:
+        subprocess.run(["taskkill", "/PID", str(candidate.process_pid), "/T"], check=False)
+        return {"status": "kill_requested", "pid": candidate.process_pid}
+    return {"status": "refused", "msg": "no safe no-focus close path found; pass --allow-focus-fallback or --force-kill-original"}
+
+
+def monitor(candidate: SessionCandidate, *, seconds: float, interval: float) -> dict[str, Any]:
+    deadline = time.monotonic() + max(0.0, seconds)
+    samples: list[dict[str, Any]] = []
+    ready_states = CLAUDE_READY_STATES if candidate.provider.casefold() == "claude" else CODEX_READY_STATES
+    while True:
+        status = inspect_candidate(candidate)
+        sample = {"at": time.time(), "status": status.get("status")}
+        session = status.get("session") if isinstance(status.get("session"), dict) else {}
+        semantic = str(session.get("semantic_state") or "")
+        sample["semantic_state"] = semantic
+        sample["ok"] = status.get("status") == "ok" and (not semantic or semantic in ready_states)
+        samples.append(sample)
+        if not sample["ok"]:
+            return {"status": "error", "samples": samples, "msg": f"unhealthy state: {semantic or status.get('status')}"}
+        if time.monotonic() >= deadline:
+            return {"status": "ok", "samples": samples}
+        time.sleep(max(1.0, interval))
+
+
+def _candidate_dicts(candidates: Sequence[SessionCandidate], *, limit: int = 20) -> list[dict[str, Any]]:
+    if limit > 0:
+        candidates = candidates[:limit]
+    return [asdict(item) for item in candidates]
+
+
+def _select_one(args: argparse.Namespace) -> SessionCandidate:
+    candidates = score_candidates(
+        discover_all(include_windows=not args.no_windows),
+        provider=args.provider,
+        session_id=args.session_id,
+        managed_session_id=args.managed_session_id,
+        project=args.project,
+        title=args.title,
+        match_text=args.match_text,
+        hwnd=args.hwnd,
+        process_pid=args.process_pid,
+        include_non_interactive=args.include_non_interactive,
+        exclude_session_ids=_excluded_current_session(args),
+    )
+    if not candidates:
+        raise SystemExit("No matching session candidates found")
+    if len(candidates) > 1 and not args.first:
+        raise SystemExit("Multiple candidates found; pass --first or add a narrower selector")
+    return candidates[0]
+
+
+def _print(payload: dict[str, Any], *, json_mode: bool) -> None:
+    if json_mode:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+    status = payload.get("status", "ok")
+    print(f"status: {status}")
+    for item in payload.get("candidates") or []:
+        print(f"- score={item.get('score')} provider={item.get('provider')} id={item.get('session_id') or item.get('managed_session_id')} cwd={item.get('cwd')} title={item.get('title')}")
+    if "command" in payload:
+        print("command:", " ".join(str(part) for part in payload["command"]))
+
+
+def _add_selectors(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--provider", default="", help="codex, claude, or empty for any")
+    parser.add_argument("--session-id", default="", help="Codex/Claude resume session id")
+    parser.add_argument("--managed-session-id", default="", help="Wizard managed terminal sidecar id")
+    parser.add_argument("--project", default="", help="Project path/name fragment")
+    parser.add_argument("--title", default="", help="Window/session title fragment")
+    parser.add_argument("--match-text", default="", help="Exact text fragment from transcript/terminal")
+    parser.add_argument("--hwnd", type=int, default=None, help="Window handle")
+    parser.add_argument("--process-pid", type=int, default=None, help="Process id")
+    parser.add_argument("--no-windows", action="store_true", help="Skip live DAB window discovery")
+    parser.add_argument("--include-non-interactive", action="store_true", help="Include Codex exec/non-interactive history")
+    parser.add_argument("--include-current-session", action="store_true", help="Allow selecting the current Codex thread")
+    parser.add_argument("--limit", type=int, default=20, help="Maximum candidates to print for discovery")
+    parser.add_argument("--first", action="store_true", help="Use highest-ranked candidate when multiple match")
+
+
+def _excluded_current_session(args: argparse.Namespace) -> set[str]:
+    if getattr(args, "include_current_session", False):
+        return set()
+    current = os.environ.get("CODEX_THREAD_ID", "").strip()
+    return {current} if current else set()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Find, resume, loop, monitor, and close Codex/Claude terminal sessions.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("discover", "inspect", "resume", "resume-loop", "close-original", "monitor", "handoff"):
+        p = sub.add_parser(name)
+        _add_selectors(p)
+        p.add_argument("--json", action="store_true")
+        if name in {"resume", "resume-loop", "handoff"}:
+            p.add_argument("--dry-run", action="store_true")
+            p.add_argument("--period", type=float, default=60.0)
+            p.add_argument("--max-seconds", type=float, default=0.0)
+        if name in {"close-original", "handoff"}:
+            p.add_argument("--close-original", action="store_true")
+            p.add_argument("--confirm-close-original", action="store_true")
+            p.add_argument("--force-kill-original", action="store_true")
+            p.add_argument("--allow-focus-fallback", action="store_true")
+        if name in {"monitor", "handoff"}:
+            p.add_argument("--monitor-seconds", type=float, default=0.0)
+            p.add_argument("--monitor-interval", type=float, default=60.0)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "discover":
+        candidates = score_candidates(
+            discover_all(include_windows=not args.no_windows),
+            provider=args.provider,
+            session_id=args.session_id,
+            managed_session_id=args.managed_session_id,
+            project=args.project,
+            title=args.title,
+            match_text=args.match_text,
+            hwnd=args.hwnd,
+            process_pid=args.process_pid,
+            include_non_interactive=args.include_non_interactive,
+            exclude_session_ids=_excluded_current_session(args),
+        )
+        _print(
+            {"status": "ok", "candidates": _candidate_dicts(candidates, limit=args.limit), "total": len(candidates)},
+            json_mode=args.json,
+        )
+        return 0
+
+    candidate = _select_one(args)
+    if args.command == "inspect":
+        _print({"status": "ok", "candidate": asdict(candidate), "inspection": inspect_candidate(candidate)}, json_mode=args.json)
+        return 0
+    if args.command in {"resume", "resume-loop"}:
+        payload = launch_resume(
+            candidate,
+            loop=args.command == "resume-loop",
+            period=args.period,
+            max_seconds=args.max_seconds,
+            dry_run=args.dry_run,
+        )
+        payload["candidate"] = asdict(candidate)
+        _print(payload, json_mode=args.json)
+        return 0
+    if args.command == "close-original":
+        payload = close_original(
+            candidate,
+            confirm=args.confirm_close_original or args.close_original,
+            force_kill=args.force_kill_original,
+            allow_focus_fallback=args.allow_focus_fallback,
+        )
+        payload["candidate"] = asdict(candidate)
+        _print(payload, json_mode=args.json)
+        return 0 if payload.get("status") not in {"error", "refused"} else 2
+    if args.command == "monitor":
+        payload = monitor(candidate, seconds=args.monitor_seconds, interval=args.monitor_interval)
+        payload["candidate"] = asdict(candidate)
+        _print(payload, json_mode=args.json)
+        return 0 if payload.get("status") == "ok" else 2
+    if args.command == "handoff":
+        payload: dict[str, Any] = {"status": "ok", "candidate": asdict(candidate), "steps": []}
+        launch = launch_resume(candidate, loop=True, period=args.period, max_seconds=args.max_seconds, dry_run=args.dry_run)
+        payload["steps"].append({"resume_loop": launch})
+        if args.monitor_seconds:
+            payload["steps"].append({"monitor": monitor(candidate, seconds=args.monitor_seconds, interval=args.monitor_interval)})
+        if args.close_original:
+            close = close_original(
+                candidate,
+                confirm=args.confirm_close_original,
+                force_kill=args.force_kill_original,
+                allow_focus_fallback=args.allow_focus_fallback,
+            )
+            payload["steps"].append({"close_original": close})
+            if close.get("status") in {"error", "refused"}:
+                payload["status"] = "error"
+        _print(payload, json_mode=args.json)
+        return 0 if payload.get("status") == "ok" else 2
+    raise SystemExit(f"unknown command {args.command}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
