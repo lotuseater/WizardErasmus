@@ -44,6 +44,26 @@ def test_extract_longest_uia_text_ignores_non_dict_nodes():
     assert _extract_longest_uia_text(tree) == "much longer text block"
 
 
+def test_build_dab_observer_falls_back_from_generic_terminal_chrome(monkeypatch):
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_read_window_text",
+        lambda hwnd: "Wizard_Erasmus\nСистема\nЗгорнути\nРозгорнути\nЗакрити\nText Area",
+    )
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_ocr",
+        lambda hwnd: calls.append("ocr") or {"status": "ok", "text": "Implement this plan?\n› 1. Yes"},
+    )
+
+    observer = dab_bridge.build_dab_observer(42)
+
+    assert observer() == "Implement this plan?\n› 1. Yes"
+    assert calls == ["ocr"]
+
+
 def test_build_dab_injector_prefers_background_when_observer_changes(monkeypatch):
     calls: list[tuple[str, str]] = []
     snapshots = iter(["before", "after"])

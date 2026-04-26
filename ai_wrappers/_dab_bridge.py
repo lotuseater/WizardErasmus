@@ -138,12 +138,35 @@ def dab_read_window_text(hwnd: int) -> Optional[str]:
     return text or None
 
 
+def _is_generic_terminal_chrome_text(text: str) -> bool:
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if not lines:
+        return True
+    lower = "\n".join(lines).lower()
+    terminal_markers = (
+        "codex",
+        "claude",
+        "gpt-",
+        "›",
+        ">",
+        "working",
+        "implement this plan",
+        "plan mode",
+        "permission",
+    )
+    if any(marker in lower for marker in terminal_markers):
+        return False
+    generic = {"text area", "система", "згорнути", "розгорнути", "закрити"}
+    generic_count = sum(1 for line in lines if line.lower() in generic)
+    return generic_count > 0 and generic_count >= max(1, len(lines) // 2)
+
+
 def build_dab_observer(hwnd: int) -> Callable[[], str]:
     """Read the target window text; prefer UIA, fall back to OCR."""
 
     def observer() -> str:
         text = dab_read_window_text(hwnd)
-        if text:
+        if text and not _is_generic_terminal_chrome_text(text):
             return text
         result = dab_ocr(hwnd)
         if result.get("status") != "ok":
