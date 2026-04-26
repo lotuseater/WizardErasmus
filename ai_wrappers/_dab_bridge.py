@@ -173,7 +173,7 @@ def _inject_text_with_fallback(
         dab_console_text(int(console_pid), "\r")
         time.sleep(0.05)
         dab_console_keys(int(console_pid), "{ENTER}")
-        if _background_change_verified(observer, before):
+        if _background_change_verified(observer, before, attempts=10, delay=0.5):
             return "console_success"
     dab_post_text(hwnd, text)
     time.sleep(0.1)
@@ -199,7 +199,7 @@ def _press_keys_with_fallback(
     before = observer() if observer is not None else None
     if console_pid:
         dab_console_keys(int(console_pid), keys)
-        if _background_change_verified(observer, before):
+        if _background_change_verified(observer, before, attempts=10, delay=0.5):
             return "console_success"
     dab_post_keys(hwnd, keys)
     if _background_change_verified(observer, before):

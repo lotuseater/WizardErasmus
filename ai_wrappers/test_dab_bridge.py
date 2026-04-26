@@ -91,6 +91,36 @@ def test_build_dab_injector_prefers_console_input_for_managed_session(monkeypatc
     assert calls == [("console_text", "/permissions"), ("console_text", "\r"), ("console_keys", "{ENTER}")]
 
 
+def test_console_injection_waits_for_slow_terminal_refresh(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Slow Refresh",
+        transport="dab-background-first",
+        capabilities=["write_input"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
+    calls: list[tuple[str, str]] = []
+    snapshots = iter(["before", "before", "before", "before", "after"])
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_console_text", lambda pid, text: calls.append(("console_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: calls.append(("console_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_text", lambda hwnd, text: calls.append(("post_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: calls.append(("post_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: calls.append(("focus", "")) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_type_text", lambda hwnd, text: calls.append(("type_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_send_keys", lambda hwnd, keys: calls.append(("send_keys", keys)) or {"status": "ok"})
+
+    injector = dab_bridge.build_dab_injector(99, observer=lambda: next(snapshots), session_id=str(session["session_id"]))
+    injector("go on")
+
+    assert calls == [("console_text", "go on"), ("console_text", "\r"), ("console_keys", "{ENTER}")]
+
+
 def test_build_dab_injector_falls_back_to_focus_when_background_does_not_change(monkeypatch):
     calls: list[tuple[str, str]] = []
 
