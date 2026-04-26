@@ -753,6 +753,88 @@ def _child_args_with_loop_defaults(child_args: Sequence[str]) -> list[str]:
     return normalized
 
 
+def _resume_target_from_child_args(child_args: Sequence[str]) -> str:
+    args = [str(item) for item in child_args]
+    for index, token in enumerate(args):
+        if token != "resume" or index + 1 >= len(args):
+            continue
+        target = args[index + 1]
+        if target == "loop" or target.startswith("--") or target.startswith("codex-"):
+            return ""
+        return target
+    return ""
+
+
+def _terminate_process_tree(pid: int, *, session_id: str) -> bool:
+    if pid <= 0 or not session_id:
+        return False
+    if os.name == "nt":
+        quoted_session = "'" + session_id.replace("'", "''") + "'"
+        script = r"""
+$PidValue = __PID__
+$SessionId = __SESSION__
+$root = Get-CimInstance Win32_Process -Filter "ProcessId=$PidValue" -ErrorAction SilentlyContinue
+if (-not $root -or ($root.CommandLine -notlike "*$SessionId*")) { exit 3 }
+$pending = New-Object System.Collections.Generic.Queue[int]
+$pending.Enqueue($PidValue)
+$targets = New-Object System.Collections.Generic.HashSet[int]
+while ($pending.Count -gt 0 -and $targets.Count -lt 64) {
+    $current = [int]$pending.Dequeue()
+    if (-not $targets.Add($current)) { continue }
+    foreach ($child in Get-CimInstance Win32_Process -Filter "ParentProcessId=$current" -ErrorAction SilentlyContinue) {
+        $pending.Enqueue([int]$child.ProcessId)
+    }
+}
+foreach ($target in ($targets | Sort-Object -Descending)) {
+    $proc = Get-Process -Id $target -ErrorAction SilentlyContinue
+    if ($proc) { Stop-Process -Id $target -Force -ErrorAction SilentlyContinue }
+}
+""".replace("__PID__", str(int(pid))).replace("__SESSION__", quoted_session)
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=15,
+        )
+        return proc.returncode == 0
+    try:
+        os.kill(pid, 15)
+    except OSError:
+        return False
+    return True
+
+
+def supersede_duplicate_managed_loops(
+    *,
+    current_session_id: str,
+    child_args: Sequence[str],
+    terminate_process_tree: Callable[..., bool] = _terminate_process_tree,
+) -> list[str]:
+    resume_target = _resume_target_from_child_args(child_args)
+    if not resume_target:
+        return []
+    superseded: list[str] = []
+    for item in managed_terminal.list_sessions("codex"):
+        other_id = str(item.get("session_id") or "")
+        if not other_id or other_id == current_session_id:
+            continue
+        if str(item.get("state") or "") == "superseded":
+            continue
+        if _resume_target_from_child_args(item.get("child_args") or []) != resume_target:
+            continue
+        pid = int(item.get("process_pid") or 0)
+        if terminate_process_tree(pid, session_id=other_id):
+            managed_terminal.update_session(
+                other_id,
+                state="superseded",
+                superseded_by=current_session_id,
+                superseded_at=time.time(),
+            )
+            superseded.append(other_id)
+    return superseded
+
+
 def _powershell_single_quote(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
@@ -1156,6 +1238,10 @@ def run_wrapper_loop(
         hwnd=int(hwnd),
         window_title=title,
         state="attached",
+    )
+    supersede_duplicate_managed_loops(
+        current_session_id=str(session["session_id"]),
+        child_args=normalized_child_args,
     )
     bootstrap_observer, bootstrap_injector, bootstrap_press_keys = _build_dab_triple(
         None,

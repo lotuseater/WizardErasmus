@@ -45,6 +45,7 @@ from ai_wrappers.idle_watch_loop import (
     run_cli,
     run_wrapper_loop,
     split_loop_modifier_args,
+    supersede_duplicate_managed_loops,
 )
 
 
@@ -1087,6 +1088,52 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
     assert captured["bootstrap_called"] is True
     assert created_sessions[0]["provider"] == "codex"
     assert ("sess-1", {"hwnd": 4242, "window_title": created_sessions[0]["window_title"], "state": "attached"}) in captured["session_updates"]
+
+
+def test_supersede_duplicate_managed_loops_terminates_same_resume_target(monkeypatch):
+    import ai_wrappers.idle_watch_loop as iwl
+
+    terminated: list[tuple[int, str]] = []
+    updates: list[tuple[str, dict]] = []
+    sessions = [
+        {
+            "session_id": "old-same",
+            "child_args": ["--sandbox", "danger-full-access", "resume", "019d-target"],
+            "process_pid": 123,
+            "state": "codex_ready",
+        },
+        {
+            "session_id": "old-other",
+            "child_args": ["resume", "019d-other"],
+            "process_pid": 456,
+            "state": "codex_ready",
+        },
+        {
+            "session_id": "old-superseded",
+            "child_args": ["resume", "019d-target"],
+            "process_pid": 789,
+            "state": "superseded",
+        },
+    ]
+
+    monkeypatch.setattr(iwl.managed_terminal, "list_sessions", lambda provider="": sessions)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda session_id, **updates_payload: updates.append((session_id, dict(updates_payload))) or {"session_id": session_id},
+    )
+
+    result = supersede_duplicate_managed_loops(
+        current_session_id="new-session",
+        child_args=["--ask-for-approval", "never", "resume", "019d-target"],
+        terminate_process_tree=lambda pid, *, session_id: terminated.append((pid, session_id)) or True,
+    )
+
+    assert result == ["old-same"]
+    assert terminated == [(123, "old-same")]
+    assert updates[0][0] == "old-same"
+    assert updates[0][1]["state"] == "superseded"
+    assert updates[0][1]["superseded_by"] == "new-session"
 
 
 def test_run_wrapper_loop_leaves_bare_resume_picker_even_with_active_session(monkeypatch):
