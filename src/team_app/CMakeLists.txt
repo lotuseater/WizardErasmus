@@ -63,6 +63,7 @@ set(team_app_windows_sources
     app_window_rendering.cpp
     app_window_followup.cpp
     app_window_oversight.cpp
+    app_window_workflow_delegate.cpp
     app_window_ui_creation.cpp  # Phase E1.1
     app_window_profile.cpp      # Phase E1.2
     document_model.cpp
