@@ -71,6 +71,7 @@ set(team_app_windows_sources
     app_window_workflow_delegate.cpp
     app_window_ui_creation.cpp  # Phase E1.1
     app_window_profile.cpp      # Phase E1.2
+    app_window_prompt_completion.cpp
     document_model.cpp
     document_view.cpp
     agent_process.cpp
