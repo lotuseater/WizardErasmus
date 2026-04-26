@@ -93,6 +93,45 @@ def test_attach_writes_marker_invokes_loop_and_cleans_up(monkeypatch):
     assert self_loop_attach.is_loop_self_hosted("sess-attach") is False
 
 
+def test_attach_with_target_pid_creates_managed_terminal(monkeypatch):
+    created: list[dict] = []
+    updated: list[tuple[str, dict]] = []
+    invoked: dict = {}
+
+    def fake_create_session(**kwargs):
+        created.append(kwargs)
+        return {"session_id": "managed-123"}
+
+    def fake_update_session(session_id, **kwargs):
+        updated.append((session_id, kwargs))
+        return {"session_id": session_id, **kwargs}
+
+    def fake_run_loop(argv):
+        invoked["argv"] = list(argv)
+        assert self_loop_attach.is_loop_self_hosted("sess-pid") is True
+        return 0
+
+    monkeypatch.setattr(self_loop_attach._managed_terminal, "create_session", fake_create_session)
+    monkeypatch.setattr(self_loop_attach._managed_terminal, "update_session", fake_update_session)
+    monkeypatch.setattr(self_loop_attach, "_run_loop_cli", fake_run_loop)
+
+    rc = self_loop_attach.attach(
+        session_id="sess-pid",
+        target_hwnd=555,
+        target_pid=777,
+        target_provider="codex",
+    )
+
+    assert rc == 0
+    assert created[0]["provider"] == "codex"
+    assert updated == [
+        ("managed-123", {"hwnd": 555, "process_pid": 777, "state": "self_loop_attached"}),
+        ("managed-123", {"state": "self_loop_detached"}),
+    ]
+    assert "--session-id" in invoked["argv"] and "managed-123" in invoked["argv"]
+    assert self_loop_attach.is_loop_self_hosted("sess-pid") is False
+
+
 def test_attach_cleans_up_marker_when_loop_raises(monkeypatch):
     def fake_run_loop(argv):
         raise RuntimeError("simulated loop failure")
@@ -110,6 +149,45 @@ def test_attach_cleans_up_marker_when_loop_raises(monkeypatch):
 def test_attach_requires_either_hwnd_or_window():
     with pytest.raises(ValueError):
         self_loop_attach.attach(session_id="sess-bad")
+
+
+def test_cli_list_does_not_require_session_id(capsys):
+    rc = self_loop_attach.main(["--list"])
+    assert rc == 0
+    assert "no active self-hosted markers" in capsys.readouterr().out
+
+
+def test_cli_release_does_not_require_session_id(capsys):
+    self_loop_attach.write_marker("sess-release", target_hwnd=1)
+    rc = self_loop_attach.main(["--release", "sess-release"])
+    assert rc == 0
+    assert self_loop_attach.is_loop_self_hosted("sess-release") is False
+    assert "removed: sess-release" in capsys.readouterr().out
+
+
+def test_cli_forwards_target_pid_options(monkeypatch):
+    captured: dict = {}
+
+    def fake_attach(**kwargs):
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(self_loop_attach, "attach", fake_attach)
+    rc = self_loop_attach.main([
+        "--session-id", "sess-cli",
+        "--hwnd", "42",
+        "--target-pid", "123",
+        "--target-provider", "codex",
+        "--",
+        "--period", "60",
+    ])
+
+    assert rc == 0
+    assert captured["session_id"] == "sess-cli"
+    assert captured["target_hwnd"] == 42
+    assert captured["target_pid"] == 123
+    assert captured["target_provider"] == "codex"
+    assert captured["extra_loop_args"] == ["--period", "60"]
 
 
 def test_codex_wrapper_refuses_loop_when_marker_active(monkeypatch, capsys):

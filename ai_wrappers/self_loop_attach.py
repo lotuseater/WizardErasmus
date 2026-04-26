@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 from typing import Iterable
 
+from ai_wrappers import managed_terminal as _managed_terminal
 from ai_wrappers.idle_watch_loop import run_cli as _run_loop_cli
 
 
@@ -156,6 +157,8 @@ def attach(
     session_id: str,
     target_hwnd: int | None = None,
     target_window_regex: str | None = None,
+    target_pid: int | None = None,
+    target_provider: str = "claude",
     extra_loop_args: Iterable[str] | None = None,
 ) -> int:
     """Attach a loop to an existing AI CLI session and run it in this process.
@@ -163,9 +166,41 @@ def attach(
     The marker is written before the loop starts and removed when the loop
     exits (try/finally + SIGINT handler). The loop runs in the foreground
     of *this* process so cancelling the wrapper cancels the loop.
+
+    When ``target_pid`` is supplied, a managed-terminal record is created
+    so the loop's injector finds ``process_pid`` and uses the
+    AttachConsole + WriteConsoleInput path (delivery_mode = ``console_success``).
+    Without ``target_pid`` the injector falls back to PostMessage which
+    Windows Terminal silently drops — so for any WT-hosted target,
+    ``--target-pid`` is required for actual text delivery.
     """
     if target_hwnd is None and not target_window_regex:
         raise ValueError("either target_hwnd or target_window_regex must be supplied")
+
+    # If target_pid given, create a managed-terminal record so build_dab_injector
+    # finds console_pid via managed_terminal.load_session(loop_session_id).
+    loop_session_id: str = session_id
+    managed_session_id: str | None = None
+    if target_pid is not None and int(target_pid) > 0:
+        record = _managed_terminal.create_session(
+            provider=str(target_provider or "claude"),
+            command_name=str(target_provider or "claude"),
+            child_args=[],
+            cwd=os.getcwd(),
+            window_title=f"self-loop-attach-{session_id}",
+            transport="self-loop-attach",
+            capabilities=["read_text", "write_input"],
+            semantic_adapter=str(target_provider or "claude"),
+        )
+        managed_session_id = str(record.get("session_id"))
+        _managed_terminal.update_session(
+            managed_session_id,
+            hwnd=int(target_hwnd or 0) or None,
+            process_pid=int(target_pid),
+            state="self_loop_attached",
+        )
+        loop_session_id = managed_session_id  # the loop CLI uses this id to find the record
+
     write_marker(session_id, target_hwnd=int(target_hwnd or 0))
     cleanup_done = {"done": False}
 
@@ -173,6 +208,8 @@ def attach(
         if cleanup_done["done"]:
             return
         cleanup_done["done"] = True
+        if managed_session_id:
+            _managed_terminal.update_session(managed_session_id, state="self_loop_detached")
         remove_marker(session_id)
 
     if hasattr(signal, "SIGINT"):
@@ -192,7 +229,11 @@ def attach(
         loop_argv.extend(["--hwnd", str(int(target_hwnd))])
     if target_window_regex:
         loop_argv.extend(["--window", str(target_window_regex)])
-    loop_argv.extend(["--session-id", session_id])
+    loop_argv.extend(["--session-id", loop_session_id])
+    # Tell the loop's classifier which provider to expect — without this it
+    # defaults to codex-shaped patterns and skips nudging on Claude prompts.
+    if target_provider and "--provider" not in (extra_loop_args or []):
+        loop_argv.extend(["--provider", str(target_provider)])
     if extra_loop_args:
         loop_argv.extend(list(extra_loop_args))
     try:
@@ -211,14 +252,27 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "spawn a second loop on top of this one."
         ),
     )
-    p.add_argument("--session-id", required=True,
+    p.add_argument("--session-id", default=None,
                    help="Stable identifier for the target session "
                         "(use the agent's session id when known, otherwise "
-                        "any unique string — it scopes the marker file).")
+                        "any unique string — it scopes the marker file). "
+                        "Required for attach; ignored by --list and --release.")
     p.add_argument("--hwnd", type=int, default=None,
                    help="Target window handle. Either --hwnd or --window required.")
     p.add_argument("--window", type=str, default=None,
                    help="Target window title regex (used if --hwnd is not given).")
+    p.add_argument("--target-pid", type=int, default=None,
+                   help="PID of the target shell process (e.g. the pwsh.exe "
+                        "hosting the Codex/Claude session). When supplied, a "
+                        "managed-terminal record is created so the loop "
+                        "uses the AttachConsole+WriteConsoleInput delivery "
+                        "path (delivery_mode=console_success). Without it, "
+                        "the loop falls back to PostMessage which Windows "
+                        "Terminal silently drops. STRONGLY RECOMMENDED for "
+                        "any WT-hosted target.")
+    p.add_argument("--target-provider", type=str, default="claude",
+                   help="Provider tag for the managed-terminal record "
+                        "('claude'|'codex'|other). Default: claude.")
     p.add_argument("--list", action="store_true",
                    help="List currently-active self-hosted markers and exit.")
     p.add_argument("--release", type=str, default=None, metavar="SESSION_ID",
@@ -232,13 +286,19 @@ def main(argv: list[str] | None = None) -> int:
                         help="Extra args forwarded to idle_watch_loop CLI.")
     args = parser.parse_args(argv)
     if args.list:
-        for entry in list_active_self_hosted_sessions():
+        active = list_active_self_hosted_sessions()
+        if not active:
+            print("(no active self-hosted markers)")
+            return 0
+        for entry in active:
             print(json.dumps(entry, ensure_ascii=False))
         return 0
     if args.release:
         removed = remove_marker(args.release)
         print(f"{'removed' if removed else 'not found'}: {args.release}")
         return 0 if removed else 1
+    if not args.session_id:
+        parser.error("--session-id is required for attach")
     if args.hwnd is None and not args.window:
         parser.error("either --hwnd or --window is required")
     extras = list(args.loop_extras or [])
@@ -248,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
         session_id=args.session_id,
         target_hwnd=args.hwnd,
         target_window_regex=args.window,
+        target_pid=args.target_pid,
+        target_provider=args.target_provider,
         extra_loop_args=extras,
     )
 

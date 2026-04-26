@@ -158,7 +158,24 @@ def test_resume_loop_normalizes_child_and_loop_args(monkeypatch):
     # flags survive alongside it
     assert "--period" in captured["loop_args"] and "60" in captured["loop_args"]
     assert "--no-bootstrap" in captured["loop_args"]
+    assert "--provider" in captured["loop_args"]
+    assert captured["loop_args"][captured["loop_args"].index("--provider") + 1] == "claude"
     assert captured["child_args"] == ["resume"]
+
+
+def test_loop_preserves_user_provider_override(monkeypatch):
+    mod = _load_copy()
+    captured: dict = {}
+
+    def fake_run_loop(loop_args, *, child_args, env=None, command_name=None, **_kw):
+        captured["loop_args"] = list(loop_args)
+        return 0
+
+    monkeypatch.setattr(mod, "_run_wrapper_loop", fake_run_loop)
+    rc = mod.main(["loop", "--provider", "codex", "--mode", "dummy"])
+    assert rc == 0
+    assert captured["loop_args"].count("--provider") == 1
+    assert captured["loop_args"][captured["loop_args"].index("--provider") + 1] == "codex"
 
 
 def test_loop_modifier_refused_when_self_hosted_env_set(monkeypatch, capsys):

@@ -48,6 +48,12 @@ def _ensure_claude_loop_defaults(loop_args: list[str]) -> list[str]:
     for parity testing) can pass `--with-bootstrap` to opt back in.
     """
     out = list(loop_args)
+    # Always tell the loop the provider is Claude so its terminal-state
+    # classifier uses claude-shaped patterns (not Codex's). Without this,
+    # the loop's tick() returns "no_codex_wait" on every Claude prompt
+    # and never nudges.
+    if "--provider" not in out:
+        out.extend(["--provider", "claude"])
     if "--with-bootstrap" in out:
         out.remove("--with-bootstrap")
         return out
