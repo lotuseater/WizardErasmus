@@ -1,0 +1,180 @@
+"""Unit tests for ai_wrappers.self_loop_attach.
+
+Cover:
+- marker file lifecycle (write, detect, remove)
+- stale-PID eviction (a marker for a dead PID is treated as absent)
+- malformed marker eviction
+- active-list filters out stale markers
+- attach() writes the marker before invoking the loop CLI and removes it after
+- both wrapper copies refuse `loop` when a fresh marker exists
+- both wrapper copies allow `loop` after the marker is stale-evicted
+"""
+from __future__ import annotations
+
+import json
+import os
+
+import pytest
+
+from ai_wrappers import self_loop_attach
+
+
+@pytest.fixture(autouse=True)
+def _isolated_marker_dir(tmp_path, monkeypatch):
+    """Sandbox marker dir per test so we never touch ~/.wizard."""
+    monkeypatch.setenv("WIZARD_LOOP_SELF_HOSTED_HOME", str(tmp_path / "marks"))
+    yield
+
+
+def test_write_and_detect_marker():
+    self_loop_attach.write_marker("sess-1", target_hwnd=4242)
+    assert self_loop_attach.is_loop_self_hosted("sess-1") is True
+    # different session id is independent
+    assert self_loop_attach.is_loop_self_hosted("sess-2") is False
+
+
+def test_remove_marker_clears_self_hosted_flag():
+    self_loop_attach.write_marker("sess-1", target_hwnd=1)
+    assert self_loop_attach.is_loop_self_hosted("sess-1") is True
+    assert self_loop_attach.remove_marker("sess-1") is True
+    assert self_loop_attach.is_loop_self_hosted("sess-1") is False
+    # second remove is a no-op (returns False, but does not raise)
+    assert self_loop_attach.remove_marker("sess-1") is False
+
+
+def test_stale_pid_marker_is_treated_as_absent_and_evicted(tmp_path):
+    """A marker whose loop_pid is no longer alive must be silently removed
+    so an orphaned crashed loop does not block future legitimate dispatch."""
+    self_loop_attach.write_marker("sess-stale", target_hwnd=10, loop_pid=999_999_999)
+    marker_path = self_loop_attach._marker_path("sess-stale")
+    assert marker_path.is_file()
+    assert self_loop_attach.is_loop_self_hosted("sess-stale") is False
+    assert not marker_path.is_file(), "stale marker must be auto-evicted"
+
+
+def test_malformed_marker_is_evicted(tmp_path):
+    marker_path = self_loop_attach._marker_path("sess-junk")
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text("not json", encoding="utf-8")
+    assert self_loop_attach.is_loop_self_hosted("sess-junk") is False
+    assert not marker_path.is_file()
+
+
+def test_list_active_filters_stale_and_keeps_alive():
+    self_loop_attach.write_marker("sess-alive", target_hwnd=1, loop_pid=os.getpid())
+    self_loop_attach.write_marker("sess-dead", target_hwnd=2, loop_pid=999_999_999)
+    active = self_loop_attach.list_active_self_hosted_sessions()
+    ids = {entry["session_id"] for entry in active}
+    assert "sess-alive" in ids
+    assert "sess-dead" not in ids
+
+
+def test_attach_writes_marker_invokes_loop_and_cleans_up(monkeypatch):
+    invoked: dict = {}
+
+    def fake_run_loop(argv):
+        invoked["argv"] = list(argv)
+        # During the loop, the marker should exist
+        assert self_loop_attach.is_loop_self_hosted("sess-attach") is True
+        return 0
+
+    monkeypatch.setattr(self_loop_attach, "_run_loop_cli", fake_run_loop)
+
+    rc = self_loop_attach.attach(
+        session_id="sess-attach",
+        target_hwnd=1234,
+        extra_loop_args=["--period", "60"],
+    )
+    assert rc == 0
+    assert "--hwnd" in invoked["argv"] and "1234" in invoked["argv"]
+    assert "--session-id" in invoked["argv"] and "sess-attach" in invoked["argv"]
+    assert "--period" in invoked["argv"] and "60" in invoked["argv"]
+    # After the loop returns, the marker must be cleaned up
+    assert self_loop_attach.is_loop_self_hosted("sess-attach") is False
+
+
+def test_attach_cleans_up_marker_when_loop_raises(monkeypatch):
+    def fake_run_loop(argv):
+        raise RuntimeError("simulated loop failure")
+
+    monkeypatch.setattr(self_loop_attach, "_run_loop_cli", fake_run_loop)
+
+    with pytest.raises(RuntimeError):
+        self_loop_attach.attach(session_id="sess-fail", target_hwnd=1)
+
+    assert self_loop_attach.is_loop_self_hosted("sess-fail") is False, (
+        "marker must be cleaned up even when the loop raises"
+    )
+
+
+def test_attach_requires_either_hwnd_or_window():
+    with pytest.raises(ValueError):
+        self_loop_attach.attach(session_id="sess-bad")
+
+
+def test_codex_wrapper_refuses_loop_when_marker_active(monkeypatch, capsys):
+    """Cross-module integration: a fresh marker must block `codex loop`
+    from spawning a second loop on top of the self-hosted one."""
+    import ai_wrappers.codex_cli_wrapper_copy as wrapper_copy
+
+    self_loop_attach.write_marker("sess-codex", target_hwnd=1)
+
+    def fake_run_loop(*args, **kwargs):
+        raise AssertionError("must NOT spawn loop while marker active")
+
+    monkeypatch.setattr(wrapper_copy, "_run_wrapper_loop", fake_run_loop)
+    monkeypatch.setenv("CODEX_SESSION_ID", "sess-codex")
+    rc = wrapper_copy.main(["loop", "--mode", "dummy"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "infinite relaunch" in err
+    assert "marker file" in err.lower() or "self-hosted" in err.lower()
+
+
+def test_claude_wrapper_refuses_loop_when_marker_active(monkeypatch, capsys):
+    import importlib.util
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    src_mcp = repo_root / "src" / "mcp"
+    import sys
+    if str(src_mcp) not in sys.path:
+        sys.path.insert(0, str(src_mcp))
+    spec = importlib.util.spec_from_file_location(
+        "claude_cli_wrapper_copy_marker_test",
+        Path(__file__).with_name("claude_cli_wrapper_copy.py"),
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    self_loop_attach.write_marker("sess-claude", target_hwnd=1)
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "sess-claude")
+
+    def fake_run_loop(*args, **kwargs):
+        raise AssertionError("must NOT spawn loop while marker active")
+
+    monkeypatch.setattr(mod, "_run_wrapper_loop", fake_run_loop)
+    rc = mod.main(["loop", "--mode", "dummy"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "infinite relaunch" in err
+
+
+def test_wrapper_allows_loop_after_marker_is_stale_evicted(monkeypatch):
+    """If a marker's loop_pid is dead, the marker must be evicted on probe
+    and the wrapper must proceed to spawn a fresh loop."""
+    import ai_wrappers.codex_cli_wrapper_copy as wrapper_copy
+
+    self_loop_attach.write_marker("sess-stale-c", target_hwnd=1, loop_pid=999_999_999)
+    captured: dict = {}
+
+    def fake_run_loop(loop_args, *, child_args, **_kwargs):
+        captured["ran"] = True
+        return 0
+
+    monkeypatch.setattr(wrapper_copy, "_run_wrapper_loop", fake_run_loop)
+    monkeypatch.setenv("CODEX_SESSION_ID", "sess-stale-c")
+    rc = wrapper_copy.main(["loop", "--mode", "dummy"])
+    assert rc == 0
+    assert captured.get("ran") is True

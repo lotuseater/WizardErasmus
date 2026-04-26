@@ -25,6 +25,10 @@ from ai_wrappers.idle_watch_loop import (
     run_wrapper_loop as _run_wrapper_loop,
     split_loop_modifier_args,
 )
+from ai_wrappers.self_loop_attach import (
+    is_loop_self_hosted as _is_loop_self_hosted,
+    list_active_self_hosted_sessions as _list_active_self_hosted_sessions,
+)
 from claude_route_hints import hint_is_valid, load_latest_route_hint
 from claude_chain_packets import load_latest_chain_packet
 from skill_route_hints import build_skill_hint, load_latest_skill_hint, save_skill_hint, skill_hint_valid
@@ -555,11 +559,26 @@ def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     loop_present, loop_args, child_args = split_loop_modifier_args(raw_args)
     if loop_present:
-        if os.environ.get("WIZARD_LOOP_SELF_HOSTED", "").strip() in {"1", "true", "yes", "on"}:
+        env_self_hosted = os.environ.get("WIZARD_LOOP_SELF_HOSTED", "").strip() in {"1", "true", "yes", "on"}
+        current_session_id = (
+            os.environ.get("CLAUDE_SESSION_ID")
+            or os.environ.get("SESSION_ID")
+            or os.environ.get("WIZARD_MANAGED_TERMINAL_SESSION_ID")
+            or ""
+        )
+        marker_self_hosted = bool(current_session_id) and _is_loop_self_hosted(current_session_id)
+        global_marker_active = not marker_self_hosted and bool(_list_active_self_hosted_sessions())
+        if env_self_hosted or marker_self_hosted or global_marker_active:
+            reason = (
+                "WIZARD_LOOP_SELF_HOSTED=1" if env_self_hosted
+                else (f"marker file for session {current_session_id!r}" if marker_self_hosted
+                      else "global self-hosted marker is active")
+            )
             print(
-                "[claude_cli_wrapper_copy] refusing 'loop' modifier: this shell is "
-                "already inside a self-hosted loop (WIZARD_LOOP_SELF_HOSTED=1). "
-                "Recursive loop attachment would create infinite relaunch.",
+                f"[claude_cli_wrapper_copy] refusing 'loop' modifier: {reason}. "
+                "Recursive loop attachment would create infinite relaunch. "
+                "Run 'python -m ai_wrappers.self_loop_attach --list' to inspect "
+                "active self-hosted markers.",
                 file=sys.stderr,
             )
             return 2
