@@ -76,7 +76,83 @@ def _is_commit_command(command: str) -> bool:
 
 def _has_recent_review(state: dict, now: float) -> bool:
     last_review = max(state.get("analyze_git_diff", 0), state.get("git_review", 0))
-    return last_review > 0 and (now - last_review) < MAX_AGE
+    if last_review > 0 and (now - last_review) < MAX_AGE:
+        return True
+    # Fallback: scan the live Claude JSONL transcript for a recent
+    # mcp__wizard__analyze_git_diff tool_use OR a manual git review
+    # command (git diff/status/show). The session-state path requires
+    # another hook to write the key, which historically wasn't wired up,
+    # making the binary block fire even after a real review. The JSONL
+    # is the source of truth.
+    return _transcript_has_recent_review(now)
+
+
+def _transcript_has_recent_review(now: float) -> bool:
+    try:
+        from hook_utils import find_session_jsonl
+        import os as _os
+        jsonl = find_session_jsonl(_os.environ.get("CLAUDE_CODE_CWD") or _os.getcwd())
+        if not jsonl:
+            return False
+        # Read the file lazily backwards from the end (cheap because we
+        # only care about the recent tail; transcripts can be megabytes).
+        try:
+            with open(jsonl, "r", encoding="utf-8", errors="replace") as fh:
+                tail = fh.readlines()[-2000:]
+        except OSError:
+            return False
+        cutoff = now - MAX_AGE
+        from datetime import datetime, timezone
+        for raw in reversed(tail):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                event = json.loads(raw)
+            except Exception:
+                continue
+            ts_raw = event.get("timestamp")
+            if isinstance(ts_raw, str) and ts_raw:
+                text = ts_raw
+                if text.endswith("Z"):
+                    text = text[:-1] + "+00:00"
+                try:
+                    ts = datetime.fromisoformat(text).timestamp()
+                except (TypeError, ValueError):
+                    continue
+                if ts < cutoff:
+                    return False
+            else:
+                continue
+            message = event.get("message")
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                name = block.get("name") or ""
+                if btype == "tool_use" and (
+                    name == "mcp__wizard__analyze_git_diff"
+                    or name.endswith("analyze_git_diff")
+                ):
+                    return True
+                if btype == "tool_use" and name == "Bash":
+                    cmd = ""
+                    inp = block.get("input")
+                    if isinstance(inp, dict):
+                        cmd = str(inp.get("command") or "")
+                    cmd_l = cmd.lower()
+                    if cmd_l.startswith("git diff") or cmd_l.startswith("git status") \
+                       or cmd_l.startswith("git show") or " git diff" in cmd_l \
+                       or " git status" in cmd_l or " git show" in cmd_l:
+                        return True
+        return False
+    except Exception:
+        return False
 
 
 # --- T3.1 Verifier chain helpers ---
