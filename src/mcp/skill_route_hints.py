@@ -40,6 +40,22 @@ SKILL_FAMILIES: tuple[dict[str, Any], ...] = (
         "aliases": ("repo", "inspect", "find files", "likely files", "entrypoints", "ground"),
     },
     {
+        "skill": "large-file-slicing",
+        "class": "standard",
+        "aliases": (
+            "large file",
+            "big file",
+            "split file",
+            "slice file",
+            "slicing planner",
+            "mechanical slicing",
+            "extract methods",
+            "refactor large",
+            "cpp split",
+            "python split",
+        ),
+    },
+    {
         "skill": "debug-investigation",
         "class": "deep",
         "aliases": ("debug", "failure", "error", "root cause", "broken", "crash", "flaky"),

@@ -1,0 +1,41 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+
+HOOK = Path(__file__).resolve().parent / "large_file_slicing_hint_hook.py"
+
+
+def _run(event: dict) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(HOOK)],
+        input=json.dumps(event),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_large_file_refactor_prompt_emits_hint(tmp_path: Path) -> None:
+    target = tmp_path / "huge.cpp"
+    target.write_text("int x;\n" * 1600, encoding="utf-8")
+
+    proc = _run({"prompt": "please split huge.cpp into slices", "cwd": str(tmp_path)})
+
+    assert proc.returncode == 0
+    payload = json.loads(proc.stdout)
+    assert "large-file-slicing" in payload["additionalContext"]
+    assert "slicing_planner.py" in payload["additionalContext"]
+
+
+def test_small_or_unrelated_prompt_is_quiet(tmp_path: Path) -> None:
+    target = tmp_path / "small.py"
+    target.write_text("print('ok')\n", encoding="utf-8")
+
+    proc = _run({"prompt": "look at small.py", "cwd": str(tmp_path)})
+
+    assert proc.returncode == 0
+    assert proc.stdout == ""

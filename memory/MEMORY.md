@@ -22,8 +22,10 @@
 - OCR remains the fallback when no stable UIA text surface exists.
 - Wrapper-launched terminal sessions should prefer the managed-terminal contract and helpers in `ai_wrappers._dab_bridge` before ad hoc hwnd/title automation.
 - For real `codex loop` startup on this machine, preseed or repair the repo trust entry in `~/.codex/config.toml` instead of trying to dismiss the trust prompt with background key injection.
+- When a Team App or build/test run hangs, crashes, or shows a popup on this machine, inspect the actual output or live UI before claiming anything about the failure; prefer Team App automation or DAB/live screenshots over inferring from a stuck command line alone.
 
 ## Cheap Context Surfaces
 - `docs/repo_navigation_index.md` is the first-pass repo map.
 - `docs/mcp_navigation_index.md` is the first-pass MCP-side map.
 - `memory/DECISIONS.md` holds policy and tradeoff decisions; keep transient rollout details out of this file.
+- For large Python/C++ file refactors, run `python tools/slicing_planner.py <file> --markdown-out docs/_generated_<name>_slicing.md` before choosing seams; pair it with the `large-file-slicing` skill and the managed `large_file_slicing` hook in reasonable cases.

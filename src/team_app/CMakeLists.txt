@@ -29,6 +29,7 @@ set(team_app_core_obj_sources
     team_prompt_builder.cpp
     team_shell_preview.cpp
     team_workflow_controller.cpp
+    team_workflow_dispatch.cpp
     team_workflow_directives.cpp
     team_workflow_phases.cpp
     team_workflow_planning_graph.cpp

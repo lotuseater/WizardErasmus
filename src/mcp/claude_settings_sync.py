@@ -64,6 +64,7 @@ def _python_hook_command(script: Path) -> tuple[str, str | None]:
 def _hook_specs() -> list[tuple[str, str, str, int, str | None]]:
     route_hint_command, route_hint_shell = _python_hook_command(SRC_MCP / "claude_route_hint_hook.py")
     skill_hint_command, skill_hint_shell = _python_hook_command(SRC_MCP / "skill_route_hint_hook.py")
+    slicing_hint_command, slicing_hint_shell = _python_hook_command(SRC_MCP / "large_file_slicing_hint_hook.py")
     cognitive_command, cognitive_shell = _python_hook_command(SRC_MCP / "cognitive_pulse_hook.py")
     session_start_command, session_start_shell = _python_hook_command(SRC_MCP / "session_start_hook.py")
     bash_bloat_command, bash_bloat_shell = _python_hook_command(SRC_MCP / "hooks" / "bash_bloat_guard_hook.py")
@@ -76,6 +77,7 @@ def _hook_specs() -> list[tuple[str, str, str, int, str | None]]:
     return [
         ("UserPromptSubmit", "", route_hint_command, 5, route_hint_shell),
         ("UserPromptSubmit", "", skill_hint_command, 5, skill_hint_shell),
+        ("UserPromptSubmit", "", slicing_hint_command, 5, slicing_hint_shell),
         ("UserPromptSubmit", "", cognitive_command, 8, cognitive_shell),
         ("SessionStart", "", session_start_command, 8, session_start_shell),
         (

@@ -29,6 +29,12 @@ def test_classify_skill_prompt_detects_recent_commit_audit():
     assert payload["confidence"] >= 0.55
 
 
+def test_classify_skill_prompt_detects_large_file_slicing():
+    payload = hints.classify_skill_prompt("run the slicing planner before this large file refactor")
+    assert payload["skill"] == "large-file-slicing"
+    assert payload["confidence"] >= 0.55
+
+
 def test_classify_skill_prompt_does_not_match_commit_inside_commits():
     payload = hints.classify_skill_prompt("summarize previous commits briefly")
     assert payload["skill"] != "verified-delivery"

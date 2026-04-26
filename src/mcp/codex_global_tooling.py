@@ -30,6 +30,11 @@ HOOK_DEFINITIONS: dict[str, dict[str, Any]] = {
         "matcher": "Bash|exec_command",
         "script": REPO_ROOT / "src" / "mcp" / "commit_guard_hook.py",
     },
+    "large_file_slicing": {
+        "event": "UserPromptSubmit",
+        "matcher": "",
+        "script": REPO_ROOT / "src" / "mcp" / "large_file_slicing_hint_hook.py",
+    },
 }
 
 HOOK_PROFILES: dict[str, list[str]] = {
@@ -37,7 +42,8 @@ HOOK_PROFILES: dict[str, list[str]] = {
     "quality_only": ["syntax_check", "edit_quality"],
     "visual_stage": ["syntax_check", "edit_quality", "visual_verify"],
     "commit_stage": ["syntax_check", "edit_quality", "commit_guard"],
-    "full_stage": ["syntax_check", "edit_quality", "visual_verify", "commit_guard"],
+    "refactor_safe": ["syntax_check", "edit_quality", "large_file_slicing"],
+    "full_stage": ["syntax_check", "edit_quality", "visual_verify", "commit_guard", "large_file_slicing"],
 }
 
 
