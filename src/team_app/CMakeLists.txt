@@ -60,6 +60,7 @@ set(team_app_windows_sources
     app_window_agent_status.cpp
     app_window_console_runtime.cpp
     app_window_resume.cpp
+    app_window_session.cpp
     app_window_terminal.cpp
     app_window_restore.cpp
     app_window_layout.cpp
