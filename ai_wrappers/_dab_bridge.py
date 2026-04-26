@@ -233,6 +233,11 @@ def _press_keys_with_fallback(
     allow_window_message_fallback: bool = True,
 ) -> str:
     for pid in _candidate_console_pids(console_pid):
+        sequence = _console_sequence_for_keys(keys)
+        if sequence:
+            sequence_result = dab_console_text(pid, sequence)
+            if _console_write_ok(sequence_result):
+                return "console_success"
         key_result = dab_console_keys(pid, keys)
         if _console_write_ok(key_result):
             return "console_success"
@@ -243,6 +248,15 @@ def _press_keys_with_fallback(
     if _background_change_verified(observer, before):
         return "background_success"
     return "background_failed_no_focus"
+
+
+def _console_sequence_for_keys(keys: str) -> str:
+    """Return terminal escape bytes for key combos that console key events
+    do not reliably deliver to TUIs."""
+    parts = str(keys or "").split()
+    if len(parts) == 1 and parts[0].lower() == "shift+{tab}":
+        return "\x1b[Z"
+    return ""
 
 
 def _background_change_verified(
@@ -449,7 +463,7 @@ def terminal_read_text(
         return {"status": "error", "msg": "managed terminal session has no hwnd", "session": session}
     text = dab_read_window_text(int(target_hwnd))
     source = "uia"
-    if not text:
+    if not text or _is_generic_terminal_chrome_text(text):
         source = "ocr"
         result = dab_ocr(int(target_hwnd))
         if result.get("status") != "ok":

@@ -234,6 +234,29 @@ def test_build_dab_press_keys_never_focuses_when_background_does_not_change(monk
     assert calls == [("post_keys", "{DOWN}")]
 
 
+def test_build_dab_press_keys_uses_terminal_sequence_for_shift_tab(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Shift Tab",
+        transport="dab-background-first",
+        capabilities=["send_keys"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
+    calls: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(dab_bridge, "dab_console_text", lambda pid, text: calls.append(("console_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: calls.append(("console_keys", keys)) or {"status": "ok"})
+
+    press = dab_bridge.build_dab_press_keys(99, session_id=str(session["session_id"]))
+    press("shift+{TAB}")
+
+    assert calls == [("console_text", "\x1b[Z")]
+
+
 def test_build_dab_injector_can_refuse_focus_fallback(monkeypatch):
     calls: list[tuple[str, str]] = []
 
@@ -270,6 +293,32 @@ def test_terminal_status_reads_text_for_managed_session(monkeypatch, tmp_path):
     assert result["session"]["session_id"] == session["session_id"]
     assert result["session"]["last_text_preview"] == "Line 1\nLine 2"
     assert result["session"]["semantic_state"] == "codex_ready"
+
+
+def test_terminal_status_uses_ocr_when_uia_is_localized_chrome(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Localized Chrome",
+        transport="dab-background-first",
+        capabilities=["read_text"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=77)
+    monkeypatch.setattr(dab_bridge, "dab_tree", lambda hwnd: {"tree": {"name": "Перемістити вгору"}})
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_ocr",
+        lambda hwnd: {"status": "ok", "text": "Plan mode (shift+tab to cycle)"},
+    )
+
+    result = dab_bridge.terminal_status(session_id=str(session["session_id"]))
+
+    assert result["status"] == "ok"
+    assert result["session"]["last_text_source"] == "ocr"
+    assert result["session"]["semantic_state"] == "plan_mode"
 
 
 def test_terminal_write_input_updates_delivery_mode(monkeypatch, tmp_path):
