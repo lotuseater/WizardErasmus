@@ -87,11 +87,11 @@ def dab_post_keys(hwnd: int, keys: str) -> Dict:
 
 
 def dab_console_text(pid: int, text: str) -> Dict:
-    return run_dab("console_text", pid, text)
+    return run_dab("console_text", pid, text, timeout=3)
 
 
 def dab_console_keys(pid: int, keys: str) -> Dict:
-    return run_dab("console_keys", pid, keys)
+    return run_dab("console_keys", pid, keys, timeout=3)
 
 
 def dab_focus(hwnd: int) -> Dict:
@@ -262,27 +262,18 @@ def _candidate_console_pids(root_pid: int | None) -> list[int]:
     root = int(root_pid)
     candidates: list[int] = [root]
     seen = {root}
-    queue = [root]
-    while queue and len(seen) < 12:
-        current = queue.pop(0)
-        for child in _direct_child_processes(current):
-            try:
-                child_pid = int(child.get("ProcessId") or 0)
-            except (TypeError, ValueError):
-                continue
-            if not child_pid or child_pid in seen:
-                continue
+    for child in _direct_child_processes(root):
+        try:
+            child_pid = int(child.get("ProcessId") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not child_pid or child_pid in seen:
+            continue
+        name = str(child.get("Name") or "").lower()
+        command_line = str(child.get("CommandLine") or "").lower()
+        if name == "cmd.exe" and ("codex" in command_line or "claude" in command_line):
             seen.add(child_pid)
-            name = str(child.get("Name") or "").lower()
-            command_line = str(child.get("CommandLine") or "").lower()
-            if name not in {"conhost.exe", "python.exe"}:
-                candidates.append(child_pid)
-            if (
-                name in {"pwsh.exe", "powershell.exe", "cmd.exe", "node.exe"}
-                or "codex" in command_line
-                or "claude" in command_line
-            ):
-                queue.append(child_pid)
+            candidates.append(child_pid)
     return candidates
 
 
