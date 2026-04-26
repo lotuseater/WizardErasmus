@@ -1,5 +1,9 @@
 # Mechanical, algorithmic file-slicing recipe (Team App)
 
+## See also
+
+- [team_app_mechanical_slicing_planner.md](./team_app_mechanical_slicing_planner.md) — cross-pollination notes from the sister Python repo (`Serial_to_Google_Doc_topdown/tools/python_split_planner.py`). Records which planner ideas transfer to C++ (AST-based seam detection, family grouping, weakly-connected components, scoring) and which don't (dynamic imports, monkeypatch surfaces). Adds a recommendation to write `tools/cpp_split_planner.py` when the next ≥3000-line C++ file appears.
+
 ## Why a new approach was needed
 
 Phase E2's first 7 slices used a "duplicate helpers per-TU" pattern:
