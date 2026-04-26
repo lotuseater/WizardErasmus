@@ -382,6 +382,9 @@ bool TeamWorkflowController::repairInconsistentAgentStates(StateAuditTrigger tri
         delegate_->onStateAuditIssue(
             "[" + stateAuditRuleCode(issue.id) + "] " + issue.title,
             issue.detail);
+        delegate_->onRunLogEvent(
+            "state_audit_corrected",
+            stateAuditRuleCode(issue.id) + " " + issue.subject_id);
     }
     return recovered;
 }
@@ -590,6 +593,9 @@ bool TeamWorkflowController::forceRecoverBlockedState(StateAuditTrigger trigger)
             "Recovered Blocked Critical Turn",
             "Restarted blocked critical work for `" + agent_id + "` after the periodic state audit detected an unresolved critical turn.\n\n"
             "Reason: " + reason.str());
+        delegate_->onRunLogEvent(
+            "state_audit_force_recovered",
+            agent_id + " " + reason.str());
 
         // Re-snapshot to check whether termination needs handling.
         auto post = delegate_->agentProcessSnapshot(agent_id);

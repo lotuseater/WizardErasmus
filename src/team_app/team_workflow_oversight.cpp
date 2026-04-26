@@ -652,6 +652,9 @@ void TeamWorkflowController::recoverStalledAgents() {
                     delegate_->onChatLine(
                         ChatLineRole::Dim, "System",
                         "Soft nudger pinged stalled work for " + label + ".");
+                    delegate_->onRunLogEvent(
+                        "soft_nudge_fired",
+                        agent_id + " " + nudge_reason.str());
                     continue;
                 }
             }
@@ -735,6 +738,9 @@ void TeamWorkflowController::recoverStalledAgents() {
         delegate_->onChatLine(
             ChatLineRole::Error, "System",
             "Health watchdog restarted stalled work for " + label + ".");
+        delegate_->onRunLogEvent(
+            "stalled_run_watchdog_fired",
+            agent_id + " " + reason.str());
 
         if (isSubworkerId(agent_id)) {
             maybeEscalateSubworkerModel(
