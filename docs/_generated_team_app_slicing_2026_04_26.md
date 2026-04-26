@@ -18,7 +18,7 @@
 
 #### component_2 (score 21, loc 1153)
 
-- symbols (14): maxPlanReviewRounds, handleCompletedPrompt, markRelevantSupervisorsDirty, hasPendingResume, teamChatDirectiveTargetIds, updateAgentStatus, spawnWorkers, markSupervisorDirty, setPhase, superviseeIds, leaderExecutionWorkerIds, directChildAgentIds, ... +2
+- symbols (14): maxPlanReviewRounds, handleCompletedPrompt, hasPendingResume, markSupervisorDirty, markRelevantSupervisorsDirty, teamChatDirectiveTargetIds, superviseeIds, setPhase, spawnWorkers, updateAgentStatus, directChildAgentIds, leaderExecutionWorkerIds, ... +2
 - helper fan-in (8): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, looksLikeOperationalInProgressReply
 - internal cross-calls (8): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, looksLikeOperationalInProgressReply
 - external call names: 117
@@ -59,11 +59,11 @@
 ## src\team_app\app_window.cpp
 
 - language: `cpp`
-- symbols: 294 (149 methods, 145 helpers/functions)
+- symbols: 286 (141 methods, 145 helpers/functions)
 
 ### Ranked Candidates
 
-#### single_launchInstanceForAutomation (score 43, loc 123)
+#### launch_* (score 43, loc 123)
 
 - symbols (1): launchInstanceForAutomation
 - helper fan-in (3): jsonStringField, launchTeamAppInstanceProcess, wideToUtf8Local
@@ -72,12 +72,12 @@
 - Win32 call count: 0
 - blockers: none
 
-#### sync_* (score 43, loc 66)
+#### single_launchInstanceForAutomation (score 43, loc 123)
 
-- symbols (1): syncConsoleStartupProfileFromUi
-- helper fan-in (0): none
-- internal cross-calls (4): presetFromComboIndex, sendCommandToConsoleRuntime, teamRunModeFromComboIndex, toWide
-- external call names: 13
+- symbols (1): launchInstanceForAutomation
+- helper fan-in (3): jsonStringField, launchTeamAppInstanceProcess, wideToUtf8Local
+- internal cross-calls (4): appendRunLogEvent, jsonStringField, launchTeamAppInstanceProcess, wideToUtf8Local
+- external call names: 16
 - Win32 call count: 0
 - blockers: none
 
@@ -90,21 +90,12 @@
 - Win32 call count: 0
 - blockers: none
 
-#### ensure_* (score 31, loc 124)
+#### ensure_* (score 34, loc 124)
 
 - symbols (4): ensureAgentSession, ensureCodexEnvironment, ensureCodexMcpServer, ensureProjectTrust
 - helper fan-in (4): isExecPreset, jsonStringValueOr, launchProfileNeedsFreshSession, usesInteractiveAgentSession
-- internal cross-calls (8): cliPresetLabel, isExecPreset, jsonStringValueOr, launchProfileNeedsFreshSession, resumePendingAgentPrompts, sendCommandToConsoleRuntime, startProjectScan, usesInteractiveAgentSession
-- external call names: 20
-- Win32 call count: 0
-- blockers: none
-
-#### launch_* (score 28, loc 163)
-
-- symbols (2): launchOwnedConsoleRuntime, launchInstanceForAutomation
-- helper fan-in (7): closeHiddenConsoleLaunchHandles, defaultRunArtifactRoot, jsonStringField, launchHiddenTeamAppInstanceProcess, launchTeamAppInstanceProcess, terminateProcessByPid, wideToUtf8Local
-- internal cross-calls (9): appendRunLogEvent, attachConsoleRuntimeByPid, closeHiddenConsoleLaunchHandles, defaultRunArtifactRoot, jsonStringField, launchHiddenTeamAppInstanceProcess, launchTeamAppInstanceProcess, terminateProcessByPid, wideToUtf8Local
-- external call names: 17
+- internal cross-calls (7): cliPresetLabel, isExecPreset, jsonStringValueOr, launchProfileNeedsFreshSession, resumePendingAgentPrompts, startProjectScan, usesInteractiveAgentSession
+- external call names: 21
 - Win32 call count: 0
 - blockers: none
 
@@ -126,15 +117,6 @@
 - Win32 call count: 0
 - blockers: none
 
-#### single_initializeConsoleWrapperMode (score 28, loc 127)
-
-- symbols (1): initializeConsoleWrapperMode
-- helper fan-in (7): defaultRunArtifactRoot, describeCurrentException, effectiveInstanceId, launchAndAttachHiddenConsoleRuntime, readActiveTeamAppInstances, terminateProcessByPid, utf8PathString
-- internal cross-calls (9): appendRunLogEvent, defaultRunArtifactRoot, describeCurrentException, effectiveInstanceId, launchAndAttachHiddenConsoleRuntime, readActiveTeamAppInstances, setStatusText, terminateProcessByPid, utf8PathString
-- external call names: 18
-- Win32 call count: 0
-- blockers: none
-
 #### build_* (score 25, loc 997)
 
 - symbols (9): buildAgentTranscript, buildWrapperShellSnapshot, buildSnapshot, buildLightweightSnapshotJson, buildChatSnapshot, buildSharedSessionPreview, buildSessionPreviewSnapshot, buildTerminalSnapshots, buildManagedTerminalSnapshot
@@ -148,8 +130,8 @@
 
 - symbols (8): applyPeerLeaderNote, applyConsoleInspectPayload, applyConsoleSnapshot, applyConsoleChatSnapshot, applyConsoleTerminalSnapshots, applyConsoleSummaryText, applyDeferredRestoreRepair, applySupervisorDirectivesFromResponse
 - helper fan-in (13): buildTreeAgentFromSnapshotMaps, chatLineFromAutomationJson, displayNameForAgentId, jsonArrayValueOr, jsonBoolValueOr, jsonObjectValueOr, jsonStringValueOr, launchPresetFromName, launchProfileFromJson, normalizeConsoleSnapshotForUi, phaseFromLabel, recentRestoreEntryFromAutomationJson, treeAgentFromAutomationJson
-- internal cross-calls (23): appendRunLogEvent, buildAgentTranscript, buildTreeAgentFromSnapshotMaps, chatLineFromAutomationJson, comboIndexForTeamRunMode, displayNameForAgentId, jsonArrayValueOr, jsonBoolValueOr, jsonObjectValueOr, jsonStringValueOr, launchPresetFromName, launchProfileFromJson, markSummaryDirty, normalizeConsoleSnapshotForUi, phaseFromLabel, queueTerminalSelectionRefresh, recentRestoreEntryFromAutomationJson, refreshSessionTitleUi, setStatusText, syncConsoleStartupProfileFromUi
-- external call names: 49
+- internal cross-calls (22): appendRunLogEvent, buildAgentTranscript, buildTreeAgentFromSnapshotMaps, chatLineFromAutomationJson, comboIndexForTeamRunMode, displayNameForAgentId, jsonArrayValueOr, jsonBoolValueOr, jsonObjectValueOr, jsonStringValueOr, launchPresetFromName, launchProfileFromJson, markSummaryDirty, normalizeConsoleSnapshotForUi, phaseFromLabel, queueTerminalSelectionRefresh, recentRestoreEntryFromAutomationJson, refreshSessionTitleUi, setStatusText, teamRunModeFromComboIndex
+- external call names: 50
 - Win32 call count: 0
 - blockers: large helper fan-in; prefer header promotion plus atomic duplicate cleanup
 
@@ -166,20 +148,38 @@
 
 - symbols (1): applyConsoleSnapshot
 - helper fan-in (10): buildTreeAgentFromSnapshotMaps, jsonArrayValueOr, jsonBoolValueOr, jsonObjectValueOr, jsonStringValueOr, launchPresetFromName, launchProfileFromJson, phaseFromLabel, recentRestoreEntryFromAutomationJson, treeAgentFromAutomationJson
-- internal cross-calls (17): buildTreeAgentFromSnapshotMaps, comboIndexForTeamRunMode, jsonArrayValueOr, jsonBoolValueOr, jsonObjectValueOr, jsonStringValueOr, launchPresetFromName, launchProfileFromJson, phaseFromLabel, queueTerminalSelectionRefresh, recentRestoreEntryFromAutomationJson, refreshSessionTitleUi, setStatusText, syncConsoleStartupProfileFromUi, teamRunModeFromComboIndex, toWide, treeAgentFromAutomationJson
-- external call names: 29
+- internal cross-calls (16): buildTreeAgentFromSnapshotMaps, comboIndexForTeamRunMode, jsonArrayValueOr, jsonBoolValueOr, jsonObjectValueOr, jsonStringValueOr, launchPresetFromName, launchProfileFromJson, phaseFromLabel, queueTerminalSelectionRefresh, recentRestoreEntryFromAutomationJson, refreshSessionTitleUi, setStatusText, teamRunModeFromComboIndex, toWide, treeAgentFromAutomationJson
+- external call names: 30
 - Win32 call count: 0
 - blockers: large helper fan-in; prefer header promotion plus atomic duplicate cleanup
 
+#### single_buildWrapperShellSnapshot (score 25, loc 312)
+
+- symbols (1): buildWrapperShellSnapshot
+- helper fan-in (8): appendTreeChildrenByAgent, controlText, jsonArrayValueOr, jsonObjectValueOr, jsonStringValueOr, launchProfileToJson, utf8PathString, wideToUtf8Local
+- internal cross-calls (10): appendTreeChildrenByAgent, buildManagedTerminalSnapshot, controlText, jsonArrayValueOr, jsonObjectValueOr, jsonStringValueOr, launchProfileToJson, toUtf8, utf8PathString, wideToUtf8Local
+- external call names: 46
+- Win32 call count: 0
+- blockers: none
+
+#### single_handleAgentTermination (score 25, loc 198)
+
+- symbols (1): handleAgentTermination
+- helper fan-in (6): applyNetworkProbeResult, displayNameForAgentId, extractTaggedText, isNonBlockingLeaderSupervisionTag, looksLikeRecoverableCodexExecArgvBug, startsWith
+- internal cross-calls (10): applyNetworkProbeResult, displayNameForAgentId, extractTaggedText, handleCompletedPrompt, isNonBlockingLeaderSupervisionTag, looksLikeRecoverableCodexExecArgvBug, preserveCodexPromptForRetry, probeNetworkAvailability, startsWith, toWide
+- external call names: 26
+- Win32 call count: 0
+- blockers: none
+
 ### Largest Symbols
 
-- `AppWindow::buildLightweightSnapshotJson` (method) lines 7963-8329, loc 367
-- `AppWindow::applyConsoleSnapshot` (method) lines 5465-5792, loc 328
-- `AppWindow::buildWrapperShellSnapshot` (method) lines 6853-7164, loc 312
-- `AppWindow::automationInvoke` (method) lines 6323-6539, loc 217
+- `AppWindow::buildLightweightSnapshotJson` (method) lines 7548-7914, loc 367
+- `AppWindow::applyConsoleSnapshot` (method) lines 5167-5494, loc 328
+- `AppWindow::buildWrapperShellSnapshot` (method) lines 6438-6749, loc 312
+- `AppWindow::automationInvoke` (method) lines 5908-6124, loc 217
 - `AppWindow::handleAgentTermination` (method) lines 4111-4308, loc 198
 - `AppWindow::resumePendingAgentPrompts` (method) lines 3461-3654, loc 194
 - `AppWindow::onGoClicked` (method) lines 4478-4667, loc 190
 - `launchHiddenTeamAppInstanceProcess` (helper) lines 1164-1318, loc 155
-- `AppWindow::restoreSessionForAutomation` (method) lines 9079-9222, loc 144
-- `AppWindow::initializeConsoleWrapperMode` (method) lines 4689-4815, loc 127
+- `AppWindow::restoreSessionForAutomation` (method) lines 8664-8807, loc 144
+- `AppWindow::launchInstanceForAutomation` (method) lines 8223-8345, loc 123
