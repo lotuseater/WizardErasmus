@@ -27,7 +27,7 @@ set "EXIT_CODE=%ERRORLEVEL%"
 
 if "%EXIT_CODE%"=="0" (
     echo === Building Wizard bridge binary: wizard_erasmus.exe ===
-    cmake --build build --target wizard_erasmus
+    call %PYTHON_BIN% scripts\safe_cmake_build.py --target wizard_erasmus
     set "EXIT_CODE=%ERRORLEVEL%"
 )
 

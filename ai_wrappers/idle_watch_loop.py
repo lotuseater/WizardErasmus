@@ -129,6 +129,10 @@ _NUMBERED_OPTION = re.compile(
     r"(?:^|\n)[^\n]{0,6}?(\d+)\.\s+\S",
     re.MULTILINE,
 )
+_FAST_RESUME_PICKER_MARKER = re.compile(
+    r"\bFast\s+(?:resume|fork)\s+picker:\s+\d+\s+session\(s\)",
+    re.IGNORECASE,
+)
 _OPTION_LINE = re.compile(r"^\s*[>›]?\s*\d+\.\s+\S", re.IGNORECASE)
 _MENU_NOISE_LINE = re.compile(
     r"^(?:[>›]?\s*)?(?:field\s+\d+/\d+|calling|project:)",
@@ -249,6 +253,8 @@ def default_menu_detector(snapshot: str) -> Optional[MenuDecision]:
     Returns ``None`` when no menu is detected.
     """
     if not snapshot:
+        return None
+    if _FAST_RESUME_PICKER_MARKER.search(snapshot):
         return None
 
     if _PLAN_MARKER.search(snapshot) and _PLAN_YES.search(snapshot):
@@ -562,6 +568,13 @@ class IdleWatchLoop:
                 return "plan_mode_recovered"
             self._record("plan_mode_wait")
             return "plan_mode_wait"
+        if terminal_state == "resume_picker":
+            self.baseline = current
+            self._refresh_menu_tracking(current)
+            self.plan_mode_first_seen = None
+            self.silence_start = self.clock()
+            self._record("resume_picker_wait")
+            return "resume_picker_wait"
         self.plan_mode_first_seen = None
 
         decision = self._menu_answer_due()
@@ -697,9 +710,46 @@ def _loop_option_value(args: Sequence[str], flag: str) -> Optional[str]:
 def loop_wants_direct_cli(loop_args: Sequence[str]) -> bool:
     if _loop_has_flag(loop_args, "--help") or _loop_has_flag(loop_args, "-h"):
         return True
-    if _loop_has_flag(loop_args, "--window") or _loop_has_flag(loop_args, "--hwnd"):
+    if (
+        _loop_has_flag(loop_args, "--window")
+        or _loop_has_flag(loop_args, "--hwnd")
+        or _loop_has_flag(loop_args, "--session-id")
+    ):
         return True
     return _loop_option_value(loop_args, "--mode") is not None
+
+
+def _loop_has_attach_target(loop_args: Sequence[str]) -> bool:
+    return (
+        _loop_has_flag(loop_args, "--window")
+        or _loop_has_flag(loop_args, "--hwnd")
+        or _loop_has_flag(loop_args, "--session-id")
+    )
+
+
+def _loop_args_with_default_attach_mode(loop_args: Sequence[str]) -> list[str]:
+    normalized = list(loop_args)
+    if _loop_has_attach_target(normalized) and _loop_option_value(normalized, "--mode") is None:
+        normalized = ["--mode", "dab", *normalized]
+    return normalized
+
+
+def _child_has_cli_option(args: Sequence[str], short_name: str, long_name: str) -> bool:
+    for item in args:
+        if item in {short_name, long_name}:
+            return True
+        if item.startswith(long_name + "="):
+            return True
+    return False
+
+
+def _child_args_with_loop_defaults(child_args: Sequence[str]) -> list[str]:
+    normalized = list(child_args)
+    if not _child_has_cli_option(normalized, "-s", "--sandbox"):
+        normalized = ["--sandbox", "danger-full-access", *normalized]
+    if not _child_has_cli_option(normalized, "-a", "--ask-for-approval"):
+        normalized = ["--ask-for-approval", "never", *normalized]
+    return normalized
 
 
 def _powershell_single_quote(text: str) -> str:
@@ -1043,6 +1093,8 @@ def classify_terminal_state(
     menu_detector: Optional[Callable[[str], Optional[MenuDecision]]] = None,
 ) -> str:
     state = classify_codex_terminal_state(snapshot)
+    if state == "resume_picker":
+        return "resume_picker"
     if state in {"sandbox_setup", "trust_prompt", "permissions_prompt", "plan_prompt", "generic_question"}:
         return "question"
     if state == "plan_mode":
@@ -1080,18 +1132,10 @@ def run_wrapper_loop(
                 file=sys.stderr,
             )
             return 2
-        return run_cli(normalized_loop_args)
-
-    if normalized_child_args == ["resume"]:
-        active_session_id = detect_active_codex_session_id(
-            allow_history_fallback=False
-        )
-        if not active_session_id:
-            normalized_child_args = ["resume"]
-        else:
-            normalized_child_args = ["resume", active_session_id]
+        return run_cli(_loop_args_with_default_attach_mode(normalized_loop_args))
 
     ensure_project_trust(os.getcwd())
+    normalized_child_args = _child_args_with_loop_defaults(normalized_child_args)
 
     session = _launch_pwsh_for_loop(
         normalized_child_args,
@@ -1293,8 +1337,8 @@ def run_cli(argv: Sequence[str]) -> int:
     if args.mode == "dummy":
         observer, injector = _build_dummy_pair(args.flip_after, args.menu_dummy)
     else:
-        if not args.window and args.hwnd is None:
-            print("--window or --hwnd is required for --mode dab", file=sys.stderr)
+        if not args.window and args.hwnd is None and not args.session_id:
+            print("--window, --hwnd, or --session-id is required for --mode dab", file=sys.stderr)
             return 2
         try:
             observer, injector, press_keys = _build_dab_triple(

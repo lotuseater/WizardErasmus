@@ -462,18 +462,22 @@ def _bash_mutation_scope(command: str) -> tuple[list[str], str]:
 # ---------------------------------------------------------------------------
 
 def _project_dir_for(path: str) -> str:
+    explicit_project = (
+        os.environ.get("CODEX_PROJECT_DIR")
+        or os.environ.get("CLAUDE_PROJECT_DIR")
+    )
     try:
         p = Path(path).resolve()
+        if explicit_project:
+            explicit = Path(explicit_project).resolve()
+            if p == explicit or explicit in p.parents:
+                return str(explicit)
         for ancestor in [p] + list(p.parents):
             if (ancestor / ".git").exists():
                 return str(ancestor)
     except Exception:
         pass
-    return (
-        os.environ.get("CODEX_PROJECT_DIR")
-        or os.environ.get("CLAUDE_PROJECT_DIR")
-        or os.getcwd()
-    )
+    return explicit_project or os.getcwd()
 
 
 def _project_dir_default() -> str:
@@ -548,6 +552,10 @@ def main() -> None:
             if scope == "all":
                 total_project = tool_cache.invalidate_by_project(proj, tool_names=None)
             elif paths:
+                # A normal Edit/Write changes tree-observable state. Purge
+                # pathless project entries such as `git status` as well as
+                # path-scoped Grep/Glob entries that overlap the edited dir.
+                total_project += tool_cache.invalidate_by_project(proj)
                 dirs_seen: set[str] = set()
                 for p in paths:
                     try:

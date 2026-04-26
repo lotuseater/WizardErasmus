@@ -17,9 +17,11 @@ _HOOKS = _THIS.parent                  # src/mcp/hooks/
 _TMP_CACHE = tempfile.mkdtemp(prefix="cache_hook_test_")
 
 
-def _run_hook(hook: str, payload: dict) -> dict:
+def _run_hook(hook: str, payload: dict, env_overrides: dict[str, str] | None = None) -> dict:
     env = os.environ.copy()
     env["WIZARD_TOOL_CACHE_DIR"] = _TMP_CACHE
+    if env_overrides:
+        env.update(env_overrides)
     proc = subprocess.run(
         [sys.executable, str(_HOOKS / hook)],
         input=json.dumps(payload),
@@ -202,7 +204,7 @@ class EditInvalidateTests(unittest.TestCase):
             [sys.executable, str(_HOOKS / "posttool_cache_hook.py")],
             input=json.dumps({
                 "tool_name": "Bash",
-                "tool_input": {"command": "git status"},
+                "tool_input": {"command": "git status --short"},
                 "tool_response": {"content": "On branch main\n" * 30},
             }),
             env=env,
@@ -212,10 +214,11 @@ class EditInvalidateTests(unittest.TestCase):
             check=True,
         )
         # Confirm we have a hit first.
+        project_env = {"CODEX_PROJECT_DIR": project}
         r1 = _run_hook("pretool_cache_hook.py", {
             "tool_name": "Bash",
-            "tool_input": {"command": "git status"},
-        })
+            "tool_input": {"command": "git status --short"},
+        }, env_overrides=project_env)
         self.assertEqual(r1.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
 
         # Edit a file in the project (with no .git dir, falls back to CODEX_PROJECT_DIR).
@@ -234,8 +237,8 @@ class EditInvalidateTests(unittest.TestCase):
 
         r2 = _run_hook("pretool_cache_hook.py", {
             "tool_name": "Bash",
-            "tool_input": {"command": "git status"},
-        })
+            "tool_input": {"command": "git status --short"},
+        }, env_overrides=project_env)
         self.assertEqual(r2, {},
                          "Edit in same project should have purged Bash entries (silent miss)")
 

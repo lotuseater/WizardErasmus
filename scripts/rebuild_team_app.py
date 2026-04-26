@@ -131,6 +131,37 @@ def summarize_build_failure(log_path: Path) -> list[str]:
     return summary
 
 
+def default_parallel_jobs() -> int:
+    raw = os.environ.get("WIZARD_CMAKE_BUILD_JOBS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    cpus = os.cpu_count() or 2
+    return max(1, min(8, max(1, cpus // 2)))
+
+
+def is_transient_parallel_build_failure(log_path: Path) -> bool:
+    if not log_path.is_file():
+        return False
+    try:
+        lower = log_path.read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        return False
+    return (
+        "permission denied" in lower
+        and (
+            "cannot open compiler generated file" in lower
+            or "fatal error c1083" in lower
+        )
+    )
+
+
+def cmake_build_command(target: str, jobs: int) -> list[str]:
+    return ["cmake", "--build", "build", "--target", target, "--", f"-j{max(1, jobs)}"]
+
+
 def load_state_metadata(state_path: Path) -> dict:
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
@@ -298,7 +329,7 @@ def backup_existing_exe(repo_root: Path) -> Path | None:
     return backup_path
 
 
-def run_build(repo_root: Path, log_path: Path) -> int:
+def run_build(repo_root: Path, log_path: Path, *, jobs: int | None = None) -> int:
     def _build_once() -> int:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("w", encoding="utf-8", errors="replace") as handle:
@@ -314,7 +345,7 @@ def run_build(repo_root: Path, log_path: Path) -> int:
                     return configure.returncode
             for target in ("wizard_team_app_console", "wizard_team_app"):
                 build = subprocess.run(
-                    ["cmake", "--build", "build", "--target", target],
+                    cmake_build_command(target, jobs or default_parallel_jobs()),
                     cwd=str(repo_root),
                     stdout=handle,
                     stderr=subprocess.STDOUT,
@@ -332,6 +363,9 @@ def run_build(repo_root: Path, log_path: Path) -> int:
         print("Detected broken build tree. Cleaning build/ and retrying once...")
         clean_broken_build_tree(repo_root)
         return _build_once()
+    if (jobs or default_parallel_jobs()) > 1 and is_transient_parallel_build_failure(log_path):
+        print("Detected transient parallel compiler file-lock failure. Retrying once with -j1...")
+        return run_build(repo_root, log_path, jobs=1)
 
     return exit_code
 

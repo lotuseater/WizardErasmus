@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_wrappers import managed_terminal
 from ai_wrappers.idle_watch_loop import (
     DEFAULT_MENU_TIMEOUT,
     DEFAULT_LAUNCH_TITLE_PREFIX,
@@ -146,6 +147,16 @@ PLAN_MODE_SNAPSHOT = """\
 ╰──────────────────────────────────────────────╯
 
 Type your message
+"""
+
+FAST_RESUME_PICKER_SNAPSHOT = """\
+Fast resume picker: 2 session(s) | page 1/1
+Type a number to select, `/text` to filter, `n`/`p` for pages, `q` to cancel.
+
+1. Old parser fix | 2026-04-24T12:00:00Z | C:\\Repo | local
+2. Long refactor | 2026-04-23T18:00:00Z | C:\\Repo | local
+
+>
 """
 
 
@@ -429,6 +440,7 @@ def test_classify_terminal_state_distinguishes_codex_shell_and_questions():
     assert classify_terminal_state(TRUST_PROJECT_SNAPSHOT) == "question"
     assert classify_terminal_state(TRUST_DIRECTORY_CONTENTS_SNAPSHOT) == "question"
     assert classify_terminal_state(PLAN_MODE_SNAPSHOT) == "plan_mode"
+    assert classify_terminal_state(FAST_RESUME_PICKER_SNAPSHOT) == "resume_picker"
     assert classify_terminal_state("Codex session ready\nType your message") == "codex"
 
 
@@ -436,6 +448,7 @@ def test_default_menu_detector_ignores_non_menu_text():
     assert default_menu_detector("") is None
     assert default_menu_detector("Just some running codex output here.") is None
     assert default_menu_detector("1. First item of a to-do list.") is None
+    assert default_menu_detector(FAST_RESUME_PICKER_SNAPSHOT) is None
 
 
 def test_default_menu_detector_ignores_non_contiguous_numbers():
@@ -794,6 +807,18 @@ def test_plain_shell_snapshot_blocks_injection_until_codex_is_ready():
     assert loop.last_event == "no_codex_wait"
 
 
+def test_fast_resume_picker_blocks_injection_until_user_selects_session():
+    loop, _, injections = _make_loop(
+        snapshots=[FAST_RESUME_PICKER_SNAPSHOT] * 20,
+        period=2.0,
+        plan_mode_prefix="/plan",
+        menu_detector=default_menu_detector,
+    )
+    loop.run(max_ticks=4)
+    assert injections == []
+    assert loop.last_event == "resume_picker_wait"
+
+
 # ── CLI dummy mode ─────────────────────────────────────────────────────
 
 @pytest.fixture
@@ -834,7 +859,7 @@ def test_run_cli_dummy_mode_respects_custom_text(no_real_sleep, capsys):
 def test_run_cli_dab_without_window_is_error(capsys):
     rc = run_cli(["--mode", "dab", "--period", "1", "--max-ticks", "1"])
     assert rc == 2
-    assert "--window or --hwnd is required" in capsys.readouterr().err
+    assert "--window, --hwnd, or --session-id is required" in capsys.readouterr().err
 
 
 def test_run_cli_defaults_to_five_minute_period(no_real_sleep, monkeypatch):
@@ -877,6 +902,7 @@ def test_split_loop_modifier_args_supports_bare_loop():
 
 def test_loop_wants_direct_cli_for_explicit_window():
     assert loop_wants_direct_cli(["--window", "Codex"])
+    assert loop_wants_direct_cli(["--session-id", "managed-1"])
     assert loop_wants_direct_cli(["--mode", "dummy"])
     assert loop_wants_direct_cli(["--help"])
     assert not loop_wants_direct_cli(["--period", "60"])
@@ -895,6 +921,75 @@ def test_run_wrapper_loop_uses_direct_cli_for_explicit_attach(monkeypatch):
     rc = run_wrapper_loop(["--mode", "dummy", "--max-ticks", "1"], child_args=[])
     assert rc == 0
     assert captured["argv"] == ["--mode", "dummy", "--max-ticks", "1"]
+
+
+def test_run_wrapper_loop_defaults_explicit_window_to_dab_attach(monkeypatch):
+    captured = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    monkeypatch.setattr(
+        iwl,
+        "run_cli",
+        lambda argv: (captured.__setitem__("argv", list(argv)), 0)[1],
+    )
+
+    rc = run_wrapper_loop(["--window", "Codex Loop"], child_args=[])
+
+    assert rc == 0
+    assert captured["argv"] == ["--mode", "dab", "--window", "Codex Loop"]
+
+
+def test_run_wrapper_loop_defaults_managed_session_id_to_dab_attach(monkeypatch):
+    captured = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    monkeypatch.setattr(
+        iwl,
+        "run_cli",
+        lambda argv: (captured.__setitem__("argv", list(argv)), 0)[1],
+    )
+
+    rc = run_wrapper_loop(["--session-id", "managed-1"], child_args=[])
+
+    assert rc == 0
+    assert captured["argv"] == ["--mode", "dab", "--session-id", "managed-1"]
+
+
+def test_run_cli_dab_accepts_managed_session_id(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Managed",
+        transport="dab-background-first",
+        capabilities=["read_text", "write_input"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=9191)
+    captured = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class SpyLoop(iwl.IdleWatchLoop):
+        def run(self, *args, **kwargs):
+            captured["ran"] = True
+            return 0
+
+    monkeypatch.setattr(iwl, "IdleWatchLoop", SpyLoop)
+    monkeypatch.setattr(
+        iwl,
+        "_build_dab_triple",
+        lambda window_regex, hwnd=None, session_id=None, allow_focus_fallback=False: (
+            lambda: "Codex ready",
+            lambda _text: None,
+            lambda _keys: None,
+        ),
+    )
+
+    rc = run_cli(["--mode", "dab", "--session-id", str(session["session_id"]), "--max-ticks", "0"])
+
+    assert rc == 0
+    assert captured["ran"] is True
 
 
 def test_run_wrapper_loop_rejects_child_command_with_explicit_attach(capsys):
@@ -969,7 +1064,7 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
 
     assert rc == 0
     assert launched["cmd"][:3] == ["pwsh", "-NoLogo", "-NoExit"]
-    assert "& codex @('resume', 'sess-explicit')" in launched["cmd"][-1]
+    assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume', 'sess-explicit')" in launched["cmd"][-1]
     assert DEFAULT_LAUNCH_TITLE_PREFIX in launched["cmd"][-1]
     assert "$env:WIZARD_MANAGED_TERMINAL_SESSION_ID = 'sess-1'" in launched["cmd"][-1]
     assert launched["env"]["WIZARD_LOOP_TEST"] == "1"
@@ -984,7 +1079,7 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
     assert ("sess-1", {"hwnd": 4242, "window_title": created_sessions[0]["window_title"], "state": "attached"}) in captured["session_updates"]
 
 
-def test_run_wrapper_loop_resolves_bare_resume_to_active_session(monkeypatch):
+def test_run_wrapper_loop_leaves_bare_resume_picker_even_with_active_session(monkeypatch):
     launched = {}
     run_cli_calls = {}
     import ai_wrappers.idle_watch_loop as iwl
@@ -1014,7 +1109,8 @@ def test_run_wrapper_loop_resolves_bare_resume_to_active_session(monkeypatch):
     rc = run_wrapper_loop([], child_args=["resume"], popen_factory=FakePopen, sleep_fn=lambda _s: None, clock=lambda: 0.0)
 
     assert rc == 0
-    assert "& codex @('resume', 'sess-current')" in launched["cmd"][-1]
+    assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume')" in launched["cmd"][-1]
+    assert "sess-current" not in launched["cmd"][-1]
     assert run_cli_calls["args"][-4:] == ["--hwnd", "777", "--session-id", "sess-1"]
 
 
@@ -1048,9 +1144,56 @@ def test_run_wrapper_loop_leaves_bare_resume_picker_when_no_active_session(monke
     rc = run_wrapper_loop([], child_args=["resume"], popen_factory=FakePopen, sleep_fn=lambda _s: None, clock=lambda: 0.0)
 
     assert rc == 0
-    assert "& codex @('resume')" in launched["cmd"][-1]
+    assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume')" in launched["cmd"][-1]
     assert "sess-current" not in launched["cmd"][-1]
     assert run_cli_calls["args"][-4:] == ["--hwnd", "777", "--session-id", "sess-1"]
+
+
+def test_run_wrapper_loop_preserves_explicit_resume_target(monkeypatch):
+    import ai_wrappers.idle_watch_loop as iwl
+    launched = {}
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            launched["cmd"] = list(cmd)
+
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *args, **kwargs: True)
+    monkeypatch.setattr(iwl, "wait_for_codex_session_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl, "wait_for_window_hwnd", lambda *args, **kwargs: 777)
+    monkeypatch.setattr(iwl.managed_terminal, "create_session", lambda **kwargs: {"session_id": "sess-1", "window_title": kwargs["window_title"]})
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", lambda session_id, **updates: {"session_id": session_id, **updates})
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *args, **kwargs: (lambda: "terminal", lambda _text: None, lambda _keys: None))
+
+    rc = run_wrapper_loop([], child_args=["resume", "old-session-123"], popen_factory=FakePopen, sleep_fn=lambda _s: None, clock=lambda: 0.0)
+
+    assert rc == 0
+    assert "'resume', 'old-session-123'" in launched["cmd"][-1]
+
+
+def test_run_wrapper_loop_does_not_duplicate_user_permission_args(monkeypatch):
+    import ai_wrappers.idle_watch_loop as iwl
+    launched = {}
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            launched["cmd"] = list(cmd)
+
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *args, **kwargs: True)
+    monkeypatch.setattr(iwl, "wait_for_codex_session_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl, "wait_for_window_hwnd", lambda *args, **kwargs: 777)
+    monkeypatch.setattr(iwl.managed_terminal, "create_session", lambda **kwargs: {"session_id": "sess-1", "window_title": kwargs["window_title"]})
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", lambda session_id, **updates: {"session_id": session_id, **updates})
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *args, **kwargs: (lambda: "terminal", lambda _text: None, lambda _keys: None))
+
+    rc = run_wrapper_loop([], child_args=["--sandbox", "workspace-write", "-a", "on-request"], popen_factory=FakePopen, sleep_fn=lambda _s: None, clock=lambda: 0.0)
+
+    assert rc == 0
+    assert launched["cmd"][-1].count("--sandbox") == 1
+    assert launched["cmd"][-1].count("-a") == 1
 
 
 def test_ensure_project_trust_appends_missing_project_section(tmp_path):

@@ -128,16 +128,43 @@ class RebuildTeamAppTest(unittest.TestCase):
             exit_code = rebuild_team_app.run_build(
                 self.repo_root,
                 self.build_dir / "rebuild_team_app.log",
+                jobs=3,
             )
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(
             calls,
             [
-                ["cmake", "--build", "build", "--target", "wizard_team_app_console"],
-                ["cmake", "--build", "build", "--target", "wizard_team_app"],
+                ["cmake", "--build", "build", "--target", "wizard_team_app_console", "--", "-j3"],
+                ["cmake", "--build", "build", "--target", "wizard_team_app", "--", "-j3"],
             ],
         )
+
+    def test_run_build_retries_parallel_permission_failure_single_threaded(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            stdout = kwargs.get("stdout")
+            if len(calls) == 1:
+                if stdout is not None:
+                    stdout.write(
+                        "fatal error C1083: Cannot open compiler generated file: "
+                        "'build/obj.obj': Permission denied\n"
+                    )
+                return SimpleNamespace(returncode=1)
+            return SimpleNamespace(returncode=0)
+
+        with mock.patch.object(rebuild_team_app.subprocess, "run", side_effect=fake_run):
+            exit_code = rebuild_team_app.run_build(
+                self.repo_root,
+                self.build_dir / "rebuild_team_app.log",
+                jobs=4,
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn(["cmake", "--build", "build", "--target", "wizard_team_app_console", "--", "-j4"], calls)
+        self.assertIn(["cmake", "--build", "build", "--target", "wizard_team_app_console", "--", "-j1"], calls)
 
     def test_summarize_build_failure_detects_disk_space_and_locked_exe(self) -> None:
         log_path = self.build_dir / "rebuild_team_app.log"

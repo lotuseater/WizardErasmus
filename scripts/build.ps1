@@ -6,7 +6,8 @@ param(
     [string]$Config = "Debug",
     [switch]$Clean,
     [switch]$TestOnly,
-    [switch]$ConfigureOnly
+    [switch]$ConfigureOnly,
+    [switch]$All
 )
 
 # Enter VS Developer Shell
@@ -35,7 +36,18 @@ if (-not $TestOnly) {
     if (-not $ConfigureOnly) {
         # Build
         Write-Host "Building..." -ForegroundColor Cyan
-        cmake --build build
+        $buildArgs = @("scripts\safe_cmake_build.py")
+        if ($All) {
+            $buildArgs += "--all"
+        }
+        if (Get-Command py -ErrorAction SilentlyContinue) {
+            py -3 @buildArgs
+        } elseif (Get-Command python -ErrorAction SilentlyContinue) {
+            python @buildArgs
+        } else {
+            Write-Host "Python 3 was not found on PATH." -ForegroundColor Red
+            exit 1
+        }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 }

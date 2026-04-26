@@ -15,6 +15,7 @@ def test_classify_codex_terminal_state_variants():
     ) == "trust_prompt"
     assert classify_codex_terminal_state("Set up the Codex agent sandbox\n› 1. Set up default sandbox") == "sandbox_setup"
     assert classify_codex_terminal_state("Implement this plan?\n› 1. Yes, implement this plan") == "plan_prompt"
+    assert classify_codex_terminal_state("Fast resume picker: 12 session(s)\n1. Old session") == "resume_picker"
     assert classify_codex_terminal_state("Permissions mode\n› 1. Ask\n  2. Auto\n  3. Full") == "permissions_prompt"
     assert classify_codex_terminal_state("Codex session ready\nType your message") == "codex_ready"
 

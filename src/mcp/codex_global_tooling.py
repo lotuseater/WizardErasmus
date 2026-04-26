@@ -10,6 +10,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILLS_ROOT = REPO_ROOT / "skills"
 
 HOOK_DEFINITIONS: dict[str, dict[str, Any]] = {
+    "edit_safety": {
+        "event": "PostToolUse",
+        "matcher": "Edit|Write|MultiEdit",
+        "script": REPO_ROOT / "src" / "mcp" / "codex_edit_safety_hook.py",
+        "runner": False,
+    },
     "syntax_check": {
         "event": "PostToolUse",
         "matcher": "Edit|Write|MultiEdit",
@@ -35,12 +41,12 @@ HOOK_DEFINITIONS: dict[str, dict[str, Any]] = {
 HOOK_RUNNER = REPO_ROOT / "src" / "mcp" / "codex_failopen_hook_runner.py"
 
 HOOK_PROFILES: dict[str, list[str]] = {
-    "global_safe": ["syntax_check", "edit_quality"],
-    "quality_only": ["syntax_check", "edit_quality"],
-    "visual_stage": ["syntax_check", "edit_quality", "visual_verify"],
-    "commit_stage": ["syntax_check", "edit_quality", "commit_guard"],
-    "refactor_safe": ["syntax_check", "edit_quality"],
-    "full_stage": ["syntax_check", "edit_quality", "visual_verify", "commit_guard"],
+    "global_safe": ["edit_safety"],
+    "quality_only": ["edit_safety"],
+    "visual_stage": ["edit_safety", "visual_verify"],
+    "commit_stage": ["edit_safety", "commit_guard"],
+    "refactor_safe": ["edit_safety"],
+    "full_stage": ["edit_safety", "visual_verify", "commit_guard"],
 }
 
 
@@ -94,7 +100,10 @@ def build_hooks_config(
             raise ValueError(f"unknown native hook: {hook_name}")
         event = definition["event"]
         matcher = definition["matcher"]
-        command = f'"{python_executable}" "{HOOK_RUNNER}" "{definition["script"]}"'
+        if definition.get("runner", True):
+            command = f'"{python_executable}" "{HOOK_RUNNER}" "{definition["script"]}"'
+        else:
+            command = f'"{python_executable}" "{definition["script"]}"'
         event_bucket = grouped.setdefault(event, {})
         matcher_bucket = event_bucket.setdefault(matcher, [])
         matcher_bucket.append({

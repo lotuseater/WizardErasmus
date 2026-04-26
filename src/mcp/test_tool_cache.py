@@ -37,6 +37,27 @@ class CanonicalKeyTests(unittest.TestCase):
         )
         self.assertEqual(k1, k2)
 
+    def test_bash_key_is_project_scoped(self):
+        old_codex = os.environ.get("CODEX_PROJECT_DIR")
+        old_claude = os.environ.get("CLAUDE_PROJECT_DIR")
+        try:
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            os.environ["CODEX_PROJECT_DIR"] = "/tmp/project-a"
+            k1 = tool_cache.canonical_key("Bash", {"command": "git status"})
+            os.environ["CODEX_PROJECT_DIR"] = "/tmp/project-b"
+            k2 = tool_cache.canonical_key("Bash", {"command": "git status"})
+        finally:
+            if old_codex is None:
+                os.environ.pop("CODEX_PROJECT_DIR", None)
+            else:
+                os.environ["CODEX_PROJECT_DIR"] = old_codex
+            if old_claude is None:
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            else:
+                os.environ["CLAUDE_PROJECT_DIR"] = old_claude
+
+        self.assertNotEqual(k1, k2)
+
     def test_different_tools_different_keys(self):
         self.assertNotEqual(
             tool_cache.canonical_key("Read", {"file_path": "/a"}),

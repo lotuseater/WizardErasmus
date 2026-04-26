@@ -13,6 +13,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+if(WIN32)
+    add_executable(codex_resume_shim src/tools/codex_resume_shim.cpp)
+    target_compile_definitions(codex_resume_shim PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+    )
+    target_link_libraries(codex_resume_shim PRIVATE shell32)
+endif()
+
 # Phase J1: enable Link-Time Optimization for Release-style builds.
 # CMake gates this behind a per-config check so Debug builds skip the
 # extra link cost. Probed via include(CheckIPOSupported) so a missing

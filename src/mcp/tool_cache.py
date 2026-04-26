@@ -296,6 +296,14 @@ def _normalize_path(p: str) -> str:
     return n
 
 
+def _current_project_dir() -> str:
+    return (
+        os.environ.get("CODEX_PROJECT_DIR")
+        or os.environ.get("CLAUDE_PROJECT_DIR")
+        or os.getcwd()
+    )
+
+
 def _canonicalize(value: Any) -> Any:
     if isinstance(value, str):
         # Heuristic: if it looks like an absolute path on this OS, normalize it.
@@ -411,6 +419,10 @@ def canonical_key(tool_name: str, kwargs: dict) -> str:
     if tool_name == "Bash" and isinstance(clean.get("command"), str):
         clean = dict(clean)
         clean["command"] = _normalize_bash_command(clean["command"])
+        # Read-only shell outputs such as `git status` are project state.
+        # Scope Bash keys to the current project so a hit from one repo cannot
+        # satisfy the same command in another repo.
+        clean.setdefault("__project_dir", _current_project_dir())
     # B4: Grep-specific key folds. Applied before _canonicalize so the
     # normalized `path` survives the generic absolute-path rewriter.
     if tool_name == "Grep":

@@ -24,7 +24,21 @@ def test_build_hooks_config_for_syntax_check_contains_expected_matcher():
 
 def test_resolve_enabled_hooks_profile_expands_global_safe():
     resolved = tooling.resolve_enabled_hooks(profile="global_safe")
-    assert resolved == ["syntax_check", "edit_quality"]
+    assert resolved == ["edit_safety"]
+
+
+def test_global_safe_uses_combined_edit_safety_hook():
+    resolved = tooling.resolve_enabled_hooks(profile="global_safe")
+    payload = tooling.build_hooks_config(resolved, python_executable=sys.executable)
+
+    entries = payload["hooks"]["PostToolUse"]
+    assert entries[0]["matcher"] == "Edit|Write|MultiEdit"
+    commands = [hook["command"] for hook in entries[0]["hooks"]]
+    assert len(commands) == 1
+    assert "codex_edit_safety_hook.py" in commands[0]
+    assert "codex_failopen_hook_runner.py" not in commands[0]
+    assert "syntax_check_hook.py" not in commands[0]
+    assert "edit_quality_hook.py" not in commands[0]
 
 
 def test_refactor_safe_profile_stays_tool_event_only():
@@ -40,7 +54,7 @@ def test_resolve_enabled_hooks_profile_and_explicit_dedup():
         profile="global_safe",
         enabled_hooks=["edit_quality", "visual_verify"],
     )
-    assert resolved == ["syntax_check", "edit_quality", "visual_verify"]
+    assert resolved == ["edit_safety", "edit_quality", "visual_verify"]
 
 
 def test_install_skills_copies_selected_skill(tmp_path: Path):

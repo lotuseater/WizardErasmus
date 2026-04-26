@@ -23,6 +23,10 @@ _CODEX_PLAN_MODE_MARKER = re.compile(
     re.IGNORECASE,
 )
 _CODEX_NUMBERED_OPTION = re.compile(r"(?:^|\n)\s*[>›]?\s*\d+\.\s+\S", re.MULTILINE)
+_CODEX_FAST_RESUME_PICKER = re.compile(
+    r"\bFast\s+(?:resume|fork)\s+picker:\s+\d+\s+session\(s\)",
+    re.IGNORECASE,
+)
 _CODEX_PLAIN_POWERSHELL = re.compile(
     r"(?:^|\n)\s*(?:PS [^\n>]+>|PowerShell \d|\s*Copyright \(C\))",
     re.IGNORECASE,
@@ -57,6 +61,8 @@ def classify_codex_terminal_state(snapshot: str) -> str:
         return "trust_prompt"
     if _CODEX_PLAN_MARKER.search(text):
         return "plan_prompt"
+    if _CODEX_FAST_RESUME_PICKER.search(text):
+        return "resume_picker"
     if _CODEX_PERMISSION_MARKER.search(text) and _CODEX_NUMBERED_OPTION.search(text):
         return "permissions_prompt"
     if _CODEX_PLAN_MODE_MARKER.search(text) and not _CODEX_NUMBERED_OPTION.search(text):
