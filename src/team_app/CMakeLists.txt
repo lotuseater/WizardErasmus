@@ -52,6 +52,7 @@ set(team_app_windows_sources
     team_app.rc
     app_window.cpp
     app_window_input.cpp
+    app_window_instance_launch.cpp
     app_window_lifecycle.cpp
     app_window_notify.cpp
     app_window_timers.cpp
