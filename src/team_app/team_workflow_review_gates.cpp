@@ -35,28 +35,6 @@ bool isExactCommandOperationalTask(const TeamWorkflowState& state) {
            lower.find("helper script") != std::string::npos;
 }
 
-bool isExplicitSerialSharedFileContributionTask(const TeamWorkflowState& state) {
-    const std::string lower = toLowerCopy(state.current_task_utf8);
-    int marker_hits = 0;
-    static const std::vector<std::string> kSerialContributionMarkers = {
-        "contributes exactly one line in turn",
-        "appends line 2",
-        "appends line 3",
-        "appends line 4",
-        "appends line 5",
-        "exactly five non-empty lines total",
-        "turn-taking structure",
-        "resolves the dialog cleanly",
-    };
-    for (const auto& marker : kSerialContributionMarkers) {
-        if (lower.find(marker) != std::string::npos) {
-            ++marker_hits;
-        }
-    }
-    return marker_hits >= 2;
-}
-
-
 std::string activeCompletionReviewerForSubject(const TeamWorkflowState& state,
                                                const std::string& subject_id) {
     auto it = state.completion_review_states.find(subject_id);

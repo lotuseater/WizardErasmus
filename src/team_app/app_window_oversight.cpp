@@ -5,7 +5,9 @@
 #include "team_app_core_terminal.h"
 #include "team_prompt_builder.h"
 #include "team_types.h"
+#include "team_workflow_controller.h"
 
+#include <cstdlib>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -19,6 +21,18 @@ std::string strictSupervisionRules() {
         "This is a supervision-only turn. Do not do the work yourself. Do not edit files, do not run builds/tests, "
         "and do not write code in this turn. Use only the transcripts and the smallest necessary read-only checks. "
         "Return only the requested directive lines. No headings, bullets, code fences, or extra narrative.";
+}
+
+unsigned long long envUnsignedLongLongOrDefault(const char* name, unsigned long long fallback) {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    try {
+        return std::stoull(raw);
+    } catch (...) {
+        return fallback;
+    }
 }
 
 }  // namespace
@@ -181,4 +195,85 @@ std::string AppWindow::buildOversightPromptFor(const std::string& supervisor_id)
         << "recent_transcript:\n"
         << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n";
     return prompt.str();
+}
+
+void AppWindow::maybeRequestEranaCommentary(const std::string& stage_tag,
+                                            const std::string& subject_label,
+                                            const std::string& plan_text,
+                                            const std::string& extra_context) {
+    if (!wf_->erana_enabled) return;
+    if (trimCopy(plan_text).empty()) {
+        return;
+    }
+    const TreeAgent* EranaAgent = findTreeAgent(wf_->tree_agents, kEranaId);
+    if (!EranaAgent) {
+        return;
+    }
+    if (auto* proc = latestProcessForAgent(kEranaId); proc && proc->awaitingResponse()) {
+        return;
+    }
+
+    std::ostringstream prompt;
+    prompt
+        << "You are Erana, a good witch in Wizard Team App.\n"
+        << "You are an optional advisory overseer only. Do not block the work, do not ask the team to stop, and do not issue hard directives.\n"
+        << "Comment on the planning or review stage below with concise optional suggestions the team may adopt or ignore.\n"
+        << "Keep the answer short: at most three bullets, or one short paragraph if the plan is already sound.\n"
+        << "Focus on code quality, optimization, verification quality, or safer implementation details.\n"
+        << "If Gemini is unavailable, say so plainly in one line.\n\n"
+        << buildOriginalTaskBlock(*wf_) << "\n\n"
+        << "Stage label:\n" << subject_label << "\n\n"
+        << "Stage artifact text:\n" << plan_text;
+    if (!trimCopy(extra_context).empty()) {
+        prompt << "\n\nSupporting context:\n" << extra_context;
+    }
+    ctrl_.routePromptToAgent(kEranaId, prompt.str(), false, "Erana-comment-" + stage_tag);
+}
+
+bool AppWindow::maybeRunEranaAdvisoryPass() {
+    if (!wf_->erana_enabled) return false;
+    if (wf_->run_mode != TeamRunMode::Full || wf_->phase != Phase::Execution) {
+        return false;
+    }
+    const TreeAgent* EranaAgent = findTreeAgent(wf_->tree_agents, kEranaId);
+    if (!EranaAgent) {
+        return false;
+    }
+    if (auto* proc = latestProcessForAgent(kEranaId); proc && proc->awaitingResponse()) {
+        return false;
+    }
+
+    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+    const unsigned long long interval_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_ERANA_PERIODIC_MS", 600000ULL);
+    if (wf_->last_erana_periodic_comment_tick != 0 &&
+        now_tick > wf_->last_erana_periodic_comment_tick &&
+        now_tick - wf_->last_erana_periodic_comment_tick < interval_ms) {
+        return false;
+    }
+
+    for (int worker_index = 1; worker_index <= kWorkerCount; ++worker_index) {
+        std::string worker_id = "worker-" + std::to_string(worker_index);
+        for (int subworker_index = 1; subworker_index <= 3; ++subworker_index) {
+            std::string subworker_id = worker_id + "-subworker-" + std::to_string(subworker_index);
+            if (wf_->worker_finished[subworker_id]) {
+                continue;
+            }
+            std::string transcript = tailExcerpt(buildAgentTranscript(subworker_id), 1600);
+            if (trimCopy(transcript).empty()) {
+                continue;
+            }
+            auto plan_it = wf_->worker_subplan_states.find(worker_id);
+            std::string assignment =
+                plan_it == wf_->worker_subplan_states.end() ? std::string{} : extractSubworkerSection(plan_it->second.plan, subworker_index);
+            maybeRequestEranaCommentary(
+                "periodic-" + subworker_id,
+                promptIdentityForAgent(subworker_id) + " active work",
+                transcript,
+                "This is a sparse periodic advisory glance at an active subworker. Offer only optional optimization, code-quality, or verification suggestions.\n\nAssigned slice:\n" + assignment);
+            wf_->last_erana_periodic_comment_tick = now_tick;
+            return true;
+        }
+    }
+    return false;
 }

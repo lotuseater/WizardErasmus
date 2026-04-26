@@ -2,17 +2,34 @@
 
 #include "team_workflow_controller.h"
 
+#include "managed_terminal_semantics.h"
 #include "team_workflow_controller_internal.h"
 #include "team_workflow_delegate.h"
 #include "team_types.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <vector>
 
 using namespace team_app;
+
+namespace {
+
+constexpr unsigned long long kStalledRunRecoveryIdleMs = 120000;
+constexpr unsigned long long kStalledRunRecoveryRuntimeMs = 480000;
+constexpr unsigned long long kSoftNudgeIdleMs = 60000;
+constexpr unsigned long long kSoftNudgeRuntimeMs = 60000;
+constexpr unsigned long long kServerWaitRecoveryMs = 1800000;
+constexpr unsigned long long kLeaderServerWaitRecoveryMs = 600000;
+constexpr unsigned long long kStalledRunRecoveryCooldownMs = 30000;
+constexpr unsigned long long kArtifactRecoveryServerWaitMs = 60000;
+constexpr int kMaxStallRecoveriesWithoutProgress = 1;
+constexpr int kMaxSoftNudgesWithoutProgress = 1;
+
+}  // namespace
 
 std::string TeamWorkflowController::buildLeaderSupervisionProgressMarker(
     const std::string& leader_id) const {
@@ -304,4 +321,436 @@ bool TeamWorkflowController::runOversight(bool forced) {
         isLeaderId(supervisor_id) ? leaderBaselineStatus(supervisor_id) : "supervising");
     ++s_.oversight_round;
     return true;
+}
+
+// ── Stall recovery (Step 5g) ─────────────────────────────────────
+
+void TeamWorkflowController::recoverStalledAgents() {
+    if (s_.phase == Phase::Idle || s_.phase == Phase::Complete) {
+        return;
+    }
+
+    const unsigned long long idle_threshold_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_STALLED_IDLE_MS", kStalledRunRecoveryIdleMs);
+    const unsigned long long runtime_threshold_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_STALLED_RUNTIME_MS", kStalledRunRecoveryRuntimeMs);
+    const unsigned long long soft_nudge_idle_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_SOFT_NUDGE_IDLE_MS",
+        std::min(kSoftNudgeIdleMs, kStalledRunRecoveryIdleMs));
+    const unsigned long long soft_nudge_runtime_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_SOFT_NUDGE_RUNTIME_MS",
+        std::min(kSoftNudgeRuntimeMs, kStalledRunRecoveryIdleMs));
+    const unsigned long long server_wait_threshold_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_SERVER_WAIT_RECOVERY_MS", kServerWaitRecoveryMs);
+    const unsigned long long leader_server_wait_threshold_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_LEADER_SERVER_WAIT_RECOVERY_MS", kLeaderServerWaitRecoveryMs);
+    const unsigned long long artifact_recovery_server_wait_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_ARTIFACT_RECOVERY_SERVER_WAIT_MS", kArtifactRecoveryServerWaitMs);
+    const unsigned long long shared_file_artifact_recovery_server_wait_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_SHARED_FILE_ARTIFACT_RECOVERY_SERVER_WAIT_MS",
+        std::min<unsigned long long>(artifact_recovery_server_wait_ms, 15000ULL));
+    const unsigned long long cooldown_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_STALLED_COOLDOWN_MS", kStalledRunRecoveryCooldownMs);
+    const unsigned long long soft_nudge_cooldown_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_SOFT_NUDGE_COOLDOWN_MS", kStalledRunRecoveryCooldownMs);
+    const double max_cpu_percent =
+        envDoubleOrDefault("WIZARD_TEAM_APP_STALLED_CPU_MAX_PERCENT", 1.0);
+    const int max_recoveries_without_progress = std::max(
+        0, static_cast<int>(envUnsignedLongLongOrDefault(
+            "WIZARD_TEAM_APP_MAX_STALL_RECOVERIES_WITHOUT_PROGRESS",
+            static_cast<unsigned long long>(kMaxStallRecoveriesWithoutProgress))));
+    const int max_soft_nudges_without_progress = std::max(
+        0, static_cast<int>(envUnsignedLongLongOrDefault(
+            "WIZARD_TEAM_APP_MAX_SOFT_NUDGES_WITHOUT_PROGRESS",
+            static_cast<unsigned long long>(kMaxSoftNudgesWithoutProgress))));
+
+    const unsigned long long now_tick = delegate_->currentTickMs();
+    bool recovered_any = false;
+
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(s_.tree_agents, flat);
+    for (const TreeAgent* agent : flat) {
+        if (!agent) {
+            continue;
+        }
+
+        const std::string& agent_id = agent->id;
+        const auto clear_soft_nudge_state = [&]() {
+            s_.agent_last_soft_nudge_tick.erase(agent_id);
+            s_.agent_soft_nudge_output_size.erase(agent_id);
+            s_.agent_soft_nudge_count.erase(agent_id);
+            s_.agent_soft_nudge_scope.erase(agent_id);
+            s_.agent_soft_nudge_progress_marker.erase(agent_id);
+        };
+        auto snap = delegate_->agentProcessSnapshot(agent_id);
+        const auto managed = delegate_->agentManagedTerminalSnapshot(agent_id);
+        const bool managed_prompt_blocked = managedTerminalIsPromptBlocked(managed);
+        const bool managed_plan_mode = managedTerminalIsPlanMode(managed);
+        const bool managed_trust_prompt = managedTerminalTrustRecoveryEligible(managed);
+        const std::string managed_trust_marker =
+            managed.managed_session_id.empty() ? agent_id : managed.managed_session_id;
+        if (!snap.exists || snap.is_done) {
+            s_.agent_last_stall_recovery_tick.erase(agent_id);
+            s_.agent_stall_output_size.erase(agent_id);
+            s_.agent_stall_recovery_count.erase(agent_id);
+            s_.agent_stall_recovery_scope.erase(agent_id);
+            s_.agent_stall_progress_marker.erase(agent_id);
+            s_.agent_trust_recovery_marker.erase(agent_id);
+            clear_soft_nudge_state();
+            continue;
+        }
+
+        if (!snap.uses_exec_transport && snap.backend_is_legacy_pipe) {
+            const unsigned long long run_ms = snap.run_ms;
+            const unsigned long long idle_ms = snap.idle_ms;
+            if (run_ms >= runtime_threshold_ms && idle_ms >= idle_threshold_ms) {
+                auto last_tick_it = s_.agent_last_stall_recovery_tick.find(agent_id);
+                if (last_tick_it != s_.agent_last_stall_recovery_tick.end() &&
+                    (now_tick - last_tick_it->second) < cooldown_ms) {
+                    continue;
+                }
+                int recovery_count = 0;
+                if (auto it = s_.agent_stall_recovery_count.find(agent_id);
+                    it != s_.agent_stall_recovery_count.end()) {
+                    recovery_count = it->second;
+                }
+                if (recovery_count >= max_recoveries_without_progress) {
+                    continue;
+                }
+                std::string reason = "legacy pipe stalled: no output for " +
+                    std::to_string(idle_ms / 1000) + "s, runtime " +
+                    std::to_string(run_ms / 1000) + "s";
+                if (delegate_->abortStalledAgent(agent_id, reason)) {
+                    s_.agent_last_stall_recovery_tick[agent_id] = now_tick;
+                    s_.agent_stall_recovery_count[agent_id] = recovery_count + 1;
+                    std::string label = agent->label.empty()
+                        ? displayNameForAgentIdUtf8(agent_id) : toUtf8(agent->label);
+                    delegate_->onChatLine(
+                        ChatLineRole::Error, "System",
+                        "Health watchdog killed stalled legacy pipe process for " + label + ".");
+                    recovered_any = true;
+                }
+            }
+            continue;
+        }
+
+        if (!snap.uses_exec_transport) {
+            s_.agent_last_stall_recovery_tick.erase(agent_id);
+            s_.agent_stall_output_size.erase(agent_id);
+            s_.agent_stall_recovery_count.erase(agent_id);
+            s_.agent_stall_recovery_scope.erase(agent_id);
+            s_.agent_stall_progress_marker.erase(agent_id);
+            s_.agent_trust_recovery_marker.erase(agent_id);
+            clear_soft_nudge_state();
+            continue;
+        }
+
+        if (hasPendingResume(agent_id)) {
+            clear_soft_nudge_state();
+            continue;
+        }
+
+        if (managed_trust_prompt) {
+            const auto trust_marker_it = s_.agent_trust_recovery_marker.find(agent_id);
+            const bool trust_already_requested =
+                trust_marker_it != s_.agent_trust_recovery_marker.end() &&
+                trust_marker_it->second == managed_trust_marker;
+            if (!trust_already_requested) {
+                const std::string trust_cwd =
+                    !trimCopy(s_.pending_trust_project).empty()
+                        ? s_.pending_trust_project
+                        : s_.target_project_path;
+                if (!trimCopy(trust_cwd).empty()) {
+                    s_.agent_trust_recovery_marker[agent_id] = managed_trust_marker;
+                    const bool trust_ok = delegate_->requestProjectTrust(trust_cwd);
+                    std::string label = agent->label.empty()
+                        ? displayNameForAgentIdUtf8(agent_id) : toUtf8(agent->label);
+                    delegate_->onChatLine(
+                        trust_ok ? ChatLineRole::Dim : ChatLineRole::Error,
+                        "System",
+                        (trust_ok ? "Requested project trust recovery for "
+                                  : "Trust recovery request failed for ") +
+                            label + ".");
+                    recovered_any = recovered_any || trust_ok;
+                }
+            }
+        } else {
+            s_.agent_trust_recovery_marker.erase(agent_id);
+        }
+
+        const bool leader_oversight_scope =
+            isLeaderId(agent_id) && startsWith(snap.active_task_tag, "oversight-");
+        const std::string progress_marker =
+            leader_oversight_scope ? buildLeaderSupervisionProgressMarker(agent_id) : std::string{};
+        const bool tracked_leader_scope =
+            s_.agent_stall_recovery_scope.find(agent_id) != s_.agent_stall_recovery_scope.end() &&
+            s_.agent_stall_recovery_scope[agent_id] == "leader-oversight";
+        bool recovered_progress = false;
+        if (tracked_leader_scope) {
+            auto marker_it = s_.agent_stall_progress_marker.find(agent_id);
+            if (marker_it != s_.agent_stall_progress_marker.end()) {
+                std::string current_marker = progress_marker.empty()
+                    ? buildLeaderSupervisionProgressMarker(agent_id)
+                    : progress_marker;
+                recovered_progress = marker_it->second != current_marker;
+            }
+        }
+        const bool tracked_soft_nudge_leader_scope =
+            s_.agent_soft_nudge_scope.find(agent_id) != s_.agent_soft_nudge_scope.end() &&
+            s_.agent_soft_nudge_scope[agent_id] == "leader-oversight";
+        bool recovered_soft_nudge_progress = false;
+        if (tracked_soft_nudge_leader_scope) {
+            auto marker_it = s_.agent_soft_nudge_progress_marker.find(agent_id);
+            if (marker_it != s_.agent_soft_nudge_progress_marker.end()) {
+                std::string current_marker = progress_marker.empty()
+                    ? buildLeaderSupervisionProgressMarker(agent_id)
+                    : progress_marker;
+                recovered_soft_nudge_progress = marker_it->second != current_marker;
+            }
+        }
+
+        if (!snap.awaiting_response && !managed_prompt_blocked && !managed_plan_mode) {
+            const std::size_t output_size = snap.meaningful_output_size;
+            auto size_it = s_.agent_stall_output_size.find(agent_id);
+            auto soft_nudge_size_it = s_.agent_soft_nudge_output_size.find(agent_id);
+            if (recovered_progress ||
+                (size_it != s_.agent_stall_output_size.end() && output_size > size_it->second &&
+                 !tracked_leader_scope)) {
+                if (size_it != s_.agent_stall_output_size.end()) {
+                    s_.agent_stall_output_size.erase(size_it);
+                }
+                s_.agent_stall_recovery_count.erase(agent_id);
+                s_.agent_stall_recovery_scope.erase(agent_id);
+                s_.agent_stall_progress_marker.erase(agent_id);
+            }
+            if (recovered_soft_nudge_progress ||
+                (soft_nudge_size_it != s_.agent_soft_nudge_output_size.end() &&
+                 output_size > soft_nudge_size_it->second &&
+                 !tracked_soft_nudge_leader_scope)) {
+                clear_soft_nudge_state();
+            }
+            s_.agent_last_stall_recovery_tick.erase(agent_id);
+            continue;
+        }
+
+        const unsigned long long idle_ms = snap.idle_ms;
+        const unsigned long long run_ms = snap.run_ms;
+        const unsigned long long server_wait_ms = snap.server_wait_ms;
+        const bool server_waiting = snap.waiting_for_server_reply;
+        unsigned long long effective_server_wait_threshold_ms = server_wait_threshold_ms;
+        if (isLeaderId(agent_id)) {
+            effective_server_wait_threshold_ms =
+                std::min(effective_server_wait_threshold_ms, leader_server_wait_threshold_ms);
+        }
+        const double cpu_percent = delegate_->agentCpuUsagePercent(agent_id);
+        bool stalled = false;
+        if (managed_prompt_blocked || managed_plan_mode) {
+            stalled = false;
+        } else if (server_waiting) {
+            stalled = idle_ms >= idle_threshold_ms &&
+                server_wait_ms >= effective_server_wait_threshold_ms;
+        } else {
+            stalled = idle_ms >= idle_threshold_ms &&
+                run_ms >= runtime_threshold_ms &&
+                cpu_percent <= max_cpu_percent;
+        }
+        const bool soft_nudge_due =
+            !managed_prompt_blocked &&
+            !server_waiting &&
+            idle_ms >= soft_nudge_idle_ms &&
+            run_ms >= soft_nudge_runtime_ms &&
+            (managed_plan_mode || cpu_percent <= max_cpu_percent);
+        if (server_waiting &&
+            server_wait_ms >= artifact_recovery_server_wait_ms &&
+            isPrimaryWorkerId(agent_id) &&
+            !s_.worker_finished[agent_id] &&
+            !s_.last_completed_response.contains(agent_id) &&
+            !s_.completion_review_states.contains(agent_id)) {
+            auto subplan_it = s_.worker_subplan_states.find(agent_id);
+            if (subplan_it != s_.worker_subplan_states.end() &&
+                subplan_it->second.execute_directly &&
+                !subplan_it->second.subworkers_launched &&
+                !subplan_it->second.synthesis_started) {
+                if (auto recovered = buildRecoveredWorkerResultFromArtifact(
+                        s_, agent_id, subplan_it->second, server_wait_ms)) {
+                    (void)delegate_->abortStalledAgent(
+                        agent_id,
+                        "completed artifact recovered while Codex reply was stalled");
+                    handleCompletedPrompt(
+                        agent_id,
+                        agent_id + "-task-artifact-recovery",
+                        *recovered);
+                    delegate_->onRunLogEvent("artifact_worker_recovered", agent_id);
+                    recovered_any = true;
+                    continue;
+                }
+            }
+        }
+        if (server_waiting &&
+            server_wait_ms >= shared_file_artifact_recovery_server_wait_ms &&
+            isPrimaryWorkerId(agent_id) &&
+            isExplicitSerialSharedFileContributionTask(s_) &&
+            !s_.worker_finished[agent_id] &&
+            !s_.last_completed_response.contains(agent_id) &&
+            !s_.completion_review_states.contains(agent_id)) {
+            if (auto recovered = buildRecoveredSharedFileContributionResultFromArtifact(s_, agent_id)) {
+                (void)delegate_->abortStalledAgent(
+                    agent_id,
+                    "completed shared-file contribution recovered while Codex reply was stalled");
+                handleCompletedPrompt(
+                    agent_id,
+                    agent_id + "-task-artifact-recovery",
+                    *recovered);
+                delegate_->onRunLogEvent("shared_file_artifact_worker_recovered", agent_id);
+                recovered_any = true;
+                continue;
+            }
+        }
+        const std::size_t output_size = snap.meaningful_output_size;
+        auto soft_nudge_size_it = s_.agent_soft_nudge_output_size.find(agent_id);
+        if (soft_nudge_size_it != s_.agent_soft_nudge_output_size.end() &&
+            output_size > soft_nudge_size_it->second &&
+            !tracked_soft_nudge_leader_scope) {
+            soft_nudge_size_it->second = output_size;
+            s_.agent_soft_nudge_count[agent_id] = 0;
+        }
+
+        if (soft_nudge_due) {
+            int soft_nudge_count = s_.agent_soft_nudge_count[agent_id];
+            auto nudge_tick_it = s_.agent_last_soft_nudge_tick.find(agent_id);
+            const bool soft_nudge_cooldown_active =
+                nudge_tick_it != s_.agent_last_soft_nudge_tick.end() &&
+                now_tick > nudge_tick_it->second &&
+                now_tick - nudge_tick_it->second < soft_nudge_cooldown_ms;
+            if (soft_nudge_count < max_soft_nudges_without_progress &&
+                !soft_nudge_cooldown_active) {
+                std::ostringstream nudge_reason;
+                if (managed_plan_mode) {
+                    nudge_reason << "managed terminal stayed in plan mode for "
+                                 << (idle_ms / 1000ULL) << "s";
+                } else {
+                    nudge_reason << "soft nudger after " << (idle_ms / 1000ULL)
+                                 << "s without meaningful output";
+                }
+                if (delegate_->nudgeStalledAgent(
+                        agent_id,
+                        "go on",
+                        nextTag(agent_id + "-soft-nudge"),
+                        nudge_reason.str())) {
+                    s_.agent_last_soft_nudge_tick[agent_id] = now_tick;
+                    s_.agent_soft_nudge_output_size[agent_id] = output_size;
+                    s_.agent_soft_nudge_count[agent_id] = soft_nudge_count + 1;
+                    s_.agent_soft_nudge_scope[agent_id] =
+                        leader_oversight_scope ? "leader-oversight" : "";
+                    if (leader_oversight_scope) {
+                        s_.agent_soft_nudge_progress_marker[agent_id] = progress_marker;
+                    } else {
+                        s_.agent_soft_nudge_progress_marker.erase(agent_id);
+                    }
+                    std::string label = agent->label.empty()
+                        ? displayNameForAgentIdUtf8(agent_id) : toUtf8(agent->label);
+                    delegate_->onChatLine(
+                        ChatLineRole::Dim, "System",
+                        "Soft nudger pinged stalled work for " + label + ".");
+                    continue;
+                }
+            }
+        }
+        if (!stalled) {
+            auto size_it = s_.agent_stall_output_size.find(agent_id);
+            if (recovered_progress ||
+                (size_it != s_.agent_stall_output_size.end() && output_size > size_it->second &&
+                 !tracked_leader_scope)) {
+                if (size_it != s_.agent_stall_output_size.end()) {
+                    s_.agent_stall_output_size.erase(size_it);
+                }
+                s_.agent_stall_recovery_count.erase(agent_id);
+                s_.agent_stall_recovery_scope.erase(agent_id);
+                s_.agent_stall_progress_marker.erase(agent_id);
+            }
+            if (recovered_soft_nudge_progress ||
+                (soft_nudge_size_it != s_.agent_soft_nudge_output_size.end() &&
+                 output_size > soft_nudge_size_it->second &&
+                 !tracked_soft_nudge_leader_scope)) {
+                clear_soft_nudge_state();
+            }
+            s_.agent_last_stall_recovery_tick.erase(agent_id);
+            continue;
+        }
+
+        auto size_it = s_.agent_stall_output_size.find(agent_id);
+        if (size_it != s_.agent_stall_output_size.end() && output_size > size_it->second &&
+            !tracked_leader_scope) {
+            size_it->second = output_size;
+            s_.agent_stall_recovery_count[agent_id] = 0;
+        }
+
+        int recovery_count = s_.agent_stall_recovery_count[agent_id];
+        if (recovery_count >= max_recoveries_without_progress) {
+            s_.agent_last_stall_recovery_tick[agent_id] = now_tick;
+            continue;
+        }
+
+        auto cooldown_it = s_.agent_last_stall_recovery_tick.find(agent_id);
+        if (cooldown_it != s_.agent_last_stall_recovery_tick.end() &&
+            now_tick > cooldown_it->second &&
+            now_tick - cooldown_it->second < cooldown_ms) {
+            continue;
+        }
+
+        std::ostringstream reason;
+        if (server_waiting) {
+            reason << "request already accepted by Codex; waiting for server reply for "
+                   << (server_wait_ms / 1000ULL) << "s with no new protocol output";
+            if (isLeaderId(agent_id) &&
+                effective_server_wait_threshold_ms < server_wait_threshold_ms) {
+                reason << " on a leader supervision turn";
+            }
+        } else if (idle_ms >= idle_threshold_ms) {
+            reason << "no output for " << (idle_ms / 1000ULL)
+                   << "s with low CPU (" << std::fixed << std::setprecision(1)
+                   << cpu_percent << "%)";
+        } else {
+            reason << "run timeout after " << (run_ms / 1000ULL)
+                   << "s with low CPU (" << std::fixed << std::setprecision(1)
+                   << cpu_percent << "%)";
+        }
+
+        if (!delegate_->abortStalledAgent(agent_id, reason.str())) {
+            continue;
+        }
+
+        s_.agent_last_stall_recovery_tick[agent_id] = now_tick;
+        s_.agent_stall_output_size[agent_id] = output_size;
+        s_.agent_stall_recovery_count[agent_id] = recovery_count + 1;
+        s_.agent_stall_recovery_scope[agent_id] =
+            leader_oversight_scope ? "leader-oversight" : "";
+        if (leader_oversight_scope) {
+            s_.agent_stall_progress_marker[agent_id] = progress_marker;
+        } else {
+            s_.agent_stall_progress_marker.erase(agent_id);
+        }
+        std::string label = agent->label.empty()
+            ? displayNameForAgentIdUtf8(agent_id) : toUtf8(agent->label);
+        delegate_->onChatLine(
+            ChatLineRole::Error, "System",
+            "Health watchdog restarted stalled work for " + label + ".");
+
+        if (isSubworkerId(agent_id)) {
+            maybeEscalateSubworkerModel(
+                agent_id, "stalled", recovery_count + 1);
+        }
+
+        auto post_snap = delegate_->agentProcessSnapshot(agent_id);
+        if (post_snap.has_finished_run && !post_snap.completion_handled) {
+            delegate_->markAgentTerminationHandled(agent_id);
+        }
+        recovered_any = true;
+    }
+
+    if (recovered_any) {
+        if (s_.network_available && !s_.pending_agent_resumes.empty()) {
+            delegate_->requestResumePendingAgentPrompts("System", true);
+        }
+    }
 }
