@@ -91,6 +91,56 @@ def test_classify_route_commit_message_is_safe_cheap():
     assert route["class"] in {"safe-cheap", "cheap-candidate"}
 
 
+def test_loop_argv_dispatches_to_wrapper_loop(monkeypatch):
+    """Claude wrapper-copy must intercept the 'loop' modifier and dispatch to
+    idle_watch_loop with command_name='claude' — symmetric to the Codex copy."""
+    mod = _load_copy()
+    captured: dict = {}
+
+    def fake_run_loop(loop_args, *, child_args, env=None, command_name=None, **_kw):
+        captured["loop_args"] = list(loop_args)
+        captured["child_args"] = list(child_args)
+        captured["command_name"] = command_name
+        return 0
+
+    monkeypatch.setattr(mod, "_run_wrapper_loop", fake_run_loop)
+    rc = mod.main(["loop", "--mode", "dummy", "--max-ticks", "1"])
+    assert rc == 0
+    assert captured["loop_args"] == ["--mode", "dummy", "--max-ticks", "1"]
+    assert captured["child_args"] == []
+    assert captured["command_name"] == "claude"
+
+
+def test_resume_loop_normalizes_child_and_loop_args(monkeypatch):
+    mod = _load_copy()
+    captured: dict = {}
+
+    def fake_run_loop(loop_args, *, child_args, env=None, command_name=None, **_kw):
+        captured["loop_args"] = list(loop_args)
+        captured["child_args"] = list(child_args)
+        return 0
+
+    monkeypatch.setattr(mod, "_run_wrapper_loop", fake_run_loop)
+    rc = mod.main(["resume", "loop", "--period", "60"])
+    assert rc == 0
+    assert captured["loop_args"] == ["--period", "60"]
+    assert captured["child_args"] == ["resume"]
+
+
+def test_loop_modifier_refused_when_self_hosted_env_set(monkeypatch, capsys):
+    """Anti-infinite-relaunch guard for Claude side."""
+    mod = _load_copy()
+    monkeypatch.setenv("WIZARD_LOOP_SELF_HOSTED", "1")
+
+    def fake_run_loop(*args, **kwargs):
+        raise AssertionError("run_wrapper_loop must NOT run when self-hosted")
+
+    monkeypatch.setattr(mod, "_run_wrapper_loop", fake_run_loop)
+    rc = mod.main(["loop", "--mode", "dummy"])
+    assert rc == 2
+    assert "infinite relaunch" in capsys.readouterr().err
+
+
 def test_diagnose_sessions_exposes_managed_terminals(tmp_path, monkeypatch):
     mod = _load_copy()
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / "claude"))

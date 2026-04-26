@@ -60,6 +60,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     raw = list(argv if argv is not None else sys.argv[1:])
     loop_present, loop_args, child_args = split_loop_modifier_args(raw)
     if loop_present:
+        if os.environ.get("WIZARD_LOOP_SELF_HOSTED", "").strip() in {"1", "true", "yes", "on"}:
+            print(
+                "[codex_cli_wrapper_copy] refusing 'loop' modifier: this shell is "
+                "already inside a self-hosted loop (WIZARD_LOOP_SELF_HOSTED=1). "
+                "Recursive loop attachment would create infinite relaunch.",
+                file=sys.stderr,
+            )
+            return 2
         return _run_wrapper_loop(loop_args, child_args=child_args)
     return _delegate_to_original(raw)
 

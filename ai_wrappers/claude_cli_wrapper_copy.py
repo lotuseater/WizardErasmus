@@ -21,9 +21,16 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from ai_wrappers import managed_terminal
+from ai_wrappers.idle_watch_loop import (
+    run_wrapper_loop as _run_wrapper_loop,
+    split_loop_modifier_args,
+)
 from claude_route_hints import hint_is_valid, load_latest_route_hint
 from claude_chain_packets import load_latest_chain_packet
 from skill_route_hints import build_skill_hint, load_latest_skill_hint, save_skill_hint, skill_hint_valid
+
+
+CLAUDE_LAUNCH_COMMAND = "claude"
 
 
 SAFE_CHEAP_PATTERNS = (
@@ -527,6 +534,21 @@ def _handle_diag(args: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
+    loop_present, loop_args, child_args = split_loop_modifier_args(raw_args)
+    if loop_present:
+        if os.environ.get("WIZARD_LOOP_SELF_HOSTED", "").strip() in {"1", "true", "yes", "on"}:
+            print(
+                "[claude_cli_wrapper_copy] refusing 'loop' modifier: this shell is "
+                "already inside a self-hosted loop (WIZARD_LOOP_SELF_HOSTED=1). "
+                "Recursive loop attachment would create infinite relaunch.",
+                file=sys.stderr,
+            )
+            return 2
+        return _run_wrapper_loop(
+            loop_args,
+            child_args=child_args,
+            command_name=CLAUDE_LAUNCH_COMMAND,
+        )
     profile, forwarded = _parse_args(raw_args)
     diag_status = _handle_diag(forwarded)
     if diag_status >= 0:

@@ -1244,11 +1244,12 @@ def run_wrapper_loop(
         current_session_id=str(session["session_id"]),
         child_args=normalized_child_args,
     )
+    allow_focus_fallback = _loop_has_flag(normalized_loop_args, "--allow-focus-fallback")
     bootstrap_observer, bootstrap_injector, bootstrap_press_keys = _build_dab_triple(
         None,
         hwnd,
         session_id=str(session["session_id"]),
-        allow_focus_fallback=True,
+        allow_focus_fallback=allow_focus_fallback,
     )
     if wait_for_codex_session_ready(
         bootstrap_observer,
@@ -1271,7 +1272,6 @@ def run_wrapper_loop(
     attach_args = [
         *normalized_loop_args,
         "--initial-nudge",
-        "--allow-focus-fallback",
         "--mode",
         "dab",
         "--hwnd",
@@ -1329,7 +1329,11 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
     p.add_argument("--initial-nudge", action="store_true",
                    help="Immediately send the nudge once an attached session is ready.")
     p.add_argument("--allow-focus-fallback", action="store_true",
-                   help="Allow session-id guarded focus+typing fallback when background delivery fails.")
+                   help="STRICT OPT-IN. Allow the session-id-guarded focus+typing "
+                        "fallback when background delivery fails. Off by default: "
+                        "the loop is background-only and never steals focus or "
+                        "activates the target tab. Pass this flag only if you "
+                        "know the wrapper has no other way to reach the agent.")
     return p
 
 

@@ -1082,13 +1082,66 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
     assert isinstance(launched["creationflags"], int)
     assert captured["trust_paths"] == [str(Path.cwd())]
     assert captured["argv"] == [
-        "--period", "60", "--initial-nudge", "--allow-focus-fallback", "--mode", "dab", "--hwnd", "4242", "--session-id", "sess-1",
+        "--period", "60", "--initial-nudge", "--mode", "dab", "--hwnd", "4242", "--session-id", "sess-1",
     ]
+    assert "--allow-focus-fallback" not in captured["argv"], (
+        "loop must be background-only by default; the wrapper must not inject "
+        "--allow-focus-fallback unless the user explicitly passed it"
+    )
     assert captured["regex"].startswith("^")
     assert captured["bootstrap_called"] is True
-    assert captured["bootstrap_allow_focus_fallback"] is True
+    assert captured["bootstrap_allow_focus_fallback"] is False, (
+        "bootstrap injector must default to background-only; only opt-in when "
+        "the user passes --allow-focus-fallback in the loop args"
+    )
     assert created_sessions[0]["provider"] == "codex"
     assert ("sess-1", {"hwnd": 4242, "window_title": created_sessions[0]["window_title"], "state": "attached"}) in captured["session_updates"]
+
+
+def test_run_wrapper_loop_propagates_explicit_focus_fallback_optin(monkeypatch):
+    """When the user explicitly passes --allow-focus-fallback, it must reach
+    both the bootstrap injector and the attach args. This is the strict
+    opt-in path; the default path (covered by the sibling test) must NOT
+    inject the flag."""
+    captured: dict = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            captured["cmd"] = list(cmd)
+
+    def fake_run_cli(argv):
+        captured["argv"] = list(argv)
+        return 0
+
+    monkeypatch.setattr(iwl, "run_cli", fake_run_cli)
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(iwl.managed_terminal, "create_session",
+                        lambda **kw: {"session_id": "sess-2", "window_title": kw["window_title"], "provider": kw["provider"]})
+    monkeypatch.setattr(iwl.managed_terminal, "update_session",
+                        lambda session_id, **updates: {"session_id": session_id, **updates})
+
+    def fake_build_dab_triple(window_regex, hwnd=None, session_id=None, allow_focus_fallback=False):
+        captured["bootstrap_allow_focus_fallback"] = allow_focus_fallback
+        return (lambda: "terminal", lambda _t: None, lambda _k: None)
+
+    monkeypatch.setattr(iwl, "_build_dab_triple", fake_build_dab_triple)
+
+    rc = run_wrapper_loop(
+        ["--period", "60", "--allow-focus-fallback"],
+        child_args=["resume", "sess-x"],
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 9999},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+
+    assert rc == 0
+    assert captured["bootstrap_allow_focus_fallback"] is True
+    assert "--allow-focus-fallback" in captured["argv"], (
+        "user-supplied --allow-focus-fallback must survive into attach args"
+    )
 
 
 def test_supersede_duplicate_managed_loops_terminates_same_resume_target(monkeypatch):

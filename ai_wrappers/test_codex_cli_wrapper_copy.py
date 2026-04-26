@@ -81,6 +81,38 @@ def test_empty_argv_delegates_to_original(monkeypatch):
     assert calls == [[]]
 
 
+def test_loop_modifier_refused_when_self_hosted_env_set(monkeypatch, capsys):
+    """Anti-infinite-relaunch guard: when WIZARD_LOOP_SELF_HOSTED=1, the
+    'loop' modifier must be refused to prevent the agent from spawning a
+    second loop on top of an already-attached self-loop."""
+    monkeypatch.setenv("WIZARD_LOOP_SELF_HOSTED", "1")
+
+    def fake_run_loop(*args, **kwargs):
+        raise AssertionError("run_wrapper_loop must NOT run when self-hosted")
+
+    monkeypatch.setattr(wrapper_copy, "_run_wrapper_loop", fake_run_loop)
+    rc = wrapper_copy.main(["loop", "--mode", "dummy"])
+    assert rc == 2
+    assert "infinite relaunch" in capsys.readouterr().err
+
+
+def test_self_hosted_env_only_blocks_loop_not_passthrough(monkeypatch):
+    """The guard must NOT block normal (non-loop) argv from reaching the
+    production wrapper — otherwise the user is locked out of all codex
+    operations from a self-hosted shell."""
+    monkeypatch.setenv("WIZARD_LOOP_SELF_HOSTED", "1")
+    captured: dict = {}
+
+    def fake_delegate(argv):
+        captured["argv"] = list(argv)
+        return 0
+
+    monkeypatch.setattr(wrapper_copy, "_delegate_to_original", fake_delegate)
+    rc = wrapper_copy.main(["exec", "--help"])
+    assert rc == 0
+    assert captured["argv"] == ["exec", "--help"]
+
+
 def test_delegate_uses_subprocess_against_production_wrapper(monkeypatch):
     """_delegate_to_original should subprocess-run the real wrapper path."""
     captured: dict = {}
