@@ -11,7 +11,7 @@ Acceptance gate: a real Team-App run with Claude launcher where multiple workers
 | F1–F4, F6, F7, F10, F11 | Already shipped before this plan | ✓ |
 | F5  | Plan auto-accept on round 4 | ✓ shipped (`e1ceae4`) |
 | F8  | Worker subplan auto-accept on round 4 | ✓ shipped (`e1ceae4`) |
-| F9  | Worker partial-completion gate | ⏳ open — needs stream-json exit-code review |
+| F9  | Worker partial-completion gate | ✓ already conformant — `agent_process.cpp:2061` rejects partial responses when `code != 0`; clean-exit fall-through only accepts non-empty `response` |
 | F12 | Wrong-state prevention | ✓ de-facto — Transition-trigger audit + new run-log entry |
 | F13 | Claude stuck-nudge selector (managed-state aware) | ✓ shipped (`0cdf583`) |
 | F14 | UI thread async routing | ⏳ open — needs `scheduleAsync` plumbing |
