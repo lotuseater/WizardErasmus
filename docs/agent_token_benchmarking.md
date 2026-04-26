@@ -53,10 +53,18 @@ py -3 scripts/benchmark_codex_token_usage.py run --label full_permissions_canary
 py -3 scripts/benchmark_codex_token_usage.py run --label guarded_canary --wizard-permission-mode guarded
 ```
 
+The wrapper also supports explicit content-scope benchmarking:
+
+```powershell
+py -3 scripts/benchmark_codex_token_usage.py run --label default_narrow --wizard-permission-mode full_permissions --wizard-content-scope narrow_engineering
+py -3 scripts/benchmark_codex_token_usage.py run --label wide_canary --wizard-permission-mode full_permissions --wizard-content-scope wide
+```
+
 The script saves JSON results under `artifacts/token_benchmarks/`.
 Each result records:
 
 - `permission_mode`, `sandbox_mode`, and `approval_policy`
+- `content_scope`
 - `wrapper_profile` and `native_hook_profile`
 - `command_policy_interference_detected`
 - `stop_hook_interference_detected`
@@ -78,7 +86,9 @@ Interpretation:
 - Use `total_observed_tokens` as the main cross-run comparison metric.
 - `legacy_total_known_tokens` is kept only for backward comparison with older artifacts. It is a repo-local proxy that may double-count cached input if the upstream usage schema already includes cached tokens inside `input_tokens`.
 - Compare only runs with the same `scenario_sha256`.
-- Full permissions is not automatically cheaper. In this repo, the clean `guarded` run on the revised prompt was substantially cheaper than the clean `full_permissions` run because the looser mode allowed broader recursive probing and more timeout/error churn.
+- The default system-wide posture is now `full_permissions + narrow_engineering`.
+- Full permissions is not automatically cheaper. The content scope matters just as much: wider grounding can cost far more tokens even when the run is clean.
+- Current measured default winner on the fixed scoped prompt is `full_permissions + narrow_engineering`: `264,770` observed tokens versus `356,091` for `full_permissions + wide` and `374,350` for `guarded + narrow_engineering`.
 
 Interference means the benchmarked Codex run did not execute as a clean read-only repo grounding pass.
 
@@ -91,5 +101,14 @@ The script derives these flags from stderr signals such as `rejected: blocked by
 ## Search Surface
 
 Default `rg` discovery is now narrowed by `.rgignore` so bulky inactive material and local scratch surfaces do not dominate routine code navigation.
+
+Default wrapper grounding is also narrowed by the `narrow_engineering` content scope. It pushes Codex toward:
+
+- `src/`, `tests/`, `test/`, `docs/`, `scripts/`, `memory/`, `prompts/`, `config/`, `.github/`, `include/`, `app/`, `apps/`, `server/`, `client/`, `lib/`
+- repo-root `README.md`, `AGENTS.md`, and `CLAUDE.md`
+
+and away from scratch/temp/cache surfaces such as:
+
+- `_pytest_scratch/`, `.codex-test-temp/`, `.codex_pytest_tmp/`, `.pytest_cache/`, `__pycache__/`, `build/`, `.cache/`, `node_modules/`, `artifacts/`
 
 Start with `docs/repo_navigation_index.md` and `docs/mcp_navigation_index.md` before opening the largest MCP or Team App files whole.

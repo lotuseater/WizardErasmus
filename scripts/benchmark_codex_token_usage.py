@@ -28,6 +28,7 @@ STOP_HOOK_FRAGMENTS = (
     "wizard-codex] hook block",
 )
 PERMISSION_MODES = {"full_permissions", "guarded"}
+CONTENT_SCOPES = {"narrow_engineering", "wide"}
 
 
 def _build_windows_command(command: str) -> list[str]:
@@ -150,6 +151,13 @@ def resolve_permission_mode(explicit: str = "") -> str:
     return "full_permissions"
 
 
+def resolve_content_scope(explicit: str = "") -> str:
+    raw = (explicit or os.environ.get("WIZARD_CODEX_CONTENT_SCOPE") or "narrow_engineering").strip().lower()
+    if raw in CONTENT_SCOPES:
+        return raw
+    return "narrow_engineering"
+
+
 def permission_mode_settings(permission_mode: str) -> tuple[str, str]:
     if permission_mode == "guarded":
         return "workspace-write", "on-request"
@@ -192,12 +200,15 @@ def run_benchmark(
     timeout_seconds: int,
     repo_root: Path,
     permission_mode: str,
+    content_scope: str,
 ) -> dict[str, Any]:
     prompt_text = scenario_path.read_text(encoding="utf-8")
     sandbox_mode, approval_policy = permission_mode_settings(permission_mode)
     invocation = _build_windows_command(codex_command) + [
         "--wizard-permission-mode",
         permission_mode,
+        "--wizard-content-scope",
+        content_scope,
         "exec",
         "--json",
         "-",
@@ -230,6 +241,7 @@ def run_benchmark(
         "cwd": str(repo_root),
         "codex_command": codex_command,
         "permission_mode": permission_mode,
+        "content_scope": content_scope,
         "sandbox_mode": sandbox_mode or config_settings.get("sandbox_mode", ""),
         "approval_policy": approval_policy or config_settings.get("approval_policy", ""),
         "stop_hooks_active": stop_hooks_active,
@@ -273,6 +285,8 @@ def compare_results(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
         "after_stop_hook_interference": bool(after.get("stop_hook_interference_detected", False)),
         "before_permission_mode": str(before.get("permission_mode", "") or ""),
         "after_permission_mode": str(after.get("permission_mode", "") or ""),
+        "before_content_scope": str(before.get("content_scope", "") or ""),
+        "after_content_scope": str(after.get("content_scope", "") or ""),
         "same_scenario_sha256": str(before.get("scenario_sha256", "") or "") == str(after.get("scenario_sha256", "") or ""),
         "before": before_usage,
         "after": after_usage,
@@ -295,6 +309,8 @@ def render_compare_markdown(report: dict[str, Any]) -> str:
         f"- same scenario sha256: `{report['same_scenario_sha256']}`",
         f"- before permission mode: `{report['before_permission_mode']}`",
         f"- after permission mode: `{report['after_permission_mode']}`",
+        f"- before content scope: `{report['before_content_scope']}`",
+        f"- after content scope: `{report['after_content_scope']}`",
         f"- before policy interference: `{report['before_policy_interference']}`",
         f"- after policy interference: `{report['after_policy_interference']}`",
         f"- before command policy interference: `{report['before_command_policy_interference']}`",
@@ -338,6 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--scenario", default=str(DEFAULT_SCENARIO))
     run_parser.add_argument("--codex-command", default="codex")
     run_parser.add_argument("--wizard-permission-mode", default="")
+    run_parser.add_argument("--wizard-content-scope", default="")
     run_parser.add_argument("--timeout-seconds", type=int, default=300)
     run_parser.add_argument("--output", default="")
 
@@ -360,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout_seconds=args.timeout_seconds,
             repo_root=REPO_ROOT,
             permission_mode=resolve_permission_mode(args.wizard_permission_mode),
+            content_scope=resolve_content_scope(args.wizard_content_scope),
         )
         output_path = Path(args.output) if args.output else DEFAULT_ARTIFACT_DIR / f"live_codex_{args.label}.json"
         output_path.parent.mkdir(parents=True, exist_ok=True)

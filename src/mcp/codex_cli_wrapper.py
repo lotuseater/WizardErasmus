@@ -142,6 +142,45 @@ Stop hook blocked your previous draft because it ended with hedge/punt language 
 </codex-stop-hook>"""
 PROFILE_NAMES = {"full", "compact", "minimal", "long-session"}
 PERMISSION_MODES = {"full_permissions", "guarded"}
+CONTENT_SCOPES = {"narrow_engineering", "wide"}
+ENGINEERING_SCOPE_ROOTS = (
+    "src/",
+    "tests/",
+    "test/",
+    "docs/",
+    "scripts/",
+    "memory/",
+    "prompts/",
+    "config/",
+    ".github/",
+    "include/",
+    "app/",
+    "apps/",
+    "server/",
+    "client/",
+    "lib/",
+    "README.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+)
+ENGINEERING_SCOPE_IGNORES = (
+    "_pytest_scratch/",
+    ".codex-test-temp/",
+    ".codex_pytest_tmp/",
+    ".pytest_cache/",
+    "__pycache__/",
+    "build/",
+    ".cache/",
+    "node_modules/",
+    "artifacts/",
+)
+CONTENT_SCOPE_BLOCK_TEMPLATE = """<codex-content-scope>
+Default content scope: {scope}
+- Keep repo grounding inside normal engineering surfaces first: {roots}
+- Ignore local scratch, temp, cache, and generated surfaces unless the user explicitly asks for them: {ignores}
+- Prefer targeted search and short reads within the allowed surfaces over broad recursive inventory.
+- This is a token-efficiency routing rule, not a safety restriction. You still have full execution permissions when the task requires them.
+</codex-content-scope>"""
 ROUTING_CLASS_ORDER = ("safe-cheap", "cheap-candidate", "standard", "deep")
 CODEX_TOP_LEVEL_COMMANDS = {
     "exec",
@@ -221,6 +260,13 @@ def _current_permission_mode() -> str:
     return "full_permissions"
 
 
+def _current_content_scope() -> str:
+    raw = (os.environ.get("WIZARD_CODEX_CONTENT_SCOPE") or "narrow_engineering").strip().lower()
+    if raw in CONTENT_SCOPES:
+        return raw
+    return "narrow_engineering"
+
+
 def _profile_prefers_compact_resume() -> bool:
     return _current_profile() in {"compact", "minimal", "long-session"}
 
@@ -235,6 +281,44 @@ def _profile_name_for_payload() -> str:
 
 def _permission_mode_for_payload() -> str:
     return _current_permission_mode()
+
+
+def _content_scope_for_payload() -> str:
+    return _current_content_scope()
+
+
+def _content_scope_block() -> str:
+    if _current_content_scope() != "narrow_engineering":
+        return ""
+    return CONTENT_SCOPE_BLOCK_TEMPLATE.format(
+        scope=_ascii_safe(_current_content_scope()),
+        roots=", ".join(ENGINEERING_SCOPE_ROOTS),
+        ignores=", ".join(ENGINEERING_SCOPE_IGNORES),
+    )
+
+
+def _resolved_scope_roots(cwd: str = "") -> list[str]:
+    if _current_content_scope() != "narrow_engineering":
+        return []
+    base = Path(cwd or os.getcwd())
+    resolved: list[str] = []
+    for candidate in ENGINEERING_SCOPE_ROOTS:
+        path = base / candidate.rstrip("/\\")
+        if path.exists():
+            resolved.append(candidate)
+    return resolved
+
+
+def _resolved_scope_ignores(cwd: str = "") -> list[str]:
+    if _current_content_scope() != "narrow_engineering":
+        return []
+    base = Path(cwd or os.getcwd())
+    resolved: list[str] = []
+    for candidate in ENGINEERING_SCOPE_IGNORES:
+        path = base / candidate.rstrip("/\\")
+        if path.exists():
+            resolved.append(candidate)
+    return resolved
 
 
 def _default_codex_reasoning_effort(route_class: str) -> str:
@@ -1306,6 +1390,9 @@ def _rewrite_prompt_with_local_summaries(
         return prompt
     input_items = [{"type": "text", "text": prompt}]
     blocks_to_inject: list[tuple[str, str]] = []
+    content_scope_block = _content_scope_block()
+    if content_scope_block:
+        blocks_to_inject.append(("<codex-content-scope>", content_scope_block))
     if inject_resume_summary and _profile_prefers_compact_resume():
         summary = _load_latest_summary("resume_summary", thread_id=thread_id, cwd=cwd)
         if summary:
@@ -2024,9 +2111,10 @@ def _build_windows_command(real_executable: Path, args: list[str]) -> list[str]:
     return ["cmd.exe", "/d", "/c", subprocess.list2cmdline(command)]
 
 
-def _parse_wrapper_args(argv: list[str]) -> tuple[str | None, str | None, list[str]]:
+def _parse_wrapper_args(argv: list[str]) -> tuple[str | None, str | None, str | None, list[str]]:
     profile: str | None = None
     permission_mode: str | None = None
+    content_scope: str | None = None
     forwarded: list[str] = []
     index = 0
     while index < len(argv):
@@ -2047,21 +2135,37 @@ def _parse_wrapper_args(argv: list[str]) -> tuple[str | None, str | None, list[s
             permission_mode = arg.split("=", 1)[1].strip().lower()
             index += 1
             continue
+        if arg == "--wizard-content-scope" and index + 1 < len(argv):
+            content_scope = argv[index + 1].strip().lower()
+            index += 2
+            continue
+        if arg.startswith("--wizard-content-scope="):
+            content_scope = arg.split("=", 1)[1].strip().lower()
+            index += 1
+            continue
         forwarded.append(arg)
         index += 1
-    return profile, permission_mode, forwarded
+    return profile, permission_mode, content_scope, forwarded
 
 
-def _apply_wrapper_profile(profile: str | None, permission_mode: str | None = None) -> dict[str, str]:
+def _apply_wrapper_profile(
+    profile: str | None,
+    permission_mode: str | None = None,
+    content_scope: str | None = None,
+) -> dict[str, str]:
     normalized = (profile or _current_profile()).strip().lower()
     if normalized not in PROFILE_NAMES:
         normalized = "full"
     normalized_permission_mode = (permission_mode or _current_permission_mode()).strip().lower()
     if normalized_permission_mode not in PERMISSION_MODES:
         normalized_permission_mode = "full_permissions"
+    normalized_content_scope = (content_scope or _current_content_scope()).strip().lower()
+    if normalized_content_scope not in CONTENT_SCOPES:
+        normalized_content_scope = "narrow_engineering"
     env_updates = {
         "WIZARD_CODEX_PROFILE": normalized,
         "WIZARD_CODEX_PERMISSION_MODE": normalized_permission_mode,
+        "WIZARD_CODEX_CONTENT_SCOPE": normalized_content_scope,
     }
     if normalized_permission_mode == "full_permissions":
         # Full-permissions mode is meant to minimize wrapper-induced churn.
@@ -2617,8 +2721,8 @@ def forward_cli(real_executable: Path, args: list[str], *, env_updates: dict[str
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(argv if argv is not None else sys.argv[1:])
-    wrapper_profile, permission_mode, argv = _parse_wrapper_args(raw_argv)
-    env_updates = _apply_wrapper_profile(wrapper_profile, permission_mode)
+    wrapper_profile, permission_mode, content_scope, argv = _parse_wrapper_args(raw_argv)
+    env_updates = _apply_wrapper_profile(wrapper_profile, permission_mode, content_scope)
 
     diag_status = _handle_diag(argv)
     if diag_status >= 0:
