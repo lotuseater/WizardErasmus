@@ -1,5 +1,6 @@
 #include "app_window.h"
 
+#include "app_window_instance_automation_internal.h"
 #include "console_wrapper_cleanup.h"
 #include "launch_profile_utils.h"
 #include "platform_utils.h"
@@ -31,6 +32,10 @@ using namespace team_app;
 namespace {
 
 using json = nlohmann::json;
+using team_app::instance_automation::ActiveTeamAppInstance;
+using team_app::instance_automation::effectiveInstanceId;
+using team_app::instance_automation::readActiveTeamAppInstances;
+using team_app::instance_automation::sendAutomationCommandToInstance;
 
 constexpr unsigned long long kDefaultConsoleInspectTimeoutMs = 5000ULL;
 
@@ -57,35 +62,6 @@ std::filesystem::path defaultRunArtifactRootLocal() {
     return defaultRunArtifactRootPortable();
 }
 
-std::string jsonStringValueOr(const json& payload,
-                              std::string_view key,
-                              const std::string& fallback = std::string()) {
-    if (!payload.is_object()) {
-        return fallback;
-    }
-    const auto it = payload.find(std::string(key));
-    if (it == payload.end() || !it->is_string()) {
-        return fallback;
-    }
-    return it->get<std::string>();
-}
-
-struct ActiveTeamAppInstance {
-    unsigned int pid = 0;
-    unsigned long long hwnd = 0;
-    unsigned long long started_at = 0;
-    std::string instance_id;
-    std::string session_id;
-    std::string automation_prefix;
-    unsigned int wrapper_parent_pid = 0;
-    std::string wrapper_instance_id;
-    std::filesystem::path cmd_path;
-    std::filesystem::path resp_path;
-    std::filesystem::path events_path;
-    std::filesystem::path artifact_dir;
-    std::filesystem::path run_artifact_dir;
-};
-
 struct ConsoleRuntimeLaunchResult {
     bool ok = false;
     unsigned int launched_pid = 0;
@@ -97,72 +73,6 @@ struct HiddenConsoleLaunchHandles {
     HANDLE process = nullptr;
     HANDLE job = nullptr;
 };
-
-std::optional<ActiveTeamAppInstance> parseActiveInstance(const json& entry) {
-    if (!entry.is_object()) {
-        return std::nullopt;
-    }
-    ActiveTeamAppInstance out;
-    out.pid = entry.value("pid", 0u);
-    out.hwnd = entry.value("hwnd", 0ULL);
-    out.started_at = entry.value("started_at", 0ULL);
-    out.instance_id = jsonStringValueOr(entry, "instance_id");
-    out.session_id = jsonStringValueOr(entry, "session_id");
-    out.automation_prefix = jsonStringValueOr(entry, "automation_prefix");
-    out.wrapper_parent_pid = entry.value("wrapper_parent_pid", 0u);
-    out.wrapper_instance_id = jsonStringValueOr(entry, "wrapper_instance_id");
-    out.cmd_path = std::filesystem::u8path(jsonStringValueOr(entry, "cmd_path"));
-    out.resp_path = std::filesystem::u8path(jsonStringValueOr(entry, "resp_path"));
-    out.events_path = std::filesystem::u8path(jsonStringValueOr(entry, "events_path"));
-    out.artifact_dir = std::filesystem::u8path(jsonStringValueOr(entry, "artifact_dir"));
-    out.run_artifact_dir = std::filesystem::u8path(jsonStringValueOr(entry, "run_artifact_dir"));
-    if (out.pid == 0 || out.cmd_path.empty() || out.resp_path.empty()) {
-        return std::nullopt;
-    }
-    if (!isProcessRunningPortable(out.pid)) {
-        return std::nullopt;
-    }
-    return out;
-}
-
-std::string effectiveInstanceId(const ActiveTeamAppInstance& instance) {
-    const std::string instance_id = trimCopy(instance.instance_id);
-    if (!instance_id.empty()) {
-        return instance_id;
-    }
-    return trimCopy(instance.session_id);
-}
-
-std::vector<ActiveTeamAppInstance> readActiveTeamAppInstances() {
-    std::vector<ActiveTeamAppInstance> instances;
-    std::ifstream input(beaconPathPortable(), std::ios::binary);
-    if (!input) {
-        return instances;
-    }
-    try {
-        const json payload = json::parse(
-            std::string((std::istreambuf_iterator<char>(input)),
-                        std::istreambuf_iterator<char>()));
-        if (!payload.is_array()) {
-            return instances;
-        }
-        for (const auto& entry : payload) {
-            if (auto parsed = parseActiveInstance(entry)) {
-                instances.push_back(*parsed);
-            }
-        }
-        std::sort(instances.begin(),
-                  instances.end(),
-                  [](const ActiveTeamAppInstance& lhs, const ActiveTeamAppInstance& rhs) {
-                      if (lhs.started_at == rhs.started_at) {
-                          return lhs.pid > rhs.pid;
-                      }
-                      return lhs.started_at > rhs.started_at;
-                  });
-    } catch (...) {
-    }
-    return instances;
-}
 
 unsigned long envDelayMs(const char* name) {
     if (!name) {
@@ -221,153 +131,6 @@ void closeHiddenConsoleLaunchHandlesLocal(HiddenConsoleLaunchHandles& handles) {
         CloseHandle(handles.job);
         handles.job = nullptr;
     }
-}
-
-long long maxResponseSeq(const std::filesystem::path& response_path) {
-    std::ifstream input(response_path, std::ios::binary);
-    long long max_seq = 0;
-    if (!input) {
-        return max_seq;
-    }
-    std::string line;
-    while (std::getline(input, line)) {
-        if (line.empty()) {
-            continue;
-        }
-        try {
-            const json payload = json::parse(line);
-            max_seq = std::max(max_seq, payload.value("seq", 0LL));
-        } catch (...) {
-        }
-    }
-    return max_seq;
-}
-
-long long maxCommandSeq(const std::filesystem::path& command_path) {
-    std::ifstream input(command_path, std::ios::binary);
-    if (!input) {
-        return 0;
-    }
-    try {
-        const json payload = json::parse(
-            std::string((std::istreambuf_iterator<char>(input)),
-                        std::istreambuf_iterator<char>()));
-        return payload.value("seq", 0LL);
-    } catch (...) {
-        return 0;
-    }
-}
-
-bool writeCommandAtomically(const std::filesystem::path& command_path,
-                            const json& payload,
-                            std::string& error) {
-    std::error_code ec;
-    std::filesystem::create_directories(command_path.parent_path(), ec);
-
-    std::filesystem::path tmp = command_path;
-    tmp += ".tmp";
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            Sleep(25);
-            continue;
-        }
-        out << payload.dump();
-        if (out.good()) {
-            break;
-        }
-        out.close();
-        std::filesystem::remove(tmp, ec);
-        Sleep(25);
-        if (attempt == 19) {
-            error = "failed to write temp command file";
-            return false;
-        }
-    }
-    if (!std::filesystem::exists(tmp, ec)) {
-        if (error.empty()) {
-            error = "failed to write temp command file";
-        }
-        return false;
-    }
-
-    for (int attempt = 0; attempt < 40; ++attempt) {
-        ec.clear();
-        std::filesystem::rename(tmp, command_path, ec);
-        if (!ec) {
-            return true;
-        }
-        Sleep(25);
-    }
-
-    error = "failed to publish command file";
-    std::filesystem::remove(tmp, ec);
-    return false;
-}
-
-bool waitForResponseSeq(const std::filesystem::path& response_path,
-                        long long seq,
-                        DWORD timeout_ms,
-                        json& out,
-                        std::string& error) {
-    const unsigned long long deadline = GetTickCount64() + timeout_ms;
-    while (GetTickCount64() < deadline) {
-        std::ifstream input(response_path, std::ios::binary);
-        if (input) {
-            std::string line;
-            while (std::getline(input, line)) {
-                if (line.empty()) {
-                    continue;
-                }
-                try {
-                    const json payload = json::parse(line);
-                    if (payload.value("seq", -1LL) == seq) {
-                        out = payload;
-                        return true;
-                    }
-                } catch (...) {
-                }
-            }
-        }
-        Sleep(40);
-    }
-
-    error = "timed out waiting for target instance response";
-    return false;
-}
-
-bool sendAutomationCommandToInstance(const ActiveTeamAppInstance& instance,
-                                     const json& command_without_seq,
-                                     DWORD timeout_ms,
-                                     json& response,
-                                     std::string& error) {
-    static std::mutex automation_command_registry_mutex;
-    static std::map<std::string, std::weak_ptr<std::mutex>> automation_command_mutex_by_instance;
-    const auto path_key = [](const std::filesystem::path& path) {
-        const std::u8string value = path.u8string();
-        return std::string(value.begin(), value.end());
-    };
-    const std::string cmd_key = path_key(instance.cmd_path);
-    const std::string resp_key = path_key(instance.resp_path);
-    const std::string lock_key = cmd_key + "|" + resp_key;
-    std::shared_ptr<std::mutex> instance_mutex;
-    {
-        std::lock_guard<std::mutex> registry_lock(automation_command_registry_mutex);
-        instance_mutex = automation_command_mutex_by_instance[lock_key].lock();
-        if (!instance_mutex) {
-            instance_mutex = std::make_shared<std::mutex>();
-            automation_command_mutex_by_instance[lock_key] = instance_mutex;
-        }
-    }
-    std::lock_guard<std::mutex> lock(*instance_mutex);
-    const long long next_seq =
-        std::max(maxResponseSeq(instance.resp_path), maxCommandSeq(instance.cmd_path)) + 1LL;
-    json command = command_without_seq;
-    command["seq"] = next_seq;
-    if (!writeCommandAtomically(instance.cmd_path, command, error)) {
-        return false;
-    }
-    return waitForResponseSeq(instance.resp_path, next_seq, timeout_ms, response, error);
 }
 
 bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_path,

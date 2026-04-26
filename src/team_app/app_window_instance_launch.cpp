@@ -1,20 +1,18 @@
 #include "app_window.h"
 
+#include "app_window_instance_automation_internal.h"
 #include "platform_utils.h"
-#include "win_cmdline.h"
-
-#include <windows.h>
 
 #include <filesystem>
 #include <string>
 #include <string_view>
-#include <vector>
 
 using namespace team_app;
 
 namespace {
 
 using team_app::trimCopy;
+using team_app::instance_automation::launchTeamAppInstanceProcess;
 
 std::string jsonStringFieldLocal(const nlohmann::json& payload,
                                  std::initializer_list<std::string_view> keys) {
@@ -28,68 +26,6 @@ std::string jsonStringFieldLocal(const nlohmann::json& payload,
         }
     }
     return {};
-}
-
-bool launchTeamAppInstanceProcessLocal(const std::filesystem::path& executable_path,
-                                       const std::filesystem::path& restore_path,
-                                       const std::string& startup_task,
-                                       const std::string& startup_follow_up,
-                                       const std::string& startup_follow_up_agent,
-                                       unsigned int* launched_pid,
-                                       std::string& error) {
-    if (executable_path.empty()) {
-        error = "unable to resolve Team App executable path";
-        return false;
-    }
-
-    std::vector<std::string> args;
-    args.push_back(wideToUtf8Portable(executable_path.wstring()));
-    if (!restore_path.empty()) {
-        args.push_back("--restore-run");
-        args.push_back(wideToUtf8Portable(restore_path.wstring()));
-    }
-    if (!trimCopy(startup_task).empty()) {
-        args.push_back("--startup-task");
-        args.push_back(startup_task);
-    }
-    if (!trimCopy(startup_follow_up).empty()) {
-        args.push_back("--startup-follow-up");
-        args.push_back(startup_follow_up);
-    }
-    if (!trimCopy(startup_follow_up_agent).empty()) {
-        args.push_back("--startup-follow-up-agent");
-        args.push_back(startup_follow_up_agent);
-    }
-
-    std::wstring command_line =
-        utf8ToWidePortable(team_app::joinWindowsCommandArgsForCreateProcess(args));
-    std::vector<wchar_t> mutable_cmd(command_line.begin(), command_line.end());
-    mutable_cmd.push_back(L'\0');
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr,
-                        mutable_cmd.data(),
-                        nullptr,
-                        nullptr,
-                        FALSE,
-                        0,
-                        nullptr,
-                        nullptr,
-                        &si,
-                        &pi)) {
-        error = "failed to launch Team App process, win32=" +
-                std::to_string(static_cast<unsigned long>(GetLastError()));
-        return false;
-    }
-
-    if (launched_pid) {
-        *launched_pid = static_cast<unsigned int>(pi.dwProcessId);
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
 }
 
 } // namespace
@@ -174,13 +110,13 @@ bool AppWindow::launchInstanceForAutomation(const nlohmann::json& request,
 
     unsigned int launched_pid = 0;
     std::string launch_error;
-    if (!launchTeamAppInstanceProcessLocal(teamAppConsoleBinaryPathPortable(),
-                                           restore_path,
-                                           startup_task,
-                                           startup_follow_up,
-                                           startup_follow_up_agent,
-                                           &launched_pid,
-                                           launch_error)) {
+    if (!launchTeamAppInstanceProcess(teamAppConsoleBinaryPathPortable(),
+                                      restore_path,
+                                      startup_task,
+                                      startup_follow_up,
+                                      startup_follow_up_agent,
+                                      &launched_pid,
+                                      launch_error)) {
         error_code = "launch_failed";
         error_message =
             launch_error.empty() ? "failed to launch Team App instance" : launch_error;
