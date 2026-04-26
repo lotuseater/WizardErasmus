@@ -121,15 +121,6 @@ bool looksLikeOperationalInProgressReply(const std::string& response) {
            lower.find("then inspect") != std::string::npos;
 }
 
-bool isExactCommandOperationalTask(const TeamWorkflowState& state) {
-    const std::string lower = toLowerCopy(state.current_task_utf8);
-    return lower.find("operational coordination task") != std::string::npos ||
-           lower.find("do not inspect the repo") != std::string::npos ||
-           lower.find("exact launch commands") != std::string::npos ||
-           lower.find("worker-to-command mapping") != std::string::npos ||
-           lower.find("helper script") != std::string::npos;
-}
-
 bool isLightweightCreativeTurnTakingTask(const TeamWorkflowState& state,
                                          const std::string& subject_id = {}) {
     std::string corpus = state.current_task_utf8 + "\n" + state.erasmus_plan;
@@ -259,26 +250,6 @@ std::optional<std::string> extractConcreteCreativeContribution(const std::string
     }
     return std::nullopt;
 }
-
-void updateWorkerLaneState(TeamWorkflowState& state,
-                           const std::string& worker_id,
-                           const std::function<void(WorkerSubplanState::LaneStateSnapshot&)>& mutate) {
-    if (auto state_it = state.worker_subplan_states.find(worker_id);
-        state_it != state.worker_subplan_states.end()) {
-        mutate(state_it->second.lane_state);
-    }
-    for (auto& [_, workstream] : state.workstreams) {
-        if (workstream.agent_id == worker_id) {
-            mutate(workstream.lane_state);
-            break;
-        }
-    }
-}
-
-std::string withReviewRoundTag(const std::string& prefix, int round) {
-    return prefix + "-round-" + std::to_string(std::max(1, round));
-}
-
 
 std::string activeCompletionReviewerForSubject(const TeamWorkflowState& state,
                                                const std::string& subject_id) {

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -62,6 +63,60 @@ inline double envDoubleOrDefault(const char* name, double fallback) {
     } catch (...) {
         return fallback;
     }
+}
+
+inline bool isExactCommandOperationalTask(const TeamWorkflowState& state) {
+    const std::string lower = toLowerCopy(state.current_task_utf8);
+    return lower.find("operational coordination task") != std::string::npos ||
+           lower.find("do not inspect the repo") != std::string::npos ||
+           lower.find("exact launch commands") != std::string::npos ||
+           lower.find("worker-to-command mapping") != std::string::npos ||
+           lower.find("helper script") != std::string::npos;
+}
+
+inline void updateWorkerLaneState(
+    TeamWorkflowState& state,
+    const std::string& worker_id,
+    const std::function<void(WorkerSubplanState::LaneStateSnapshot&)>& mutate) {
+    if (auto state_it = state.worker_subplan_states.find(worker_id);
+        state_it != state.worker_subplan_states.end()) {
+        mutate(state_it->second.lane_state);
+    }
+    for (auto& [_, workstream] : state.workstreams) {
+        if (workstream.agent_id == worker_id) {
+            mutate(workstream.lane_state);
+            break;
+        }
+    }
+}
+
+inline std::string laneRoundObjectiveFor(int round) {
+    if (round <= 1) {
+        return "Bind scope and produce the first concrete artifact.";
+    }
+    if (round == 2) {
+        return "Close the highest-risk review or execution gap.";
+    }
+    return "Verify, converge, and stop reopening broad discovery.";
+}
+
+inline bool subplanHasLaunchableStructure(const WorkerSubplanState& state) {
+    if (state.execute_directly) {
+        return !trimCopy(state.plan).empty();
+    }
+    if (state.planned_subworker_count <= 0) {
+        return false;
+    }
+    for (int index = 1; index <= state.planned_subworker_count; ++index) {
+        if (trimCopy(extractSubworkerSection(state.plan, index)).empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline std::string withReviewRoundTag(const std::string& prefix, int round) {
+    return prefix + "-round-" + std::to_string(std::max(1, round));
 }
 
 struct SharedFileProgressSnapshot {

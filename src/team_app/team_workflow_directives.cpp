@@ -17,10 +17,6 @@ using namespace team_app;
 
 namespace {
 
-// Per-TU duplication (ODR-safe) — these helpers are also defined in
-// team_workflow_controller.cpp's anonymous namespace because they remain in use
-// from methods that stay in that translation unit.
-
 constexpr std::size_t kMeaningfulSupervisorProgressBytes = 200;
 
 std::string activeCompletionReviewerForSubject(const TeamWorkflowState& state,
@@ -104,31 +100,6 @@ void clearCompletionReviewTracking(TeamWorkflowState& state,
     state.completion_review_states.erase(subject_id);
     state.review_recovery_next_tick.erase(subject_id);
     state.review_recovery_attempts.erase(subject_id);
-}
-
-void updateWorkerLaneState(TeamWorkflowState& state,
-                           const std::string& worker_id,
-                           const std::function<void(WorkerSubplanState::LaneStateSnapshot&)>& mutate) {
-    if (auto state_it = state.worker_subplan_states.find(worker_id);
-        state_it != state.worker_subplan_states.end()) {
-        mutate(state_it->second.lane_state);
-    }
-    for (auto& [_, workstream] : state.workstreams) {
-        if (workstream.agent_id == worker_id) {
-            mutate(workstream.lane_state);
-            break;
-        }
-    }
-}
-
-std::string laneRoundObjectiveFor(int round) {
-    if (round <= 1) {
-        return "Bind scope and produce the first concrete artifact.";
-    }
-    if (round == 2) {
-        return "Close the highest-risk review or execution gap.";
-    }
-    return "Verify, converge, and stop reopening broad discovery.";
 }
 
 }  // namespace

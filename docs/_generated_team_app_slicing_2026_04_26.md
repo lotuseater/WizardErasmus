@@ -3,67 +3,58 @@
 ## src\team_app\team_workflow_controller.cpp
 
 - language: `cpp`
-- symbols: 63 (26 methods, 37 helpers/functions)
+- symbols: 53 (21 methods, 32 helpers/functions)
 
 ### Ranked Candidates
 
-#### launch_* (score 40, loc 237)
+#### misc (score 49, loc 429)
 
-- symbols (3): launchWorkerPlanning, launchWorkerExecution, launchSubworkersFor
-- helper fan-in (3): isExactCommandOperationalTask, laneRoundObjectiveFor, updateWorkerLaneState
-- internal cross-calls (5): hasPendingResume, isExactCommandOperationalTask, laneRoundObjectiveFor, updateAgentStatus, updateWorkerLaneState
-- external call names: 41
+- symbols (20): TeamWorkflowController, maxPlanReviewRounds, nextTag, hasPendingResume, pendingReviewSubjectsForReviewer, completionReviewReachedLimit, directChildAgentIds, teamChatDirectiveTargetIds, leaderExecutionWorkerIds, executionSupervisorIds, superviseeIds, areAllTreeAgentsSettled, ... +8
+- helper fan-in (2): analyzePlanStructure, buildStructuralPlanRepairPrompt
+- internal cross-calls (2): analyzePlanStructure, buildStructuralPlanRepairPrompt
+- external call names: 59
 - Win32 call count: 0
 - blockers: none
 
-#### misc (score 21, loc 548)
+#### component_2 (score 21, loc 1153)
 
-- symbols (22): TeamWorkflowController, maxPlanReviewRounds, nextTag, hasPendingResume, pendingReviewSubjectsForReviewer, completionReviewReachedLimit, directChildAgentIds, teamChatDirectiveTargetIds, leaderExecutionWorkerIds, executionSupervisorIds, superviseeIds, areAllTreeAgentsSettled, ... +10
-- helper fan-in (6): analyzePlanStructure, buildStructuralPlanRepairPrompt, laneRoundObjectiveFor, subplanHasLaunchableStructure, updateWorkerLaneState, withReviewRoundTag
-- internal cross-calls (8): analyzePlanStructure, buildStructuralPlanRepairPrompt, laneRoundObjectiveFor, launchSubworkersFor, launchWorkerExecution, subplanHasLaunchableStructure, updateWorkerLaneState, withReviewRoundTag
-- external call names: 67
+- symbols (14): maxPlanReviewRounds, handleCompletedPrompt, hasPendingResume, setPhase, updateAgentStatus, markSupervisorDirty, spawnWorkers, superviseeIds, markRelevantSupervisorsDirty, teamChatDirectiveTargetIds, directChildAgentIds, leaderExecutionWorkerIds, ... +2
+- helper fan-in (8): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, looksLikeOperationalInProgressReply
+- internal cross-calls (8): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, looksLikeOperationalInProgressReply
+- external call names: 117
 - Win32 call count: 0
-- blockers: none
-
-#### component_2 (score 15, loc 1486)
-
-- symbols (18): maxPlanReviewRounds, handleCompletedPrompt, finishWorkerSubplanReview, markSupervisorDirty, setPhase, hasPendingResume, teamChatDirectiveTargetIds, spawnWorkers, markRelevantSupervisorsDirty, superviseeIds, updateAgentStatus, launchSubworkersFor, ... +6
-- helper fan-in (12): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, isExactCommandOperationalTask, laneRoundObjectiveFor, looksLikeOperationalInProgressReply, subplanHasLaunchableStructure, updateWorkerLaneState
-- internal cross-calls (12): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, isExactCommandOperationalTask, laneRoundObjectiveFor, looksLikeOperationalInProgressReply, subplanHasLaunchableStructure, updateWorkerLaneState
-- external call names: 130
-- Win32 call count: 0
-- blockers: large helper fan-in; prefer header promotion plus atomic duplicate cleanup; hot-path method; verify behavior before extraction
+- blockers: hot-path method; verify behavior before extraction
 
 #### handle_* (score 15, loc 833)
 
 - symbols (1): handleCompletedPrompt
-- helper fan-in (11): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, isExactCommandOperationalTask, laneRoundObjectiveFor, looksLikeOperationalInProgressReply, updateWorkerLaneState
-- internal cross-calls (21): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, finishWorkerSubplanReview, hasActiveWorkerTurn, hasConcreteOperationalEvidence, hasPendingResume, isExactCommandOperationalTask, laneRoundObjectiveFor, looksLikeOperationalInProgressReply, markRelevantSupervisorsDirty, markSupervisorDirty, maxPlanReviewRounds, setPhase, spawnWorkers, superviseeIds, teamChatDirectiveTargetIds, updateAgentStatus
-- external call names: 86
+- helper fan-in (8): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, looksLikeOperationalInProgressReply
+- internal cross-calls (17): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, hasPendingResume, looksLikeOperationalInProgressReply, markRelevantSupervisorsDirty, markSupervisorDirty, maxPlanReviewRounds, setPhase, spawnWorkers, superviseeIds, teamChatDirectiveTargetIds, updateAgentStatus
+- external call names: 90
 - Win32 call count: 0
-- blockers: large helper fan-in; prefer header promotion plus atomic duplicate cleanup; hot-path method; verify behavior before extraction
+- blockers: hot-path method; verify behavior before extraction
 
 #### single_handleCompletedPrompt (score 15, loc 833)
 
 - symbols (1): handleCompletedPrompt
-- helper fan-in (11): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, isExactCommandOperationalTask, laneRoundObjectiveFor, looksLikeOperationalInProgressReply, updateWorkerLaneState
-- internal cross-calls (21): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, finishWorkerSubplanReview, hasActiveWorkerTurn, hasConcreteOperationalEvidence, hasPendingResume, isExactCommandOperationalTask, laneRoundObjectiveFor, looksLikeOperationalInProgressReply, markRelevantSupervisorsDirty, markSupervisorDirty, maxPlanReviewRounds, setPhase, spawnWorkers, superviseeIds, teamChatDirectiveTargetIds, updateAgentStatus
-- external call names: 86
+- helper fan-in (8): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, looksLikeOperationalInProgressReply
+- internal cross-calls (17): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, hasPendingResume, looksLikeOperationalInProgressReply, markRelevantSupervisorsDirty, markSupervisorDirty, maxPlanReviewRounds, setPhase, spawnWorkers, superviseeIds, teamChatDirectiveTargetIds, updateAgentStatus
+- external call names: 90
 - Win32 call count: 0
-- blockers: large helper fan-in; prefer header promotion plus atomic duplicate cleanup; hot-path method; verify behavior before extraction
+- blockers: hot-path method; verify behavior before extraction
 
 ### Largest Symbols
 
-- `TeamWorkflowController::handleCompletedPrompt` (method) lines 1719-2551, loc 833
-- `TeamWorkflowController::spawnWorkers` (method) lines 1246-1360, loc 115
-- `TeamWorkflowController::launchSubworkersFor` (method) lines 1614-1716, loc 103
-- `TeamWorkflowController::launchWorkerExecution` (method) lines 1516-1613, loc 98
-- `TeamWorkflowController::finishWorkerSubplanReview` (method) lines 1420-1515, loc 96
-- `analyzePlanStructure` (helper) lines 599-686, loc 88
-- `extractConcreteCreativeContribution` (helper) lines 325-373, loc 49
-- `parseStructuredSharedFileWorkerReply` (helper) lines 99-139, loc 41
-- `buildVerifiedSharedFileContributionResultFromStructuredReply` (helper) lines 141-178, loc 38
-- `buildSerialSharedFileNoProgressRetryPrompt` (helper) lines 180-216, loc 37
+- `TeamWorkflowController::handleCompletedPrompt` (method) lines 1309-2141, loc 833
+- `TeamWorkflowController::spawnWorkers` (method) lines 1192-1306, loc 115
+- `analyzePlanStructure` (helper) lines 564-651, loc 88
+- `extractConcreteCreativeContribution` (helper) lines 315-363, loc 49
+- `parseStructuredSharedFileWorkerReply` (helper) lines 98-138, loc 41
+- `buildVerifiedSharedFileContributionResultFromStructuredReply` (helper) lines 140-177, loc 38
+- `buildSerialSharedFileNoProgressRetryPrompt` (helper) lines 179-215, loc 37
+- `hasTaggedLeaderTurn` (helper) lines 911-946, loc 36
+- `completedResultIsReviewable` (helper) lines 722-756, loc 35
+- `TeamWorkflowController::leaderExecutionWorkerIds` (method) lines 961-994, loc 34
 
 ## src\team_app\app_window.cpp
 
