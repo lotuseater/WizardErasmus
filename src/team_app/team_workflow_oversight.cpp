@@ -632,9 +632,10 @@ void TeamWorkflowController::recoverStalledAgents() {
                     nudge_reason << "soft nudger after " << (idle_ms / 1000ULL)
                                  << "s without meaningful output";
                 }
+                const std::string nudge_prompt = chooseClaudeStuckNudge(managed);
                 if (delegate_->nudgeStalledAgent(
                         agent_id,
-                        "go on",
+                        nudge_prompt,
                         nextTag(agent_id + "-soft-nudge"),
                         nudge_reason.str())) {
                     s_.agent_last_soft_nudge_tick[agent_id] = now_tick;
@@ -654,7 +655,7 @@ void TeamWorkflowController::recoverStalledAgents() {
                         "Soft nudger pinged stalled work for " + label + ".");
                     delegate_->onRunLogEvent(
                         "soft_nudge_fired",
-                        agent_id + " " + nudge_reason.str());
+                        agent_id + " prompt=\"" + nudge_prompt + "\" " + nudge_reason.str());
                     continue;
                 }
             }

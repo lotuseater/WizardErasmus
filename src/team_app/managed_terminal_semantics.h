@@ -119,6 +119,26 @@ inline bool managedTerminalTrustRecoveryEligible(
     return snapshot.present && snapshot.semantic_state == "trust_prompt";
 }
 
+// Pick a soft-nudge prompt that matches the agent's stuck reason.
+// Returns "go on" for the generic "stalled, just keep going" case, a plan-mode
+// answer when Claude is parked in the "Implement this plan?" prompt, and the
+// "think on your own" override for visible question/menu states. Other
+// providers (Codex, unknown) fall through to "go on" so the existing behavior
+// is preserved.
+inline std::string chooseClaudeStuckNudge(
+    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    if (!snapshot.present || snapshot.provider != "claude") {
+        return "go on";
+    }
+    if (snapshot.semantic_state == "plan_mode") {
+        return "Yes, implement the plan as proposed.";
+    }
+    if (snapshot.semantic_state == "generic_question") {
+        return "think on your own what is best in longer perspective and proceed";
+    }
+    return "go on";
+}
+
 inline std::string managedTerminalModeLabel(
     const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
     if (snapshot.terminal_control_mode == "stdin") {
