@@ -32,7 +32,14 @@ from pathlib import Path
 from typing import Iterable
 
 from ai_wrappers import managed_terminal as _managed_terminal
-from ai_wrappers.idle_watch_loop import run_cli as _run_loop_cli
+from ai_wrappers.idle_watch_loop import (
+    IdleWatchLoop,
+    classify_terminal_state,
+    default_menu_detector,
+    maybe_send_initial_nudge,
+    resolve_period,
+    run_cli as _run_loop_cli,
+)
 
 
 _MARKER_DIR_ENV = "WIZARD_LOOP_SELF_HOSTED_HOME"
@@ -160,6 +167,7 @@ def attach(
     target_pid: int | None = None,
     target_provider: str = "claude",
     extra_loop_args: Iterable[str] | None = None,
+    blind_console: bool = False,
 ) -> int:
     """Attach a loop to an existing AI CLI session and run it in this process.
 
@@ -224,6 +232,64 @@ def attach(
 
         signal.signal(signal.SIGINT, _handle_sigint)
 
+    if blind_console:
+        if target_pid is None or int(target_pid) <= 0:
+            raise ValueError("blind_console attach requires target_pid")
+        from ai_wrappers._dab_bridge import build_dab_injector, build_dab_press_keys
+
+        ready_text = "Claude ready\nType your message" if str(target_provider).casefold() == "claude" else "Codex ready\nType your message"
+        observer = lambda: ready_text
+        injector = build_dab_injector(
+            int(target_hwnd or 0),
+            observer=observer,
+            session_id=loop_session_id,
+        )
+        press_keys = build_dab_press_keys(
+            int(target_hwnd or 0),
+            observer=observer,
+            session_id=loop_session_id,
+        )
+        extra = list(extra_loop_args or [])
+        period = 300.0
+        max_ticks = None
+        max_seconds = None
+        text = "go on"
+        for index, item in enumerate(extra):
+            if item == "--period" and index + 1 < len(extra):
+                period = float(extra[index + 1])
+            elif item == "--max-ticks" and index + 1 < len(extra):
+                max_ticks = int(extra[index + 1])
+            elif item == "--max-seconds" and index + 1 < len(extra):
+                max_seconds = float(extra[index + 1])
+            elif item == "--text" and index + 1 < len(extra):
+                text = str(extra[index + 1])
+        period = resolve_period(period)
+        maybe_send_initial_nudge(
+            observer,
+            injector,
+            press_keys=press_keys,
+            nudge=text,
+            plan_mode_prefix="",
+            provider=target_provider,
+            menu_detector=None,
+        )
+        loop = IdleWatchLoop(
+            observer=observer,
+            injector=injector,
+            press_keys=press_keys,
+            nudge=text,
+            period=period,
+            menu_detector=None,
+            plan_mode_prefix="",
+            provider=target_provider,
+        )
+        try:
+            return_code = 0
+            loop.run(max_ticks=max_ticks, max_seconds=max_seconds)
+            return return_code
+        finally:
+            _cleanup()
+
     loop_argv: list[str] = ["--mode", "dab", "--initial-nudge"]
     if target_hwnd is not None:
         loop_argv.extend(["--hwnd", str(int(target_hwnd))])
@@ -273,6 +339,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--target-provider", type=str, default="claude",
                    help="Provider tag for the managed-terminal record "
                         "('claude'|'codex'|other). Default: claude.")
+    p.add_argument("--blind-console", action="store_true",
+                   help="Do not read the target window. Use only target-pid "
+                        "console input and a synthetic ready observer. This is "
+                        "the safe mode for inactive Windows Terminal tabs.")
     p.add_argument("--list", action="store_true",
                    help="List currently-active self-hosted markers and exit.")
     p.add_argument("--release", type=str, default=None, metavar="SESSION_ID",
@@ -311,6 +381,7 @@ def main(argv: list[str] | None = None) -> int:
         target_pid=args.target_pid,
         target_provider=args.target_provider,
         extra_loop_args=extras,
+        blind_console=args.blind_console,
     )
 
 

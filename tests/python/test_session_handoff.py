@@ -273,6 +273,7 @@ def test_build_attach_loop_command_targets_existing_console_without_focus():
     assert "--hwnd" in command and "6623234" in command
     assert "--target-pid" in command and "22572" in command
     assert "--target-provider" in command and "claude" in command
+    assert "--blind-console" in command
     assert command[-3:] == ["--", "--period", "60"]
 
 

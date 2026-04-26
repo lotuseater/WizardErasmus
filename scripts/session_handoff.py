@@ -778,6 +778,7 @@ def build_attach_loop_command(
         str(int(target_pid)),
         "--target-provider",
         provider or "claude",
+        "--blind-console",
     ]
     loop_args: list[str] = []
     if period is not None:
