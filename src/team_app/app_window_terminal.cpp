@@ -1,12 +1,17 @@
 #include "app_window.h"
 
 #include "launch_profile_utils.h"
+#include "platform_utils.h"
 #include "resources.h"
 #include "team_app_core_terminal.h"  // Phase F4: app_window.h dropped this; keep here.
 #include "team_workflow_controller.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
+#include <string_view>
 #include <windowsx.h>
 
 using namespace team_app;
@@ -51,6 +56,67 @@ std::string providerNameForAgentLocal(std::string_view agent_id, const LaunchPro
 
 constexpr COLORREF kTerminalUserColor = RGB(214, 232, 244);
 constexpr COLORREF kTerminalErrorColor = RGB(170, 80, 80);
+
+std::string utf8PathStringLocal(const std::filesystem::path& path) {
+    const std::u8string value = path.u8string();
+    return std::string(value.begin(), value.end());
+}
+
+std::string envStringLocal(const char* name) {
+    if (!name) {
+        return {};
+    }
+    const char* raw = std::getenv(name);
+    if (!raw) {
+        return {};
+    }
+    return trimCopy(std::string(raw));
+}
+
+bool envFlagEnabledLocal(const char* name, bool default_value = true) {
+    const std::string value = toLowerCopy(envStringLocal(name));
+    if (value.empty()) {
+        return default_value;
+    }
+    if (value == "0" || value == "false" || value == "off" || value == "no") {
+        return false;
+    }
+    if (value == "1" || value == "true" || value == "on" || value == "yes") {
+        return true;
+    }
+    return default_value;
+}
+
+std::filesystem::path envPathLocal(const char* name) {
+    const std::string value = envStringLocal(name);
+    if (value.empty()) {
+        return {};
+    }
+    return std::filesystem::u8path(value);
+}
+
+std::wstring quoteForPowerShellSingleQuotedLocal(std::wstring value) {
+    size_t pos = 0;
+    while ((pos = value.find(L'\'', pos)) != std::wstring::npos) {
+        value.insert(pos, 1, L'\'');
+        pos += 2;
+    }
+    return value;
+}
+
+bool terminateProcessByPidLocal(unsigned int pid, DWORD timeout_ms) {
+    if (pid == 0) {
+        return true;
+    }
+    HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+    if (!process) {
+        return !isProcessRunningPortable(pid);
+    }
+    TerminateProcess(process, 0);
+    WaitForSingleObject(process, timeout_ms);
+    CloseHandle(process);
+    return !isProcessRunningPortable(pid);
+}
 
 }  // namespace
 
@@ -247,6 +313,200 @@ void AppWindow::recordTerminalControlAction(const std::string& agent_id,
                                           terminalControlSnapshotForAgent(normalized_agent),
                                           static_cast<unsigned long long>(GetTickCount64()));
 }
+
+void AppWindow::syncSingleAgentTerminalMirror() {
+    if (!console_wrapper_mode_ ||
+        wf_->run_mode != TeamRunMode::Agent ||
+        !envFlagEnabledLocal("WIZARD_TEAM_APP_AGENT_MIRROR_ENABLED", true)) {
+        stopSingleAgentTerminalMirror();
+        return;
+    }
+
+    std::string agent_id;
+    std::string transcript;
+    const auto try_agent = [&](const std::string& candidate) -> bool {
+        if (trimCopy(candidate).empty()) {
+            return false;
+        }
+        auto it = remote_terminal_snapshots_.find(candidate);
+        if (it == remote_terminal_snapshots_.end()) {
+            return false;
+        }
+        if (trimCopy(it->second).empty()) {
+            return false;
+        }
+        agent_id = candidate;
+        transcript = it->second;
+        return true;
+    };
+
+    if (!try_agent(selected_terminal_agent_id_) &&
+        !try_agent(selected_agent_id_) &&
+        !try_agent("erasmus")) {
+        for (const auto& [candidate_id, candidate_text] : remote_terminal_snapshots_) {
+            if (!trimCopy(candidate_text).empty()) {
+                agent_id = candidate_id;
+                transcript = candidate_text;
+                break;
+            }
+        }
+    }
+
+    if (trimCopy(agent_id).empty() || transcript.empty()) {
+        return;
+    }
+
+    if (single_agent_terminal_mirror_log_path_.empty()) {
+        const std::filesystem::path base_dir =
+            !run_artifact_dir_.empty() ? run_artifact_dir_ : artifact_dir_;
+        single_agent_terminal_mirror_log_path_ = base_dir / "single_agent_terminal.log";
+    }
+    if (single_agent_terminal_mirror_capture_path_.empty()) {
+        single_agent_terminal_mirror_capture_path_ =
+            envPathLocal("WIZARD_TEAM_APP_AGENT_MIRROR_CAPTURE_PATH");
+    }
+
+    const std::string title_suffix = trimCopy(
+        wf_->session_title.empty() ? wf_->current_task_utf8 : wf_->session_title);
+    const std::string title =
+        title_suffix.empty() ? "Team App Single Agent" : "Team App Single Agent - " + title_suffix;
+
+    const auto write_full_log = [&](const std::string& text) {
+        try {
+            std::filesystem::create_directories(single_agent_terminal_mirror_log_path_.parent_path());
+            std::ofstream output(single_agent_terminal_mirror_log_path_, std::ios::binary | std::ios::trunc);
+            if (!output) {
+                return false;
+            }
+            output << "[Team App] visible single-agent terminal mirror\n"
+                   << "[Team App] title: " << title << "\n"
+                   << "[Team App] agent: " << agent_id << "\n\n"
+                   << text;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+
+    const auto append_log_delta = [&](std::string_view delta) {
+        try {
+            std::ofstream output(single_agent_terminal_mirror_log_path_, std::ios::binary | std::ios::app);
+            if (!output) {
+                return false;
+            }
+            output.write(delta.data(), static_cast<std::streamsize>(delta.size()));
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+
+    const bool needs_full_refresh =
+        single_agent_terminal_mirror_title_ != title ||
+        single_agent_terminal_mirror_agent_id_ != agent_id ||
+        !startsWith(transcript, single_agent_terminal_mirror_last_text_);
+    if (needs_full_refresh) {
+        if (!write_full_log(transcript)) {
+            return;
+        }
+    } else if (transcript.size() > single_agent_terminal_mirror_last_text_.size()) {
+        const std::string_view delta =
+            std::string_view(transcript).substr(single_agent_terminal_mirror_last_text_.size());
+        if (!append_log_delta(delta)) {
+            return;
+        }
+    }
+
+    if (single_agent_terminal_mirror_capture_path_ != std::filesystem::path{} &&
+        (needs_full_refresh || !single_agent_terminal_mirror_capture_only_)) {
+        try {
+            std::filesystem::create_directories(single_agent_terminal_mirror_capture_path_.parent_path());
+            std::ofstream capture(single_agent_terminal_mirror_capture_path_, std::ios::binary | std::ios::trunc);
+            if (capture) {
+                capture << nlohmann::json{
+                    {"title", title},
+                    {"agent_id", agent_id},
+                    {"log_path", utf8PathStringLocal(single_agent_terminal_mirror_log_path_)},
+                    {"mode", "capture"},
+                }.dump(2);
+            }
+            single_agent_terminal_mirror_capture_only_ = true;
+        } catch (...) {
+        }
+    }
+
+    if (!single_agent_terminal_mirror_capture_only_ &&
+        (single_agent_terminal_mirror_process_ == nullptr || single_agent_terminal_mirror_title_ != title)) {
+        stopSingleAgentTerminalMirror();
+        write_full_log(transcript);
+
+        const std::wstring powershell = []() {
+            if (const char* system_root = std::getenv("SystemRoot")) {
+                std::filesystem::path candidate = std::filesystem::u8path(system_root) /
+                    "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe";
+                if (std::filesystem::exists(candidate)) {
+                    return candidate.wstring();
+                }
+            }
+            return std::wstring(L"powershell.exe");
+        }();
+        const std::wstring escaped_title = quoteForPowerShellSingleQuotedLocal(toWide(title));
+        const std::wstring escaped_path =
+            quoteForPowerShellSingleQuotedLocal(single_agent_terminal_mirror_log_path_.wstring());
+        const std::wstring script =
+            L"$Host.UI.RawUI.WindowTitle = '" + escaped_title +
+            L"'; $path = '" + escaped_path +
+            L"'; if (!(Test-Path -LiteralPath $path)) { New-Item -ItemType File -Path $path -Force | Out-Null }; "
+            L"Get-Content -LiteralPath $path -Wait -Encoding UTF8";
+        std::wstring command_line =
+            L"\"" + powershell + L"\" -NoLogo -NoExit -ExecutionPolicy Bypass -Command \"" +
+            script + L"\"";
+        STARTUPINFOW startup_info{};
+        startup_info.cb = sizeof(startup_info);
+        PROCESS_INFORMATION process_info{};
+        if (CreateProcessW(nullptr,
+                           command_line.data(),
+                           nullptr,
+                           nullptr,
+                           FALSE,
+                           CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP,
+                           nullptr,
+                           nullptr,
+                           &startup_info,
+                           &process_info)) {
+            single_agent_terminal_mirror_process_ = process_info.hProcess;
+            single_agent_terminal_mirror_pid_ = process_info.dwProcessId;
+            CloseHandle(process_info.hThread);
+            appendRunLogEvent("single_agent_terminal_visible",
+                              "pid=" + std::to_string(single_agent_terminal_mirror_pid_) +
+                                  " | title=" + title);
+        } else {
+            appendRunLogEvent("single_agent_terminal_visible_failed",
+                              "title=" + title + " | error=" + std::to_string(GetLastError()));
+        }
+    }
+
+    single_agent_terminal_mirror_title_ = title;
+    single_agent_terminal_mirror_agent_id_ = agent_id;
+    single_agent_terminal_mirror_last_text_ = std::move(transcript);
+}
+
+void AppWindow::stopSingleAgentTerminalMirror() {
+    if (single_agent_terminal_mirror_process_) {
+        TerminateProcess(single_agent_terminal_mirror_process_, 0);
+        WaitForSingleObject(single_agent_terminal_mirror_process_, 1000);
+        CloseHandle(single_agent_terminal_mirror_process_);
+        single_agent_terminal_mirror_process_ = nullptr;
+    } else if (single_agent_terminal_mirror_pid_ != 0) {
+        terminateProcessByPidLocal(single_agent_terminal_mirror_pid_, 1000);
+    }
+    single_agent_terminal_mirror_pid_ = 0;
+    single_agent_terminal_mirror_title_.clear();
+    single_agent_terminal_mirror_agent_id_.clear();
+    single_agent_terminal_mirror_last_text_.clear();
+    single_agent_terminal_mirror_capture_only_ = false;
+}
+
 
 std::string AppWindow::nextTag(const std::string& prefix) {
     return ctrl_.nextTag(prefix);
