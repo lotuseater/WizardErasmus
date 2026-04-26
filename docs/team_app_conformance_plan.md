@@ -4,6 +4,23 @@ One section per memo feature. Each section: **state** (already-shipped / partial
 
 Acceptance gate: a real Team-App run with Claude launcher where multiple workers each write a different file, Erasmus synthesizes, Fenrus reviews. See §17.
 
+## Shipped status
+
+| F# | Feature | Status |
+|----|---------|--------|
+| F1–F4, F6, F7, F10, F11 | Already shipped before this plan | ✓ |
+| F5  | Plan auto-accept on round 4 | ✓ shipped (`e1ceae4`) |
+| F8  | Worker subplan auto-accept on round 4 | ✓ shipped (`e1ceae4`) |
+| F9  | Worker partial-completion gate | ⏳ open — needs stream-json exit-code review |
+| F12 | Wrong-state prevention | ✓ de-facto — Transition-trigger audit + new run-log entry |
+| F13 | Claude stuck-nudge selector (managed-state aware) | ✓ shipped (`0cdf583`) |
+| F14 | UI thread async routing | ⏳ open — needs `scheduleAsync` plumbing |
+| F15 | Role re-injection on restore/compaction | ⏳ open — needs sticky-role design |
+| F16 | Run-log convergence (state-audit, soft-nudge, watchdog, plan/worker-plan auto-accept) | ✓ shipped (`1dc78ed`, `e1ceae4`) |
+| §17 | Multi-worker file-write smoke (Claude launcher) | ⏳ blocked — pre-existing integration-harness flake on master (`wm_close` event missing on clean shutdown; restore-reconstruct timeout). Verified reproducible without my edits. |
+
+Test fixture: `WIZARD_FAKE_FENRUS_PLAN_REVISES` env in `fake_agent.py` (`70aaf28`) drives Fenrus through N plan-review revises so future tests can exercise F5/F8 auto-accept.
+
 ---
 
 ## Context
