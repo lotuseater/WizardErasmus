@@ -10,8 +10,6 @@ emits one JSON object per call (see ``src/mcp/wizard_mcp_server.py:run_dab``).
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 import os
 import subprocess
@@ -243,13 +241,15 @@ def _direct_child_processes(pid: int) -> list[dict]:
     try:
         result = subprocess.run(
             [
-                "wmic",
-                "process",
-                "where",
-                f"ParentProcessId={int(pid)}",
-                "get",
-                "ProcessId,ParentProcessId,Name,CommandLine",
-                "/FORMAT:CSV",
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                (
+                    "Get-CimInstance Win32_Process "
+                    f"-Filter \"ParentProcessId={int(pid)}\" | "
+                    "Select-Object ProcessId,ParentProcessId,Name,CommandLine | "
+                    "ConvertTo-Json -Depth 3"
+                ),
             ],
             capture_output=True,
             timeout=3,
@@ -259,8 +259,15 @@ def _direct_child_processes(pid: int) -> list[dict]:
         return []
     if result.returncode != 0 or not result.stdout.strip():
         return []
-    reader = csv.DictReader(io.StringIO(result.stdout.lstrip("\ufeff\r\n")))
-    return [dict(row) for row in reader if row.get("ProcessId")]
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(payload, dict):
+        payload = [payload]
+    if not isinstance(payload, list):
+        return []
+    return [dict(row) for row in payload if isinstance(row, dict) and row.get("ProcessId")]
 
 
 def _candidate_console_pids(root_pid: int | None) -> list[int]:
