@@ -56,8 +56,10 @@ set(team_app_windows_sources
     app_window_notify.cpp
     app_window_timers.cpp
     app_window_sidebar_art.cpp
+    app_window_agent_lifecycle.cpp
     app_window_agent_status.cpp
     app_window_console_runtime.cpp
+    app_window_resume.cpp
     app_window_terminal.cpp
     app_window_restore.cpp
     app_window_layout.cpp

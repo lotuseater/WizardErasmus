@@ -140,16 +140,6 @@ struct StateAuditIssue {
     std::string detail;
 };
 
-std::vector<std::string> staleFailoverCandidateAgentIds(const TeamWorkflowState& wf) {
-    std::vector<std::string> candidates;
-    for (const auto& [agent_id, pending] : wf.pending_agent_resumes) {
-        if (pending.detail.find("automatically switched this agent to Codex") != std::string::npos) {
-            candidates.push_back(agent_id);
-        }
-    }
-    return candidates;
-}
-
 std::string persistedTranscriptForAgent(const TeamWorkflowState& wf, const std::string& agent_id) {
     if (agent_id.empty()) {
         return {};
@@ -1513,10 +1503,6 @@ bool startsWith(const std::wstring& text, const wchar_t* prefix) {
     return text.size() >= prefix_len && text.compare(0, prefix_len, prefix) == 0;
 }
 
-bool looksLikeRecoverableCodexExecArgvBug(std::string_view detail) {
-    return team_app::shouldAutoRetryRecoverableCliExecFailure(detail);
-}
-
 struct FontSearchState {
     const wchar_t* target = L"";
     bool found = false;
@@ -2268,21 +2254,6 @@ std::string wrapPromptForMarkers(const std::string& prompt, const std::string& t
         ". Do not use those tokens anywhere else. " + flattenPrompt(prompt);
 }
 
-std::optional<std::string> extractTaggedText(const std::string& text, const std::string& tag) {
-    const std::string begin = "<<" + tag + ":BEGIN>>";
-    const std::string end = "<<" + tag + ":END>>";
-    size_t begin_pos = text.find(begin);
-    if (begin_pos == std::string::npos) {
-        return std::nullopt;
-    }
-    begin_pos += begin.size();
-    size_t end_pos = text.find(end, begin_pos);
-    if (end_pos == std::string::npos) {
-        return std::nullopt;
-    }
-    return trimCopy(text.substr(begin_pos, end_pos - begin_pos));
-}
-
 // baseAgentIdFromProcess, findTreeAgent, findTreeAgentMutable, flattenTreeAgents,
 // countTreeAgents, isPrimaryWorkerId, isSubworkerId, parentWorkerIdForSubworker,
 // subworkerIdFor, primaryWorkerIdFromTag вЂ” now in team_types.h
@@ -2378,13 +2349,11 @@ constexpr unsigned long long kWorkerIdleRuntimeMs = 60000;
 // kAutoResumeRetryBaseMs, kAutoResumeRetryMaxMs вЂ” now in team_types.h
 constexpr int kProjectScanTimeoutMs = 15000;
 constexpr int kMaxAutomaticProjectScanRetries = 1;
-constexpr int kNetworkFailureConfirmationCount = 2;
 // kStalledRunRecovery* constants вЂ” moved to team_workflow_controller.cpp (Step 5g)
 constexpr unsigned long long kStateAuditIdleMs = 60000;
 constexpr unsigned long long kStateAuditRuntimeMs = 180000;
 constexpr unsigned long long kStateAuditServerWaitMs = 180000;
 constexpr unsigned long long kStateAuditRecoveryCooldownMs = 30000;
-constexpr unsigned long long kNetworkFullProbeIntervalMs = 60000;
 // Restore snapshots are useful for crash recovery, but rewriting them too
 // often adds avoidable disk churn while the UI is active. Keep runtime
 // checkpointing fairly infrequent and rely on explicit shutdown snapshots for
@@ -2416,22 +2385,6 @@ struct ProjectScanResult {
     std::string stderr_output;
 };
 
-std::optional<bool> connectivityOverrideFromEnv() {
-    const char* raw = std::getenv("WIZARD_TEAM_APP_CONNECTIVITY_OVERRIDE");
-    if (!raw) {
-        return std::nullopt;
-    }
-
-    std::string value = toLowerCopy(trimCopy(std::string(raw)));
-    if (value == "1" || value == "true" || value == "online" || value == "up") {
-        return true;
-    }
-    if (value == "0" || value == "false" || value == "offline" || value == "down") {
-        return false;
-    }
-    return std::nullopt;
-}
-
 std::string resolveSelfInstanceIdForResponse(const std::vector<ActiveTeamAppInstance>& instances,
                                              unsigned int self_pid,
                                              const std::string& fallback_session_id) {
@@ -2459,44 +2412,6 @@ unsigned long long envUnsignedLongLongOrDefault(const char* name, unsigned long 
 }
 
 // envDoubleOrDefault вЂ” moved to team_workflow_controller.cpp (Step 5g)
-
-bool probeReachableHttpUrl(HINTERNET session, const wchar_t* url) {
-    constexpr DWORD kFlags =
-        INTERNET_FLAG_RELOAD |
-        INTERNET_FLAG_NO_CACHE_WRITE |
-        INTERNET_FLAG_NO_COOKIES |
-        INTERNET_FLAG_NO_UI |
-        INTERNET_FLAG_KEEP_CONNECTION;
-
-    HINTERNET request = InternetOpenUrlW(session, url, nullptr, 0, kFlags, 0);
-    if (!request) {
-        return false;
-    }
-
-    DWORD status_code = 0;
-    DWORD status_size = sizeof(status_code);
-    bool reachable = true;
-    if (HttpQueryInfoW(request, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
-        &status_code, &status_size, nullptr)) {
-        reachable = status_code >= 100 && status_code < 600;
-    }
-
-    InternetCloseHandle(request);
-    return reachable;
-}
-
-bool applyNetworkProbeResult(bool previous_online, bool raw_online, int& failure_count) {
-    if (raw_online) {
-        failure_count = 0;
-        return true;
-    }
-
-    failure_count = std::min(kNetworkFailureConfirmationCount, failure_count + 1);
-    if (!previous_online) {
-        return false;
-    }
-    return failure_count < kNetworkFailureConfirmationCount;
-}
 
 // automaticResumeRetryDelayMs, tailExcerpt вЂ” now in team_types.h
 
@@ -3036,13 +2951,6 @@ bool isUserFollowUpPreemptibleLeaderTurn(const std::string& tag) {
     return startsWith(tag, "leader-note-") || startsWith(tag, "oversight-");
 }
 
-bool isNonBlockingLeaderSupervisionTag(const std::string& agent_id, const std::string& tag) {
-    if (!isLeaderId(agent_id)) {
-        return false;
-    }
-    return startsWith(tag, "leader-note-") || startsWith(tag, "oversight-");
-}
-
 size_t meaningfulOutputSize(AgentProcess* proc) {
     if (!proc) {
         return 0;
@@ -3407,282 +3315,6 @@ void AppWindow::preserveCodexPromptForRetry(const std::string& agent_id, const s
     wf_->pending_agent_resumes[agent_id] = std::move(pending);
     updateAgentStatus(agent_id, "paused");
     addChatLine(L"System", codexStartupPauseMessage(label, agent_id), kErrorColor);
-}
-
-bool AppWindow::probeNetworkAvailability() const {
-    if (auto override = connectivityOverrideFromEnv()) {
-        return *override;
-    }
-
-    DWORD flags = 0;
-    if (!InternetGetConnectedState(&flags, 0)) {
-        return false;
-    }
-
-    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
-    if (wf_->network_available &&
-        last_full_network_probe_tick_ != 0 &&
-        now_tick > last_full_network_probe_tick_ &&
-        now_tick - last_full_network_probe_tick_ < kNetworkFullProbeIntervalMs) {
-        return true;
-    }
-
-    HINTERNET session = InternetOpenW(L"WizardTeamApp/1.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
-    if (!session) {
-        return true;
-    }
-
-    DWORD timeout_ms = static_cast<DWORD>(
-        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_NETWORK_PROBE_TIMEOUT_MS", 750));
-    InternetSetOptionW(session, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
-    InternetSetOptionW(session, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
-    InternetSetOptionW(session, INTERNET_OPTION_SEND_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
-
-    static constexpr const wchar_t* kConnectivityUrls[] = {
-        L"https://api.openai.com/v1/models",
-        L"https://chatgpt.com",
-        L"https://www.google.com/generate_204",
-        L"http://www.msftconnecttest.com/connecttest.txt",
-    };
-
-    bool reachable = false;
-    for (const auto* url : kConnectivityUrls) {
-        if (probeReachableHttpUrl(session, url)) {
-            reachable = true;
-            break;
-        }
-    }
-    InternetCloseHandle(session);
-    if (reachable) {
-        last_full_network_probe_tick_ = now_tick;
-    }
-    return reachable;
-}
-
-int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, bool automatic_only) {
-    if (automatic_only && !wf_->network_available) {
-        return 0;
-    }
-
-    // Manual resume is the natural point to drop stale failover overrides so
-    // the next launch picks the user's current default launcher instead of
-    // looping on an old failover preset. Automatic retries must keep the
-    // fresh restore-time failover override intact.
-    if (!automatic_only) {
-        const auto stale_failover_candidates = staleFailoverCandidateAgentIds(*wf_);
-        const auto reset_ids = team_app::clearStaleFailoverOverridesPortable(
-            agent_overrides_, default_profile_, stale_failover_candidates);
-        for (const auto& agent_id : reset_ids) {
-            addChatLine(L"System",
-                displayNameForAgentId(agent_id) +
-                    L" reverted to the default " +
-                    toWide(launchPresetName(default_profile_.preset)) +
-                    L" launcher before retrying.",
-                kDimText);
-        }
-        if (!reset_ids.empty()) {
-            syncTerminalTabs();
-        }
-    }
-
-    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
-    std::vector<std::string> resumable_ids;
-    for (const auto& [agent_id, pending] : wf_->pending_agent_resumes) {
-        if (!automatic_only) {
-            resumable_ids.push_back(agent_id);
-            continue;
-        }
-        if (!pending.automatic_retry) {
-            continue;
-        }
-        if (pending.wait_for_network && !wf_->network_available) {
-            continue;
-        }
-        if (pending.next_retry_tick != 0 && pending.next_retry_tick > now_tick) {
-            continue;
-        }
-        resumable_ids.push_back(agent_id);
-    }
-    if (resumable_ids.empty()) {
-        if (!automatic_only) {
-            if (wf_->phase == Phase::Complete && wf_->pending_agent_resumes.empty()) {
-                addChatLine(
-                    L"System",
-                    L"No paused agent task is waiting. This restored session is already complete; describe the next follow-up task instead of typing 'go on'.",
-                    kDimText);
-            } else {
-                addChatLine(L"System", L"No paused agent task was available to resume.", kDimText);
-            }
-        }
-        return 0;
-    }
-
-    int resumed = 0;
-    for (const auto& agent_id : resumable_ids) {
-        auto it = wf_->pending_agent_resumes.find(agent_id);
-        if (it == wf_->pending_agent_resumes.end()) {
-            continue;
-        }
-        auto exhaust_retry = [&](const std::wstring& label) {
-            it->second.automatic_retry = false;
-            it->second.wait_for_network = false;
-            it->second.next_retry_tick = 0;
-            if (it->second.resume_attempts < kMaxAutomaticResumeAttempts) {
-                it->second.resume_attempts = kMaxAutomaticResumeAttempts;
-            }
-            const std::string suffix =
-                " Automatic retry exhausted after " +
-                std::to_string(it->second.resume_attempts) +
-                " attempts; waiting for manual resume or leader redirection.";
-            if (it->second.detail.find("Automatic retry exhausted") == std::string::npos) {
-                it->second.detail = trimCopy(it->second.detail + suffix);
-            }
-            updateAgentStatus(agent_id, "paused");
-            addChatLine(L"System",
-                        label + L" automatic retry exhausted. Type 'go on' or let a leader redirect the work.",
-                        kErrorColor);
-        };
-        if (completionReviewReachedLimit(agent_id)) {
-            wf_->pending_agent_resumes.erase(agent_id);
-            continue;
-        }
-        PendingResume pending = it->second;
-        if (trimCopy(pending.prompt).empty()) {
-            it->second.automatic_retry = false;
-            it->second.wait_for_network = false;
-            it->second.next_retry_tick = 0;
-            updateAgentStatus(agent_id, "paused");
-            continue;
-        }
-
-        const TreeAgent* agent = findTreeAgent(wf_->tree_agents, agent_id);
-        std::wstring label = agent ? agent->label : displayNameForAgentId(agent_id);
-        std::string role = agent ? agent->role : "worker";
-        std::string cwd = wf_->target_project_path.empty() ? "." : wf_->target_project_path;
-        std::string process_id = ensureAgentSession(agent_id, label, role, cwd);
-        if (process_id.empty()) {
-            if (automatic_only) {
-                const std::string failure_detail = codexStartupPauseDetail(agent_id);
-                it->second.detail = failure_detail;
-                it->second.wait_for_network = !wf_->network_available;
-                if (shouldConsumeAutomaticResumeAttempt(
-                        wf_->trust_status, wf_->mcp_status, failure_detail)) {
-                    it->second.resume_attempts += 1;
-                    if (it->second.resume_attempts >= kMaxAutomaticResumeAttempts) {
-                        exhaust_retry(label);
-                    } else {
-                        it->second.next_retry_tick =
-                            now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
-                        updateAgentStatus(agent_id, "paused");
-                    }
-                } else {
-                    it->second.next_retry_tick =
-                        now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
-                    updateAgentStatus(agent_id, "paused");
-                }
-            } else {
-                preserveCodexPromptForRetry(agent_id, label, pending.prompt, pending.tag);
-            }
-            continue;
-        }
-        if (!queueRuntimePrompt(process_id, pending.prompt, pending.tag)) {
-            if (automatic_only) {
-                const std::string failure_detail = codexStartupPauseDetail(agent_id);
-                it->second.detail = failure_detail;
-                it->second.wait_for_network = !wf_->network_available;
-                if (shouldConsumeAutomaticResumeAttempt(
-                        wf_->trust_status, wf_->mcp_status, failure_detail)) {
-                    it->second.resume_attempts += 1;
-                    if (it->second.resume_attempts >= kMaxAutomaticResumeAttempts) {
-                        exhaust_retry(label);
-                    } else {
-                        it->second.next_retry_tick =
-                            now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
-                        updateAgentStatus(agent_id, "paused");
-                    }
-                } else {
-                    it->second.next_retry_tick =
-                        now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
-                    updateAgentStatus(agent_id, "paused");
-                }
-            } else {
-                preserveCodexPromptForRetry(agent_id, label, pending.prompt, pending.tag);
-            }
-            continue;
-        }
-
-        ++wf_->token_metrics.total_agent_calls;
-        std::wstring notice = L"Resuming " + label + L" after ";
-        if (automatic_only) {
-            if (pending.wait_for_network) {
-                notice += L"network connectivity recovered.";
-            } else {
-                notice += L"a transient CLI exec failure.";
-            }
-        } else {
-            notice += trigger_source + L" requested continuation.";
-        }
-        addChatLine(L"System", notice, kDimText);
-
-        if (isLeaderId(agent_id)) {
-            updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
-        } else if (isPrimaryWorkerId(agent_id)) {
-            auto state_it = wf_->worker_subplan_states.find(agent_id);
-            if (state_it != wf_->worker_subplan_states.end()) {
-                if (wf_->worker_finished[agent_id]) {
-                    updateAgentStatus(agent_id, "done");
-                } else if (state_it->second.synthesis_started) {
-                    updateAgentStatus(agent_id, "synthesizing");
-                } else if (state_it->second.subworkers_launched) {
-                    updateAgentStatus(agent_id, "supervising");
-                } else {
-                    updateAgentStatus(agent_id, "planning");
-                }
-            } else {
-                updateAgentStatus(agent_id, "working");
-            }
-        } else if (isSubworkerId(agent_id)) {
-            updateAgentStatus(agent_id, "working");
-        } else {
-            updateAgentStatus(agent_id, "working");
-        }
-
-        wf_->pending_agent_resumes.erase(agent_id);
-        ++resumed;
-    }
-    return resumed;
-}
-
-void AppWindow::monitorConnectivityAndResume() {
-    // Only probe when there's a reason to: either we think the network is down,
-    // or there are agents waiting for connectivity.  When the network is healthy
-    // and nothing is waiting, skip the (expensive) HTTP probe entirely.
-    bool have_waiting_resumes = false;
-    for (const auto& [id, pending] : wf_->pending_agent_resumes) {
-        if (pending.wait_for_network) {
-            have_waiting_resumes = true;
-            break;
-        }
-    }
-    if (wf_->network_available && !have_waiting_resumes) {
-        return;
-    }
-
-    // Skip if a background probe is already in flight.
-    if (network_probe_in_flight_.exchange(true)) {
-        return;
-    }
-
-    HWND hwnd = hwnd_;
-    std::thread([this, hwnd]() {
-        try {
-            bool raw_online = probeNetworkAvailability();
-            // Post result back to the UI thread вЂ” WPARAM carries the probe result.
-            PostMessageW(hwnd, WM_NETWORK_RESULT, raw_online ? 1 : 0, 0);
-        } catch (...) {
-            appendRunLogEvent("network_probe_thread_exception", describeCurrentException());
-        }
-    }).detach();
 }
 
 void AppWindow::recoverCompletedOperationalWorkersFromArtifacts() {
@@ -4107,204 +3739,6 @@ void AppWindow::handleCompletedPrompt(const std::string& process_id, const Compl
 
     // Delegate all tag-based dispatch to the platform-neutral controller.
     ctrl_.handleCompletedPrompt(base_id, prompt.tag, prompt.response);
-}
-
-void AppWindow::handleAgentTermination(const std::string& process_id) {
-    AgentProcess* proc = runtimeSessionByProcessId(process_id);
-    if (!proc) {
-        return;
-    }
-
-    const std::string base_id = resolveAgentIdForProcess(proc->id);
-    if (proc->usesExecTransport()) {
-        std::optional<FailedRun> failed = proc->failedRun();
-        if (proc->usesExecTransport()) {
-            proc->finalizeFinishedRun();
-        }
-        // Previously suppressed in Phase::Complete вЂ” but user follow-ups dispatch
-        // during Complete, and swallowing CLI errors here leaves the user with no
-        // signal that the follow-up actually failed. Surface the pause always.
-        if (proc->status == AgentStatus::Error) {
-            std::wstring label = proc->label.empty() ? displayNameForAgentId(base_id) : proc->label;
-            bool online_now = applyNetworkProbeResult(
-                wf_->network_available,
-                probeNetworkAvailability(),
-                wf_->network_probe_failures);
-            unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
-            wf_->network_available = online_now;
-            if (failed && !failed->prompt.empty() && !failed->tag.empty()) {
-                if (isNonBlockingLeaderSupervisionTag(base_id, failed->tag)) {
-                    proc->clearFailedRun();
-                    updateAgentStatus(base_id, leaderBaselineStatus(base_id));
-                    if (startsWith(failed->tag, "leader-note-")) {
-                        markSupervisorDirty("erasmus");
-                        markSupervisorDirty("fenrus");
-                    } else {
-                        markSupervisorDirty(base_id);
-                    }
-                    addChatLine(
-                        L"System",
-                        label +
-                            L" supervision turn was interrupted, but it was non-blocking. Team App will rerun leader supervision automatically if it is still needed.",
-                        kDimText);
-                    return;
-                }
-                const bool provider_capacity = team_app::looksLikeProviderCapacityFailure(failed->detail);
-                bool automatic_retry =
-                    !provider_capacity &&
-                    (!trimCopy(failed->detail).empty() ||
-                     failed->likely_transient ||
-                     !online_now ||
-                     looksLikeRecoverableCodexExecArgvBug(failed->detail));
-                PendingResume pending{
-                    .prompt = failed->prompt,
-                    .tag = failed->tag,
-                    .detail = failed->detail,
-                    .wait_for_network = !online_now,
-                    .automatic_retry = automatic_retry,
-                    .resume_attempts = 0,
-                    .queued_tick = now_tick,
-                    .next_retry_tick =
-                        (automatic_retry && online_now) ? (now_tick + automaticResumeRetryDelayMs(0)) : 0,
-                };
-                autoFailoverPendingResumeToCodex(base_id, pending, now_tick);
-                wf_->pending_agent_resumes[base_id] = pending;
-                proc->clearFailedRun();
-                std::wstring msg = label + L" paused after a CLI exec failure";
-                if (pending.automatic_retry && pending.wait_for_network) {
-                    msg += L". The app will retry automatically when network connectivity returns. Leaders will also see the pause during supervision, or you can type 'go on' in Chat or any terminal input.";
-                } else if (pending.automatic_retry) {
-                    msg += L". The app will retry automatically shortly. Leaders will also see the pause during supervision, or you can type 'go on' in Chat or any terminal input.";
-                } else {
-                    msg += L". Type 'go on' in Chat or any terminal input to retry this step, or let a leader redirect the work.";
-                }
-                updateAgentStatus(base_id, "paused");
-                markRelevantSupervisorsDirty(base_id);
-                addChatLine(L"System", msg, kErrorColor);
-            } else {
-                addChatLine(L"System", label + L" session failed.", kErrorColor);
-                updateAgentStatus(base_id, "error");
-            }
-        }
-        return;
-    }
-
-    if (proc->backend == SessionBackend::ConPty && isEranaId(base_id)) {
-        std::optional<FailedRun> failed = proc->failedRun();
-        if (failed && !trimCopy(failed->detail).empty()) {
-            std::string detail = tailExcerpt(trimCopy(failed->detail), 220);
-            addChatLine(L"Erana",
-                L"Gemini unavailable: " + toWide(detail),
-                kDimText,
-                true);
-            proc->clearFailedRun();
-        } else if (proc->status == AgentStatus::Error) {
-            addChatLine(L"Erana",
-                L"Gemini unavailable: the Gemini CLI session exited unexpectedly.",
-                kDimText,
-                true);
-        }
-        updateAgentStatus(base_id, "waiting");
-        return;
-    }
-
-    if (proc->backend == SessionBackend::LegacyPipe) {
-        auto tag_it = wf_->legacy_prompt_tags.find(proc->id);
-        if (tag_it != wf_->legacy_prompt_tags.end()) {
-            std::string legacy_proc_id = proc->id;
-            std::string tag = tag_it->second;
-            std::string agent_id_for_proc;
-            auto agent_it = wf_->legacy_prompt_agents.find(proc->id);
-            if (agent_it != wf_->legacy_prompt_agents.end()) {
-                agent_id_for_proc = agent_it->second;
-            }
-            std::string output;
-            {
-                std::lock_guard lock(proc->outputMutex);
-                output = proc->outputBuffer;
-            }
-
-            // Detect error exits: non-zero exit code and no valid tag markers.
-            bool has_tags = output.find("<<" + tag + ":BEGIN>>") != std::string::npos &&
-                            output.find("<<" + tag + ":END>>") != std::string::npos;
-            if (proc->status == AgentStatus::Error && !has_tags) {
-                std::wstring label = proc->label.empty()
-                    ? displayNameForAgentId(base_id) : proc->label;
-                std::string detail = tailExcerpt(trimCopy(output), 300);
-                addChatLine(L"System",
-                    label + L" legacy pipe process failed (exit " +
-                    std::to_wstring(proc->exitCode) + L")." +
-                    (detail.empty() ? L"" : L" Output: " + toWide(detail)),
-                    kErrorColor);
-
-                // Queue for retry via the same pending-resume mechanism as exec transport.
-                // Surfacing errors in Phase::Complete matters for user follow-ups that
-                // dispatch after the main run finished.
-                if (!agent_id_for_proc.empty()) {
-                    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
-                    PendingResume pending{
-                        .prompt = wf_->legacy_prompt_bodies[proc->id],
-                        .tag = tag,
-                        .detail = detail,
-                        .wait_for_network = !wf_->network_available,
-                        .automatic_retry = false,
-                        .resume_attempts = 0,
-                        .queued_tick = now_tick,
-                        .next_retry_tick = 0,
-                    };
-                    wf_->pending_agent_resumes[agent_id_for_proc] = pending;
-                    updateAgentStatus(agent_id_for_proc, "paused");
-                    markRelevantSupervisorsDirty(agent_id_for_proc);
-                }
-                wf_->legacy_prompt_tags.erase(legacy_proc_id);
-                wf_->legacy_prompt_agents.erase(legacy_proc_id);
-                wf_->legacy_prompt_bodies.erase(legacy_proc_id);
-                return;
-            }
-
-            std::string response = output;
-            if (auto tagged = extractTaggedText(output, tag)) {
-                response = *tagged;
-            }
-            handleCompletedPrompt(legacy_proc_id, CompletedPrompt{ tag, response });
-            wf_->legacy_prompt_tags.erase(legacy_proc_id);
-            wf_->legacy_prompt_agents.erase(legacy_proc_id);
-            wf_->legacy_prompt_bodies.erase(legacy_proc_id);
-            return;
-        }
-    }
-
-    if (proc->backend == SessionBackend::ConPty && proc->status == AgentStatus::Error) {
-        std::wstring label = proc->label.empty() ? displayNameForAgentId(base_id) : proc->label;
-        if (std::optional<FailedRun> failed = proc->failedRun();
-            failed && !failed->prompt.empty() && !failed->tag.empty()) {
-            if (isNonBlockingLeaderSupervisionTag(base_id, failed->tag)) {
-                proc->clearFailedRun();
-                updateAgentStatus(base_id, leaderBaselineStatus(base_id));
-                if (startsWith(failed->tag, "leader-note-")) {
-                    markSupervisorDirty("erasmus");
-                    markSupervisorDirty("fenrus");
-                } else {
-                    markSupervisorDirty(base_id);
-                }
-                addChatLine(
-                    L"System",
-                    label +
-                        L" supervision turn was interrupted, but it was non-blocking. Team App will rerun leader supervision automatically if it is still needed.",
-                    kDimText);
-                return;
-            }
-            if (!failed->detail.empty()) {
-                runtime_dispatch_failure_details_[base_id] = failed->detail;
-            }
-            preserveCodexPromptForRetry(base_id, label, failed->prompt, failed->tag);
-            proc->clearFailedRun();
-            markRelevantSupervisorsDirty(base_id);
-        } else {
-            addChatLine(L"System", label + L" terminal session exited unexpectedly.", kErrorColor);
-            updateAgentStatus(base_id, "error");
-        }
-    }
 }
 
 // в”Ђв”Ђ Self-rebuild: exit в†’ build в†’ relaunch в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ

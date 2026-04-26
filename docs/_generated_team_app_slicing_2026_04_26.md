@@ -18,7 +18,7 @@
 
 #### component_2 (score 21, loc 1153)
 
-- symbols (14): maxPlanReviewRounds, handleCompletedPrompt, hasPendingResume, markSupervisorDirty, markRelevantSupervisorsDirty, teamChatDirectiveTargetIds, superviseeIds, setPhase, spawnWorkers, updateAgentStatus, directChildAgentIds, leaderExecutionWorkerIds, ... +2
+- symbols (14): maxPlanReviewRounds, handleCompletedPrompt, updateAgentStatus, markRelevantSupervisorsDirty, setPhase, teamChatDirectiveTargetIds, superviseeIds, spawnWorkers, markSupervisorDirty, hasPendingResume, leaderExecutionWorkerIds, directChildAgentIds, ... +2
 - helper fan-in (8): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, looksLikeOperationalInProgressReply
 - internal cross-calls (8): analyzePlanStructure, buildSerialSharedFileNoProgressRetryPrompt, buildStructuralPlanRepairPrompt, buildVerifiedSharedFileContributionResultFromStructuredReply, exactOperationalResultNeedsRetry, hasActiveWorkerTurn, hasConcreteOperationalEvidence, looksLikeOperationalInProgressReply
 - external call names: 117
@@ -59,7 +59,7 @@
 ## src\team_app\app_window.cpp
 
 - language: `cpp`
-- symbols: 286 (141 methods, 145 helpers/functions)
+- symbols: 275 (137 methods, 138 helpers/functions)
 
 ### Ranked Candidates
 
@@ -81,21 +81,21 @@
 - Win32 call count: 0
 - blockers: none
 
-#### single_resumePendingAgentPrompts (score 37, loc 194)
+#### handle_* (score 39, loc 63)
 
-- symbols (1): resumePendingAgentPrompts
-- helper fan-in (2): displayNameForAgentId, staleFailoverCandidateAgentIds
-- internal cross-calls (6): codexStartupPauseDetail, displayNameForAgentId, ensureAgentSession, preserveCodexPromptForRetry, staleFailoverCandidateAgentIds, toWide
-- external call names: 25
+- symbols (2): handleCompletedPrompt, handleBuildFailedOnStartup
+- helper fan-in (0): none
+- internal cross-calls (2): noteWorkflowActivity, toWide
+- external call names: 20
 - Win32 call count: 0
-- blockers: none
+- blockers: hot-path method; verify behavior before extraction
 
-#### ensure_* (score 34, loc 124)
+#### ensure_* (score 37, loc 124)
 
 - symbols (4): ensureAgentSession, ensureCodexEnvironment, ensureCodexMcpServer, ensureProjectTrust
 - helper fan-in (4): isExecPreset, jsonStringValueOr, launchProfileNeedsFreshSession, usesInteractiveAgentSession
-- internal cross-calls (7): cliPresetLabel, isExecPreset, jsonStringValueOr, launchProfileNeedsFreshSession, resumePendingAgentPrompts, startProjectScan, usesInteractiveAgentSession
-- external call names: 21
+- internal cross-calls (6): cliPresetLabel, isExecPreset, jsonStringValueOr, launchProfileNeedsFreshSession, startProjectScan, usesInteractiveAgentSession
+- external call names: 22
 - Win32 call count: 0
 - blockers: none
 
@@ -162,24 +162,24 @@
 - Win32 call count: 0
 - blockers: none
 
-#### single_handleAgentTermination (score 25, loc 198)
+#### single_automationInvoke (score 23, loc 217)
 
-- symbols (1): handleAgentTermination
-- helper fan-in (6): applyNetworkProbeResult, displayNameForAgentId, extractTaggedText, isNonBlockingLeaderSupervisionTag, looksLikeRecoverableCodexExecArgvBug, startsWith
-- internal cross-calls (10): applyNetworkProbeResult, displayNameForAgentId, extractTaggedText, handleCompletedPrompt, isNonBlockingLeaderSupervisionTag, looksLikeRecoverableCodexExecArgvBug, preserveCodexPromptForRetry, probeNetworkAvailability, startsWith, toWide
-- external call names: 26
-- Win32 call count: 0
+- symbols (1): automationInvoke
+- helper fan-in (2): jsonStringField, parseAutomationInvokeAction
+- internal cross-calls (14): appendUiTraceTiming, automationSelectTreeAgent, closeInstanceForAutomation, interruptActiveAgentRun, jsonStringField, launchInstanceForAutomation, parseAutomationInvokeAction, recoverCompletedOperationalWorkersFromArtifacts, requestResumePendingAgentPrompts, restoreSessionForAutomation, scheduleRebuildAllInstances, scheduleSelfRebuild, submitFollowUpForAutomation, submitInitialPromptForAutomation
+- external call names: 19
+- Win32 call count: 1
 - blockers: none
 
 ### Largest Symbols
 
-- `AppWindow::buildLightweightSnapshotJson` (method) lines 7548-7914, loc 367
-- `AppWindow::applyConsoleSnapshot` (method) lines 5167-5494, loc 328
-- `AppWindow::buildWrapperShellSnapshot` (method) lines 6438-6749, loc 312
-- `AppWindow::automationInvoke` (method) lines 5908-6124, loc 217
-- `AppWindow::handleAgentTermination` (method) lines 4111-4308, loc 198
-- `AppWindow::resumePendingAgentPrompts` (method) lines 3461-3654, loc 194
-- `AppWindow::onGoClicked` (method) lines 4478-4667, loc 190
-- `launchHiddenTeamAppInstanceProcess` (helper) lines 1164-1318, loc 155
-- `AppWindow::restoreSessionForAutomation` (method) lines 8664-8807, loc 144
-- `AppWindow::launchInstanceForAutomation` (method) lines 8223-8345, loc 123
+- `AppWindow::buildLightweightSnapshotJson` (method) lines 6982-7348, loc 367
+- `AppWindow::applyConsoleSnapshot` (method) lines 4601-4928, loc 328
+- `AppWindow::buildWrapperShellSnapshot` (method) lines 5872-6183, loc 312
+- `AppWindow::automationInvoke` (method) lines 5342-5558, loc 217
+- `AppWindow::onGoClicked` (method) lines 3912-4101, loc 190
+- `launchHiddenTeamAppInstanceProcess` (helper) lines 1154-1308, loc 155
+- `AppWindow::restoreSessionForAutomation` (method) lines 8098-8241, loc 144
+- `AppWindow::launchInstanceForAutomation` (method) lines 7657-7779, loc 123
+- `AppWindow::recoverCompletedOperationalWorkersFromArtifacts` (method) lines 3319-3437, loc 119
+- `AppWindow::startConsoleInspectRequest` (method) lines 4243-4352, loc 110
