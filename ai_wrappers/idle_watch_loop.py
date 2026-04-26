@@ -92,6 +92,7 @@ _LOOP_OPTION_ARITY: dict[str, int] = {
     "--max-seconds": 1,
     "--plan-mode-prefix": 1,
     "--no-plan-mode-switch": 0,
+    "--initial-nudge": 0,
     "--help": 0,
     "-h": 0,
 }
@@ -1181,6 +1182,7 @@ def run_wrapper_loop(
         managed_terminal.update_session(str(session["session_id"]), state="waiting_for_codex")
     attach_args = [
         *normalized_loop_args,
+        "--initial-nudge",
         "--mode",
         "dab",
         "--hwnd",
@@ -1235,6 +1237,8 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
                         "Pass an empty string to disable.")
     p.add_argument("--no-plan-mode-switch", action="store_true",
                    help="Shortcut for --plan-mode-prefix ''.")
+    p.add_argument("--initial-nudge", action="store_true",
+                   help="Immediately send the nudge once an attached session is ready.")
     return p
 
 
@@ -1328,6 +1332,27 @@ def _resolve_window(window_regex: str, *, session_id: Optional[str] = None) -> i
     return int(hwnd)
 
 
+def maybe_send_initial_nudge(
+    observer: Callable[[], str],
+    injector: Callable[[str], None],
+    *,
+    nudge: str,
+    plan_mode_prefix: str = "",
+    menu_detector: Optional[Callable[[str], Optional[MenuDecision]]] = default_menu_detector,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    menu_type_gap: float = 0.5,
+) -> bool:
+    snapshot = observer()
+    if classify_terminal_state(snapshot, menu_detector) != "codex":
+        return False
+    if plan_mode_prefix:
+        injector(plan_mode_prefix)
+        if menu_type_gap:
+            sleep_fn(menu_type_gap)
+    injector(nudge)
+    return True
+
+
 def run_cli(argv: Sequence[str]) -> int:
     args = _build_arg_parser().parse_args(list(argv))
 
@@ -1351,13 +1376,22 @@ def run_cli(argv: Sequence[str]) -> int:
             return 3
 
     plan_prefix = "" if args.no_plan_mode_switch else args.plan_mode_prefix
+    menu_detector = None if args.no_menu_detect else default_menu_detector
+    if args.initial_nudge:
+        maybe_send_initial_nudge(
+            observer,
+            injector,
+            nudge=args.text,
+            plan_mode_prefix=plan_prefix,
+            menu_detector=menu_detector,
+        )
     loop = IdleWatchLoop(
         observer=observer,
         injector=injector,
         press_keys=press_keys,
         nudge=args.text,
         period=period,
-        menu_detector=None if args.no_menu_detect else default_menu_detector,
+        menu_detector=menu_detector,
         menu_timeout=args.menu_timeout,
         menu_poll_period=args.menu_poll_period,
         plan_mode_prefix=plan_prefix,

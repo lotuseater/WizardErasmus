@@ -40,6 +40,7 @@ from ai_wrappers.idle_watch_loop import (
     ensure_project_trust,
     loop_wants_direct_cli,
     menu_snapshot_signature,
+    maybe_send_initial_nudge,
     resolve_period,
     run_cli,
     run_wrapper_loop,
@@ -893,6 +894,15 @@ def test_split_loop_modifier_args_supports_resume_loop_form():
     assert child_args == ["resume"]
 
 
+def test_split_loop_modifier_args_supports_initial_nudge_flag():
+    present, loop_args, child_args = split_loop_modifier_args(
+        ["resume", "old-session-123", "loop", "--initial-nudge"]
+    )
+    assert present is True
+    assert loop_args == ["--initial-nudge"]
+    assert child_args == ["resume", "old-session-123"]
+
+
 def test_split_loop_modifier_args_supports_bare_loop():
     present, loop_args, child_args = split_loop_modifier_args(["loop"])
     assert present is True
@@ -1071,7 +1081,7 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
     assert isinstance(launched["creationflags"], int)
     assert captured["trust_paths"] == [str(Path.cwd())]
     assert captured["argv"] == [
-        "--period", "60", "--mode", "dab", "--hwnd", "4242", "--session-id", "sess-1",
+        "--period", "60", "--initial-nudge", "--mode", "dab", "--hwnd", "4242", "--session-id", "sess-1",
     ]
     assert captured["regex"].startswith("^")
     assert captured["bootstrap_called"] is True
@@ -1194,6 +1204,38 @@ def test_run_wrapper_loop_does_not_duplicate_user_permission_args(monkeypatch):
     assert rc == 0
     assert launched["cmd"][-1].count("--sandbox") == 1
     assert launched["cmd"][-1].count("-a") == 1
+
+
+def test_maybe_send_initial_nudge_sends_plan_prefix_then_nudge():
+    injections: list[str] = []
+    sleeps: list[float] = []
+
+    sent = maybe_send_initial_nudge(
+        lambda: "Codex session ready\nType your message\n› ",
+        injections.append,
+        nudge="go on",
+        plan_mode_prefix="/plan",
+        sleep_fn=sleeps.append,
+    )
+
+    assert sent is True
+    assert injections == ["/plan", "go on"]
+    assert sleeps == [0.5]
+
+
+def test_maybe_send_initial_nudge_refuses_question_screen():
+    injections: list[str] = []
+
+    sent = maybe_send_initial_nudge(
+        lambda: TRUST_PROJECT_SNAPSHOT,
+        injections.append,
+        nudge="go on",
+        plan_mode_prefix="/plan",
+        sleep_fn=lambda _seconds: None,
+    )
+
+    assert sent is False
+    assert injections == []
 
 
 def test_ensure_project_trust_appends_missing_project_section(tmp_path):
