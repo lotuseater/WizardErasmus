@@ -19,7 +19,7 @@ _CODEX_PLAN_MARKER = re.compile(
     re.IGNORECASE,
 )
 _CODEX_PLAN_MODE_MARKER = re.compile(
-    r"(?:^|\n)[^\w\n]{0,4}\s*(?:plan\s+mode|mode:\s*plan|currently\s+in\s+plan\s+mode)\b",
+    r"(?:plan\s+mode|mode:\s*plan|currently\s+in\s+plan\s+mode)\b",
     re.IGNORECASE,
 )
 _CODEX_NUMBERED_OPTION = re.compile(r"(?:^|\n)\s*[>›]?\s*\d+\.\s+\S", re.MULTILINE)

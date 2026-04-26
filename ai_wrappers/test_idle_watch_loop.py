@@ -29,7 +29,6 @@ from ai_wrappers.idle_watch_loop import (
     GENERIC_MENU_OVERRIDE,
     IdleWatchLoop,
     MenuDecision,
-    PLAN_FIRST_PASS_OVERRIDE,
     TEAM_APP_MAX_PERIOD,
     TEST_PERIODS,
     default_menu_detector,
@@ -546,7 +545,7 @@ def test_menu_does_not_trigger_nudge_before_timeout():
     assert loop.menu_first_seen is not None
 
 
-def test_first_plan_prompt_says_no_and_asks_for_improvement():
+def test_first_plan_prompt_says_yes_and_starts_work():
     loop, clock, injections = _make_loop(
         snapshots=[PLAN_PROMPT_SNAPSHOT] * 200,
         period=5.0,
@@ -555,15 +554,12 @@ def test_first_plan_prompt_says_no_and_asks_for_improvement():
     )
     loop.run(max_seconds=90.0)
     texts = [t for _, t in injections]
-    # First-pass plan: press {DOWN} (to "No"), press {ENTER}, type override.
-    assert texts[0] == "{DOWN}"
-    assert texts[1] == "{ENTER}"
-    assert texts[2] == PLAN_FIRST_PASS_OVERRIDE
-    assert loop.plan_menu_answer_count == 1
+    assert texts == ["{ENTER}"]
+    assert loop.plan_menu_answer_count == 0
     assert DEFAULT_NUDGE not in texts
 
 
-def test_second_plan_prompt_says_yes_without_override():
+def test_changed_plan_prompt_says_yes_without_override():
     snapshots = [PLAN_PROMPT_SNAPSHOT] * 14 + [PLAN_PROMPT_V2_SNAPSHOT] * 200
     loop, _, injections = _make_loop(
         snapshots=snapshots,
@@ -576,12 +572,11 @@ def test_second_plan_prompt_says_yes_without_override():
     # could fire on v2 remaining on screen.
     loop.run(max_seconds=90.0)
     texts = [t for _, t in injections]
-    assert texts[:3] == ["{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE]
-    assert texts[3:] == ["{ENTER}"]
+    assert texts == ["{ENTER}"]
     assert loop.plan_menu_answer_count == 0  # reset after accept
 
 
-def test_third_plan_question_starts_the_two_pass_flow_over():
+def test_third_plan_question_is_accepted_after_timeout():
     plan_v3 = PLAN_PROMPT_SNAPSHOT.replace("feature X", "feature Z — separate ask")
     snapshots = (
         [PLAN_PROMPT_SNAPSHOT] * 14
@@ -596,14 +591,8 @@ def test_third_plan_question_starts_the_two_pass_flow_over():
     )
     loop.run(max_seconds=230.0)
     texts = [t for _, t in injections]
-    # v1: {DOWN}{ENTER}+override, v2: {ENTER}, v3: {DOWN}{ENTER}+override.
-    assert texts[:3] == ["{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE]
-    assert "{ENTER}" in texts[3:]  # v2 accept
-    idx_v2_accept = texts.index("{ENTER}", 3)
-    assert texts[idx_v2_accept + 1 : idx_v2_accept + 4] == [
-        "{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE,
-    ]
-    assert loop.plan_menu_answer_count == 1  # mid-v3 first-pass
+    assert texts == ["{ENTER}", "{ENTER}", "{ENTER}"]
+    assert loop.plan_menu_answer_count == 0
 
 
 def test_menu_retries_if_menu_still_present_after_another_timeout():
@@ -615,8 +604,7 @@ def test_menu_retries_if_menu_still_present_after_another_timeout():
     )
     loop.run(max_seconds=125.0)
     texts = [t for _, t in injections]
-    assert texts[:3] == ["{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE]
-    assert texts[3] == "{ENTER}"  # retry = accept
+    assert texts == ["{ENTER}", "{ENTER}"]
     assert loop.menu_answer_count == 2
     assert loop.plan_menu_answer_count == 0
 
@@ -815,7 +803,7 @@ def test_bootstrap_permissions_session_uses_current_highlight_for_full_access():
 
 def test_press_keys_is_used_when_configured():
     """When a separate press_keys callable is provided, it receives
-    {DOWN}/{ENTER} and the injector only receives the override text."""
+    {ENTER} for menu navigation and the injector is not used."""
     clock = FakeClock()
     injections: list[str] = []
     presses: list[str] = []
@@ -832,8 +820,8 @@ def test_press_keys_is_used_when_configured():
         sleep_fn=clock.sleep,
     )
     loop.run(max_seconds=90.0)
-    assert presses == ["{DOWN}", "{ENTER}"]
-    assert injections == [PLAN_FIRST_PASS_OVERRIDE]
+    assert presses == ["{ENTER}"]
+    assert injections == []
 
 
 def test_menu_detector_disabled_falls_back_to_plain_nudge():

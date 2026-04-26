@@ -505,19 +505,10 @@ class IdleWatchLoop:
     def _apply_menu_decision(self, decision: MenuDecision, snapshot: Optional[str] = None) -> None:
         current_snapshot = snapshot or (self.baseline or "")
         if decision.kind == "plan":
-            if self.plan_menu_answer_count == 0:
-                down_presses = 1            # move from "Yes" to "No"
-                override = PLAN_FIRST_PASS_OVERRIDE
-                self.plan_menu_answer_count = 1
-                # Remember what we declined so a *different* revised plan
-                # can be accepted immediately, while a redelivery of the
-                # same snapshot triggers another decline after timeout.
-                self._declined_plan_snapshot = self._menu_snapshot
-            else:
-                down_presses = 0            # "Yes" is already highlighted
-                override = None
-                self.plan_menu_answer_count = 0
-                self._declined_plan_snapshot = None
+            down_presses = 0            # "Yes" is already highlighted
+            override = None
+            self.plan_menu_answer_count = 0
+            self._declined_plan_snapshot = None
             navigation = ["{DOWN}"] * down_presses
         else:
             override = decision.override_text
