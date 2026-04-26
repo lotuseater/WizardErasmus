@@ -260,6 +260,14 @@ def test_build_resume_loop_command_uses_wrapper_default_period():
     assert command == ["codex", "resume", "019d-test", "loop"]
 
 
+def test_build_resume_loop_command_can_allow_focus_fallback():
+    candidate = session_handoff.SessionCandidate(provider="codex", score=1, session_id="019d-test", cwd=r"C:\Repo")
+
+    command = session_handoff.build_resume_command(candidate, loop=True, allow_focus_fallback=True)
+
+    assert command == ["codex", "resume", "019d-test", "loop", "--allow-focus-fallback"]
+
+
 def test_build_resume_loop_command_rejects_managed_sidecar_without_resume_target():
     candidate = session_handoff.SessionCandidate(
         provider="codex",
@@ -440,6 +448,27 @@ def test_cli_resume_loop_dry_run_omits_period_by_default(tmp_path, monkeypatch, 
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "dry_run"
     assert payload["command"] == ["codex", "resume", "aaa", "loop"]
+
+
+def test_cli_resume_loop_dry_run_passes_focus_fallback(tmp_path, monkeypatch, capsys):
+    codex_home = tmp_path / ".codex"
+    _write_codex_session(codex_home, session_id="aaa", cwd=r"C:\Repo", user="Task A")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    rc = session_handoff.main([
+        "resume-loop",
+        "--session-id",
+        "aaa",
+        "--first",
+        "--dry-run",
+        "--allow-focus-fallback",
+        "--json",
+    ])
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "dry_run"
+    assert payload["command"] == ["codex", "resume", "aaa", "loop", "--allow-focus-fallback"]
 
 
 def test_cli_resume_loop_dry_run_managed_sidecar_uses_real_resume_target(tmp_path, monkeypatch, capsys):

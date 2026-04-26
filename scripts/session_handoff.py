@@ -673,6 +673,7 @@ def build_resume_command(
     loop: bool,
     period: float | None = None,
     max_seconds: float = 0.0,
+    allow_focus_fallback: bool = False,
 ) -> list[str]:
     provider = candidate.provider.casefold()
     if provider not in {"codex", "terminal", ""}:
@@ -690,6 +691,8 @@ def build_resume_command(
     command = ["codex", "resume", target]
     if loop:
         command.append("loop")
+        if allow_focus_fallback:
+            command.append("--allow-focus-fallback")
         if period is not None:
             command.extend(["--period", _format_number(period)])
         if max_seconds:
@@ -714,9 +717,16 @@ def launch_resume(
     dry_run: bool,
     visible_terminal: bool = False,
     terminal_window: str = DEFAULT_VISIBLE_TERMINAL_WINDOW,
+    allow_focus_fallback: bool = False,
 ) -> dict[str, Any]:
     try:
-        command = build_resume_command(candidate, loop=loop, period=period, max_seconds=max_seconds)
+        command = build_resume_command(
+            candidate,
+            loop=loop,
+            period=period,
+            max_seconds=max_seconds,
+            allow_focus_fallback=allow_focus_fallback,
+        )
     except ValueError as exc:
         return {"status": "error", "msg": str(exc), "candidate": asdict(candidate)}
     cwd = candidate.cwd or os.getcwd()
@@ -883,12 +893,14 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--dry-run", action="store_true")
             p.add_argument("--period", type=float, default=None, help="Loop period seconds; omit to use the wrapper default")
             p.add_argument("--max-seconds", type=float, default=0.0)
+            p.add_argument("--allow-focus-fallback", action="store_true", help="Pass the loop wrapper's guarded focus fallback for visible terminals")
             p.add_argument("--visible-terminal", action="store_true", help="Open the resumed session in a visible Windows Terminal window")
             p.add_argument("--terminal-window", default=DEFAULT_VISIBLE_TERMINAL_WINDOW, help="Windows Terminal window name for visible loop tabs")
         if name in {"close-original", "handoff"}:
             p.add_argument("--close-original", action="store_true")
             p.add_argument("--confirm-close-original", action="store_true")
             p.add_argument("--force-kill-original", action="store_true")
+        if name == "close-original":
             p.add_argument("--allow-focus-fallback", action="store_true")
         if name in {"monitor", "handoff"}:
             p.add_argument("--monitor-seconds", type=float, default=0.0)
@@ -946,6 +958,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=args.dry_run,
             visible_terminal=args.visible_terminal,
             terminal_window=args.terminal_window,
+            allow_focus_fallback=args.allow_focus_fallback,
         )
         payload["candidate"] = asdict(candidate)
         _print(payload, json_mode=args.json)
@@ -975,6 +988,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=args.dry_run,
             visible_terminal=args.visible_terminal,
             terminal_window=args.terminal_window,
+            allow_focus_fallback=args.allow_focus_fallback,
         )
         payload["steps"].append({"resume_loop": launch})
         if args.monitor_seconds:

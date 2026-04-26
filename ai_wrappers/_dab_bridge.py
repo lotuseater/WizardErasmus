@@ -168,15 +168,19 @@ def _inject_text_with_fallback(
     console_pid: int | None = None,
     allow_focus_fallback: bool = True,
 ) -> str:
-    before = observer() if observer is not None else None
     for pid in _candidate_console_pids(console_pid):
-        dab_console_text(pid, text)
+        text_result = dab_console_text(pid, text)
+        if not _console_write_ok(text_result):
+            continue
         time.sleep(0.1)
-        dab_console_text(pid, "\r")
+        carriage_result = dab_console_text(pid, "\r")
+        if not _console_write_ok(carriage_result):
+            continue
         time.sleep(0.05)
-        dab_console_keys(pid, "{ENTER}")
-        if _background_change_verified(observer, before, attempts=10, delay=0.5):
+        enter_result = dab_console_keys(pid, "{ENTER}")
+        if _console_write_ok(enter_result):
             return "console_success"
+    before = observer() if observer is not None else None
     dab_post_text(hwnd, text)
     time.sleep(0.1)
     dab_post_keys(hwnd, "{ENTER}")
@@ -198,11 +202,11 @@ def _press_keys_with_fallback(
     console_pid: int | None = None,
     allow_focus_fallback: bool = True,
 ) -> str:
-    before = observer() if observer is not None else None
     for pid in _candidate_console_pids(console_pid):
-        dab_console_keys(pid, keys)
-        if _background_change_verified(observer, before, attempts=10, delay=0.5):
+        key_result = dab_console_keys(pid, keys)
+        if _console_write_ok(key_result):
             return "console_success"
+    before = observer() if observer is not None else None
     dab_post_keys(hwnd, keys)
     if _background_change_verified(observer, before):
         return "background_success"
@@ -228,6 +232,18 @@ def _background_change_verified(
         if after != before:
             return True
     return False
+
+
+def _console_write_ok(result: Dict) -> bool:
+    if result.get("status") != "ok":
+        return False
+    written = result.get("written")
+    if written is None:
+        return True
+    try:
+        return int(written) > 0
+    except (TypeError, ValueError):
+        return True
 
 
 def _direct_child_processes(pid: int) -> list[dict]:
