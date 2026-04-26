@@ -255,6 +255,20 @@ void TeamWorkflowController::finishWorkerSubplanReview(const std::string& worker
             rebuildInspectionState();
             return;
         }
+        // TEAM_APP_MEMO.md F8: "4-th version of plan is accepted automatically."
+        // Fenrus still wanted revisions but we are at the configured round
+        // limit, so we fall through into the approval flow below. Surface the
+        // override so it is visible in chat and the run log instead of silent.
+        if (delegate_) {
+            delegate_->onChatLine(ChatLineRole::Dim, "System",
+                "Worker subplan for " + worker_id + " auto-accepted after " +
+                std::to_string(kMaxReviewRounds) +
+                " review rounds (memo policy: 4th version is accepted automatically).");
+            delegate_->onRunLogEvent(
+                "worker_plan_auto_accepted",
+                worker_id +
+                " round=" + std::to_string(it->second.review_round + 1));
+        }
     }
 
     if (!it->second.fenrus_review_complete) {

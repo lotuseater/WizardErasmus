@@ -1606,26 +1606,37 @@ void TeamWorkflowController::handleCompletedPrompt(
                                 wants_revision ? "needs_rework" : "approved",
                                 tailExcerpt(response, 1200));
         if (wants_revision) {
-            const bool revision_prompt_active =
-                delegate_->agentHasTagActiveOrQueued("erasmus", "erasmus-adjust") ||
-                delegate_->agentHasActiveOrPendingTurn("erasmus");
             if (s_.review_round >= maxPlanReviewRounds()) {
-                delegate_->onChatLine(ChatLineRole::Error, "System",
-                    "Fenrus still requested revisions after " +
+                // TEAM_APP_MEMO.md F5: "4-th version of plan is accepted
+                // automatically." After the configured number of revise
+                // rounds we force-accept the latest plan and move into
+                // execution instead of cycling back to planning.
+                delegate_->onChatLine(ChatLineRole::Dim, "System",
+                    "Plan auto-accepted after " +
                     std::to_string(maxPlanReviewRounds()) +
-                    " plan review rounds. Team App is keeping the run in planning and queuing another Erasmus revision instead of forcing execution.");
-                delegate_->onStateAuditIssue(
-                    "Plan Review Limit Rejected",
-                    revision_prompt_active
-                        ? "Fenrus still requested revisions after the configured plan review limit, but an existing Erasmus revision was already queued or active. Team App kept the run in planning without duplicating the prompt."
-                        : "Fenrus still requested revisions after the configured plan review limit. Team App kept the run in planning and queued another Erasmus revision instead of forcing execution.");
+                    " review rounds (memo policy: 4th version is accepted automatically).");
+                delegate_->onRunLogEvent(
+                    "plan_auto_accepted",
+                    "round=" + std::to_string(s_.review_round + 1) +
+                    " mode=" + (s_.run_mode == TeamRunMode::Simple ? "simple" : "full"));
+                if (!s_.workers_launched) {
+                    if (s_.run_mode == TeamRunMode::Simple) {
+                        launchSimpleExecution();
+                    } else {
+                        spawnWorkers(s_.erasmus_plan);
+                    }
+                }
+            } else {
+                const bool revision_prompt_active =
+                    delegate_->agentHasTagActiveOrQueued("erasmus", "erasmus-adjust") ||
+                    delegate_->agentHasActiveOrPendingTurn("erasmus");
+                setPhase(Phase::Planning, "plan_rejected");
+                ++s_.review_round;
+                if (!revision_prompt_active) {
+                    routePromptToAgent("erasmus", buildPlanRevisionPrompt(s_), false, "erasmus-adjust");
+                }
+                updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
             }
-            setPhase(Phase::Planning, "plan_rejected");
-            ++s_.review_round;
-            if (!revision_prompt_active) {
-                routePromptToAgent("erasmus", buildPlanRevisionPrompt(s_), false, "erasmus-adjust");
-            }
-            updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
         } else if (!s_.workers_launched) {
             if (s_.run_mode == TeamRunMode::Simple) {
                 launchSimpleExecution();
