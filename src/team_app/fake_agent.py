@@ -143,6 +143,23 @@ def build_response(prompt: str, state: dict) -> str:
     # Priority 2: Check for specific roles at the START of the prompt
     if starts.startswith("you are fenrus"):
         if "review" in lower or "team plan" in lower or "synthesis" in lower:
+            # WIZARD_FAKE_FENRUS_PLAN_REVISES exercises the F5 "auto-accept on
+            # round 4" path: Fenrus returns DECISION: REVISE for the first N
+            # plan reviews and DECISION: EXECUTE thereafter. With N>=3 the
+            # controller's auto-accept fall-through must fire on round 4.
+            try:
+                revise_target = int(
+                    os.environ.get("WIZARD_FAKE_FENRUS_PLAN_REVISES", "0"))
+            except ValueError:
+                revise_target = 0
+            already = int(state.get("fenrus_plan_review_count", 0))
+            is_plan_review = (
+                "decision: execute" in lower and "decision: revise" in lower)
+            if revise_target > 0 and is_plan_review and already < revise_target:
+                state["fenrus_plan_review_count"] = already + 1
+                save_state(state)
+                return ("Fenrus review: the plan still needs more concrete "
+                        "verification steps. DECISION: REVISE")
             return "Fenrus review: the plan is concrete and executable. DECISION: EXECUTE"
         return "Fenrus online and monitoring the workflow."
 
