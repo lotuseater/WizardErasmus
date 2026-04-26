@@ -93,7 +93,11 @@ def test_classify_route_commit_message_is_safe_cheap():
 
 def test_loop_argv_dispatches_to_wrapper_loop(monkeypatch):
     """Claude wrapper-copy must intercept the 'loop' modifier and dispatch to
-    idle_watch_loop with command_name='claude' — symmetric to the Codex copy."""
+    idle_watch_loop with command_name='claude' — symmetric to the Codex copy.
+
+    The Claude wrapper-copy also injects --no-bootstrap by default because
+    the Codex-shaped permissions bootstrap (/permissions + 'Full' selection)
+    does not match Claude's UX."""
     mod = _load_copy()
     captured: dict = {}
 
@@ -106,9 +110,36 @@ def test_loop_argv_dispatches_to_wrapper_loop(monkeypatch):
     monkeypatch.setattr(mod, "_run_wrapper_loop", fake_run_loop)
     rc = mod.main(["loop", "--mode", "dummy", "--max-ticks", "1"])
     assert rc == 0
-    assert captured["loop_args"] == ["--mode", "dummy", "--max-ticks", "1"]
+    assert "--no-bootstrap" in captured["loop_args"], (
+        "Claude wrapper-copy must inject --no-bootstrap by default to skip "
+        "the Codex-shaped permissions bootstrap"
+    )
+    # User-supplied flags survive alongside the injected default
+    assert "--mode" in captured["loop_args"] and "dummy" in captured["loop_args"]
     assert captured["child_args"] == []
     assert captured["command_name"] == "claude"
+
+
+def test_loop_argv_with_explicit_with_bootstrap_opts_back_in(monkeypatch):
+    """User can override the Claude default and request the Codex-shaped
+    bootstrap by passing --with-bootstrap. This is for parity testing or
+    for users who run Claude without --dangerously-skip-permissions."""
+    mod = _load_copy()
+    captured: dict = {}
+
+    def fake_run_loop(loop_args, *, child_args, env=None, command_name=None, **_kw):
+        captured["loop_args"] = list(loop_args)
+        return 0
+
+    monkeypatch.setattr(mod, "_run_wrapper_loop", fake_run_loop)
+    rc = mod.main(["loop", "--with-bootstrap", "--mode", "dummy"])
+    assert rc == 0
+    assert "--no-bootstrap" not in captured["loop_args"], (
+        "--with-bootstrap must opt out of the Claude default --no-bootstrap"
+    )
+    assert "--with-bootstrap" not in captured["loop_args"], (
+        "--with-bootstrap is consumed by the wrapper, must not leak into idle_watch_loop"
+    )
 
 
 def test_resume_loop_normalizes_child_and_loop_args(monkeypatch):
@@ -123,7 +154,10 @@ def test_resume_loop_normalizes_child_and_loop_args(monkeypatch):
     monkeypatch.setattr(mod, "_run_wrapper_loop", fake_run_loop)
     rc = mod.main(["resume", "loop", "--period", "60"])
     assert rc == 0
-    assert captured["loop_args"] == ["--period", "60"]
+    # Claude wrapper-copy injects --no-bootstrap by default; user-supplied
+    # flags survive alongside it
+    assert "--period" in captured["loop_args"] and "60" in captured["loop_args"]
+    assert "--no-bootstrap" in captured["loop_args"]
     assert captured["child_args"] == ["resume"]
 
 

@@ -33,6 +33,25 @@ from skill_route_hints import build_skill_hint, load_latest_skill_hint, save_ski
 CLAUDE_LAUNCH_COMMAND = "claude"
 
 
+def _ensure_claude_loop_defaults(loop_args: list[str]) -> list[str]:
+    """Inject Claude-flavoured loop defaults when the user did not override them.
+
+    The Codex idle-watch bootstrap injects `/permissions` and selects 'Full' —
+    that is Codex-shaped UX and does not match Claude's permissions menu.
+    Claude is typically launched with `--dangerously-skip-permissions` or
+    has permissions configured externally, so we skip the bootstrap by
+    default. Users who explicitly want the Codex-shaped bootstrap (e.g.
+    for parity testing) can pass `--with-bootstrap` to opt back in.
+    """
+    out = list(loop_args)
+    if "--with-bootstrap" in out:
+        out.remove("--with-bootstrap")
+        return out
+    if "--no-bootstrap" not in out:
+        out.append("--no-bootstrap")
+    return out
+
+
 SAFE_CHEAP_PATTERNS = (
     re.compile(r"\bcommit(?:\s+message)?\b", re.IGNORECASE),
     re.compile(r"\b(?:summari[sz]e|condense|classify|extract|rank|rewrite|draft)\b", re.IGNORECASE),
@@ -544,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        loop_args = _ensure_claude_loop_defaults(loop_args)
         return _run_wrapper_loop(
             loop_args,
             child_args=child_args,

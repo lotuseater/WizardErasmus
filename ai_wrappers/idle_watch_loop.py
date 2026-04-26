@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from ai_wrappers import managed_terminal
-from ai_wrappers.terminal_semantics import classify_codex_terminal_state
+from ai_wrappers.terminal_semantics import classify_codex_terminal_state, current_prompt_region
 
 DEFAULT_PERIOD: float = 300.0  # 5 minutes — production default.
 # Kept as a tuple for documentation (these are the manual-matrix test
@@ -40,6 +40,7 @@ DEFAULT_NUDGE: str = "go on"
 DEFAULT_MENU_TIMEOUT: float = 60.0
 DEFAULT_PLAN_MODE_STUCK_TIMEOUT: float = 60.0
 DEFAULT_PLAN_MODE_EXIT_KEYS: str = "{ESC}"
+DEFAULT_PROMPT_IDLE_TIMEOUT: float = 60.0
 # How often we re-check the terminal while a menu detector is active.
 # Decoupled from ``period`` so the menu answer still fires close to the
 # 60 s mark even when the silence-nudge period is 5 min. 15 s is a
@@ -94,6 +95,9 @@ _LOOP_OPTION_ARITY: dict[str, int] = {
     "--no-plan-mode-switch": 0,
     "--initial-nudge": 0,
     "--allow-focus-fallback": 0,
+    "--no-bootstrap": 0,
+    "--with-bootstrap": 0,
+    "--prompt-idle-timeout": 1,
     "--help": 0,
     "-h": 0,
 }
@@ -381,6 +385,7 @@ class IdleWatchLoop:
     plan_mode_prefix: str = DEFAULT_PLAN_MODE_PREFIX
     plan_mode_stuck_timeout: float = DEFAULT_PLAN_MODE_STUCK_TIMEOUT
     plan_mode_exit_keys: str = DEFAULT_PLAN_MODE_EXIT_KEYS
+    prompt_idle_timeout: float = DEFAULT_PROMPT_IDLE_TIMEOUT
     baseline: Optional[str] = None
     nudge_count: int = 0
     menu_answer_count: int = 0
@@ -531,6 +536,22 @@ class IdleWatchLoop:
             return min(self.period, self.menu_poll_period)
         return self.period
 
+    def _looks_like_idle_prompt(self, snapshot: str) -> bool:
+        text = current_prompt_region(snapshot)
+        if not re.search(r"(?:^|\n)\s*›\s+\S", text):
+            return False
+        if re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", text, re.IGNORECASE):
+            return False
+        return True
+
+    def _inject_nudge(self) -> None:
+        if self.plan_mode_prefix:
+            self.injector(self.plan_mode_prefix)
+            if self.menu_type_gap:
+                self.sleep_fn(self.menu_type_gap)
+        self.injector(self.nudge)
+        self.nudge_count += 1
+
     def tick(self) -> str:
         """Run one sleep→observe→decide cycle and return the event kind."""
         if self.baseline is None:
@@ -594,19 +615,25 @@ class IdleWatchLoop:
             self._record("menu_waiting")
             return "menu_waiting"
 
-        # No menu. Nudge only when silence has lasted at least `period`.
+        # No menu. An unchanged ready prompt is a stronger idle signal than
+        # generic silence, so do not wait the full production period before
+        # continuing a resumed session that has returned to input.
         if self.silence_start is None:
             self.silence_start = self.clock()
-        if (self.clock() - self.silence_start) < self.period:
+        silence_duration = self.clock() - self.silence_start
+        idle_prompt_timeout = min(self.period, max(0.0, self.prompt_idle_timeout))
+        if self._looks_like_idle_prompt(current) and silence_duration >= idle_prompt_timeout:
+            self._inject_nudge()
+            self.baseline = self.observer()
+            self._refresh_menu_tracking(self.baseline)
+            self.silence_start = self.clock()
+            self._record("prompt_idle_injected")
+            return "prompt_idle_injected"
+        if silence_duration < self.period:
             self._record("silent_wait")
             return "silent_wait"
 
-        if self.plan_mode_prefix:
-            self.injector(self.plan_mode_prefix)
-            if self.menu_type_gap:
-                self.sleep_fn(self.menu_type_gap)
-        self.injector(self.nudge)
-        self.nudge_count += 1
+        self._inject_nudge()
         # Refresh the baseline so our own typing does not register as new
         # output on the next tick.
         self.baseline = self.observer()
@@ -1245,13 +1272,19 @@ def run_wrapper_loop(
         child_args=normalized_child_args,
     )
     allow_focus_fallback = _loop_has_flag(normalized_loop_args, "--allow-focus-fallback")
+    skip_bootstrap = _loop_has_flag(normalized_loop_args, "--no-bootstrap")
     bootstrap_observer, bootstrap_injector, bootstrap_press_keys = _build_dab_triple(
         None,
         hwnd,
         session_id=str(session["session_id"]),
         allow_focus_fallback=allow_focus_fallback,
     )
-    if wait_for_codex_session_ready(
+    if skip_bootstrap:
+        managed_terminal.update_session(
+            str(session["session_id"]),
+            state="agent_ready_no_bootstrap",
+        )
+    elif wait_for_codex_session_ready(
         bootstrap_observer,
         clock=clock,
         sleep_fn=sleep_fn,
@@ -1334,6 +1367,15 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
                         "the loop is background-only and never steals focus or "
                         "activates the target tab. Pass this flag only if you "
                         "know the wrapper has no other way to reach the agent.")
+    p.add_argument("--prompt-idle-timeout", type=float, default=DEFAULT_PROMPT_IDLE_TIMEOUT,
+                   help=f"Seconds an unchanged ready prompt may sit before a fast nudge "
+                        f"(default {int(DEFAULT_PROMPT_IDLE_TIMEOUT)}).")
+    p.add_argument("--no-bootstrap", action="store_true",
+                   help="Skip the Codex-flavoured permissions bootstrap "
+                        "(/permissions + 'Full' selection). Use when the agent "
+                        "is Claude (or any non-Codex CLI) launched with "
+                        "permissions already configured externally — e.g. "
+                        "Claude with --dangerously-skip-permissions.")
     return p
 
 
@@ -1491,6 +1533,7 @@ def run_cli(argv: Sequence[str]) -> int:
         menu_timeout=args.menu_timeout,
         menu_poll_period=args.menu_poll_period,
         plan_mode_prefix=plan_prefix,
+        prompt_idle_timeout=args.prompt_idle_timeout,
     )
     loop.run(max_ticks=args.max_ticks, max_seconds=args.max_seconds)
     return 0

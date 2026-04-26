@@ -24,6 +24,7 @@ from ai_wrappers.idle_watch_loop import (
     DEFAULT_PLAN_MODE_STUCK_TIMEOUT,
     DEFAULT_PERMISSIONS_BOOTSTRAP,
     DEFAULT_PERIOD,
+    DEFAULT_PROMPT_IDLE_TIMEOUT,
     GENERIC_MENU_OVERRIDE,
     IdleWatchLoop,
     MenuDecision,
@@ -196,6 +197,7 @@ def _make_loop(
     menu_detector=None,
     menu_timeout: float = DEFAULT_MENU_TIMEOUT,
     menu_type_gap: float = 0.0,
+    prompt_idle_timeout: float = DEFAULT_PROMPT_IDLE_TIMEOUT,
 ):
     clock = FakeClock()
     injections: list[tuple[float, str]] = []
@@ -213,6 +215,7 @@ def _make_loop(
         menu_timeout=menu_timeout,
         menu_type_gap=menu_type_gap,
         plan_mode_prefix=plan_mode_prefix,
+        prompt_idle_timeout=prompt_idle_timeout,
         clock=clock.monotonic,
         sleep_fn=clock.sleep,
     )
@@ -224,6 +227,7 @@ def _make_loop(
 def test_default_period_and_nudge_match_spec():
     assert DEFAULT_PERIOD == 300.0
     assert DEFAULT_NUDGE == "go on"
+    assert DEFAULT_PROMPT_IDLE_TIMEOUT == 60.0
     assert DEFAULT_PLAN_MODE_STUCK_TIMEOUT == 60.0
     assert DEFAULT_PLAN_MODE_EXIT_KEYS == "{ESC}"
 
@@ -255,6 +259,43 @@ def test_period_can_be_the_production_default():
     loop, clock, _ = _make_loop(snapshots=["SILENT"] * 10, period=DEFAULT_PERIOD)
     loop.run(max_ticks=2)
     assert clock.sleep_calls == [300.0, 300.0]
+
+
+def test_ready_prompt_uses_fast_idle_timeout_with_production_period():
+    prompt = """\
+Completed verification.
+
+› Find and fix a bug in @filename
+
+  gpt-5.5 default · ~\\Documents\\GitHub\\Wizard_Erasmus
+"""
+    loop, clock, injections = _make_loop(
+        snapshots=[prompt] * 20,
+        period=DEFAULT_PERIOD,
+        menu_detector=default_menu_detector,
+        prompt_idle_timeout=60.0,
+    )
+
+    loop.run(max_ticks=4)
+
+    assert clock.now == 60.0
+    assert loop.last_event == "prompt_idle_injected"
+    assert [text for _, text in injections] == [DEFAULT_NUDGE]
+
+
+def test_non_prompt_silence_still_uses_full_period():
+    loop, clock, injections = _make_loop(
+        snapshots=["background output with no prompt"] * 20,
+        period=DEFAULT_PERIOD,
+        menu_detector=default_menu_detector,
+        prompt_idle_timeout=60.0,
+    )
+
+    loop.run(max_ticks=4)
+
+    assert clock.now == 60.0
+    assert loop.last_event == "silent_wait"
+    assert injections == []
 
 
 # ── reset when observer changes ────────────────────────────────────────
@@ -1096,6 +1137,57 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
     )
     assert created_sessions[0]["provider"] == "codex"
     assert ("sess-1", {"hwnd": 4242, "window_title": created_sessions[0]["window_title"], "state": "attached"}) in captured["session_updates"]
+
+
+def test_run_wrapper_loop_skips_bootstrap_when_no_bootstrap_flag_present(monkeypatch):
+    """When loop_args contains --no-bootstrap (e.g. claude_cli_wrapper_copy
+    injects it for Claude), bootstrap_loop_session must NOT be called and the
+    managed-terminal state should be 'agent_ready_no_bootstrap'."""
+    captured: dict = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            captured["cmd"] = list(cmd)
+
+    def fake_run_cli(argv):
+        captured["argv"] = list(argv)
+        return 0
+
+    def fake_bootstrap(*args, **kwargs):
+        raise AssertionError("bootstrap_loop_session must NOT run when --no-bootstrap is passed")
+
+    def fake_wait_ready(*args, **kwargs):
+        raise AssertionError("wait_for_codex_session_ready must NOT run when --no-bootstrap is passed")
+
+    monkeypatch.setattr(iwl, "run_cli", fake_run_cli)
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", fake_bootstrap)
+    monkeypatch.setattr(iwl, "wait_for_codex_session_ready", fake_wait_ready)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(iwl.managed_terminal, "create_session",
+                        lambda **kw: {"session_id": "sess-nb", "window_title": kw["window_title"], "provider": kw["provider"]})
+
+    state_updates: list = []
+
+    def fake_update_session(session_id, **updates):
+        state_updates.append((session_id, dict(updates)))
+        return {"session_id": session_id, **updates}
+
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", fake_update_session)
+    monkeypatch.setattr(iwl, "_build_dab_triple",
+                        lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
+
+    rc = run_wrapper_loop(
+        ["--period", "60", "--no-bootstrap"],
+        child_args=[],
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 1234},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+    assert rc == 0
+    assert any(updates.get("state") == "agent_ready_no_bootstrap" for _sid, updates in state_updates)
+    assert "--no-bootstrap" in captured["argv"]
 
 
 def test_run_wrapper_loop_propagates_explicit_focus_fallback_optin(monkeypatch):
