@@ -43,7 +43,7 @@ TEST_PERIODS: Tuple[float, ...] = (2.0, 5.0, 10.0, 30.0)
 DEFAULT_NUDGE: str = "go on"
 DEFAULT_MENU_TIMEOUT: float = 60.0
 DEFAULT_PLAN_MODE_STUCK_TIMEOUT: float = 60.0
-DEFAULT_PLAN_MODE_EXIT_KEYS: str = "{ESC}"
+DEFAULT_PLAN_MODE_EXIT_KEYS: str = "shift+{TAB}"
 DEFAULT_PROMPT_IDLE_TIMEOUT: float = 60.0
 # How often we re-check the terminal while a menu detector is active.
 # Decoupled from ``period`` so the menu answer still fires close to the

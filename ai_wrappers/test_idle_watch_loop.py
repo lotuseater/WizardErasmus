@@ -232,7 +232,7 @@ def test_default_period_and_nudge_match_spec():
     assert DEFAULT_PROMPT_CLEAR_KEYS == ""
     assert DEFAULT_PROMPT_IDLE_TIMEOUT == 60.0
     assert DEFAULT_PLAN_MODE_STUCK_TIMEOUT == 60.0
-    assert DEFAULT_PLAN_MODE_EXIT_KEYS == "{ESC}"
+    assert DEFAULT_PLAN_MODE_EXIT_KEYS == "shift+{TAB}"
 
 
 def test_test_periods_match_manual_matrix_values():
@@ -846,7 +846,7 @@ def test_plan_mode_waits_for_stuck_timeout_before_recovery():
     assert loop.last_event == "plan_mode_wait"
 
 
-def test_stuck_plan_mode_sends_escape_then_go_on():
+def test_stuck_plan_mode_cycles_to_default_mode_then_go_on():
     loop, _, injections = _make_loop(
         snapshots=[PLAN_MODE_SNAPSHOT] * 50,
         period=300.0,
@@ -854,7 +854,7 @@ def test_stuck_plan_mode_sends_escape_then_go_on():
         menu_timeout=60.0,
     )
     loop.run(max_ticks=5)
-    assert [text for _, text in injections] == ["{ESC}", DEFAULT_NUDGE]
+    assert [text for _, text in injections] == ["shift+{TAB}", DEFAULT_NUDGE]
     assert loop.nudge_count == 1
     assert loop.last_event == "plan_mode_recovered"
 

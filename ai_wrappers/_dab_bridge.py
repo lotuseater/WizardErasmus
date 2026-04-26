@@ -188,6 +188,7 @@ def _inject_text_with_fallback(
     observer: Optional[Callable[[], str]] = None,
     console_pid: int | None = None,
     allow_focus_fallback: bool = False,
+    allow_window_message_fallback: bool = True,
 ) -> str:
     for pid in _candidate_console_pids(console_pid):
         text_result = dab_console_text(pid, text)
@@ -201,6 +202,8 @@ def _inject_text_with_fallback(
         enter_result = dab_console_keys(pid, "{ENTER}")
         if _console_write_ok(enter_result):
             return "console_success"
+    if not allow_window_message_fallback:
+        return "background_failed_no_focus"
     before = observer() if observer is not None else None
     dab_post_text(hwnd, text)
     time.sleep(0.1)
@@ -217,11 +220,14 @@ def _press_keys_with_fallback(
     observer: Optional[Callable[[], str]] = None,
     console_pid: int | None = None,
     allow_focus_fallback: bool = False,
+    allow_window_message_fallback: bool = True,
 ) -> str:
     for pid in _candidate_console_pids(console_pid):
         key_result = dab_console_keys(pid, keys)
         if _console_write_ok(key_result):
             return "console_success"
+    if not allow_window_message_fallback:
+        return "background_failed_no_focus"
     before = observer() if observer is not None else None
     dab_post_keys(hwnd, keys)
     if _background_change_verified(observer, before):
@@ -345,6 +351,7 @@ def build_dab_injector(
             observer=observer,
             console_pid=console_pid or None,
             allow_focus_fallback=allow_focus_fallback,
+            allow_window_message_fallback=not bool(session_id),
         )
         if session_id:
             managed_terminal.update_session(
@@ -374,6 +381,7 @@ def build_dab_press_keys(
             observer=observer,
             console_pid=console_pid or None,
             allow_focus_fallback=allow_focus_fallback,
+            allow_window_message_fallback=not bool(session_id),
         )
         if session_id:
             managed_terminal.update_session(
@@ -470,6 +478,7 @@ def terminal_write_input(
         text,
         observer=observer,
         console_pid=int(session.get("process_pid") or 0) or None,
+        allow_window_message_fallback=False,
     )
     managed_terminal.update_session(
         str(session["session_id"]),
@@ -505,6 +514,7 @@ def terminal_send_keys(
         keys,
         observer=observer,
         console_pid=int(session.get("process_pid") or 0) or None,
+        allow_window_message_fallback=False,
     )
     managed_terminal.update_session(
         str(session["session_id"]),
