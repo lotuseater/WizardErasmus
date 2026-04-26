@@ -635,6 +635,7 @@ def terminal_session_discover(args):
        "period": {"type": "number", "description": "Loop period seconds"},
        "max_seconds": {"type": "number", "description": "Optional loop max seconds"},
        "dry_run": {"type": "boolean", "description": "Build command but do not launch"},
+       "visible_terminal": {"type": "boolean", "description": "Open replacement in a visible Windows Terminal window"},
        "close_original": {"type": "boolean", "description": "Close original after handoff"},
        "confirm_close_original": {"type": "boolean", "description": "Required to actually close original"},
        "allow_focus_fallback": {"type": "boolean", "description": "Allow focus-stealing close fallback"},
@@ -651,6 +652,8 @@ def terminal_session_handoff(args):
         cli.extend(["--period", str(args["period"])])
     if args.get("max_seconds"):
         cli.extend(["--max-seconds", str(args["max_seconds"])])
+    if args.get("visible_terminal"):
+        cli.append("--visible-terminal")
     if args.get("close_original"):
         cli.append("--close-original")
     if args.get("confirm_close_original"):
@@ -698,6 +701,41 @@ def terminal_session_close_original(args):
         cli.append("--allow-focus-fallback")
     if args.get("force_kill_original"):
         cli.append("--force-kill-original")
+    return run_session_handoff(*cli, timeout=60)
+
+
+@tool("terminal_session_snapshot",
+      "List terminal windows with optional text previews and managed loop sidecar identity.",
+      {"hwnd": {"type": "array", "items": {"type": "number"}},
+       "include_text": {"type": "boolean", "description": "Include DAB text preview for each terminal"}},
+      [])
+def terminal_session_snapshot(args):
+    cli = ["snapshot"]
+    for hwnd in args.get("hwnd") or []:
+        cli.extend(["--hwnd", str(hwnd)])
+    if args.get("include_text"):
+        cli.append("--include-text")
+    return run_session_handoff(*cli, timeout=90)
+
+
+@tool("terminal_session_close_tab",
+      "Close a specific terminal tab only after matching required visible text and refusing managed loop replacements.",
+      {"hwnd": {"type": "number"},
+       "require_text": {"type": "array", "items": {"type": "string"}},
+       "forbid_text": {"type": "array", "items": {"type": "string"}},
+       "dry_run": {"type": "boolean"},
+       "confirm_close_tab": {"type": "boolean"}},
+      ["hwnd"])
+def terminal_session_close_tab(args):
+    cli = ["close-tab", "--hwnd", str(args["hwnd"])]
+    for text in args.get("require_text") or []:
+        cli.extend(["--require-text", str(text)])
+    for text in args.get("forbid_text") or []:
+        cli.extend(["--forbid-text", str(text)])
+    if args.get("dry_run"):
+        cli.append("--dry-run")
+    if args.get("confirm_close_tab"):
+        cli.append("--confirm-close-tab")
     return run_session_handoff(*cli, timeout=60)
 
 

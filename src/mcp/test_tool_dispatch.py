@@ -94,6 +94,8 @@ class TestTerminalSessionHandoff:
         assert "terminal_session_handoff" in names
         assert "terminal_session_monitor" in names
         assert "terminal_session_close_original" in names
+        assert "terminal_session_snapshot" in names
+        assert "terminal_session_close_tab" in names
 
     @patch("wizard_mcp_server.subprocess.run")
     def test_discover_invokes_shared_script(self, mock_run):
@@ -136,6 +138,32 @@ class TestTerminalSessionHandoff:
         assert "019d-test" in command
         assert "--dry-run" in command
         assert "--first" in command
+
+    @patch("wizard_mcp_server.subprocess.run")
+    def test_snapshot_invokes_shared_script(self, mock_run):
+        mock_run.return_value = mock_text_json_result({"status": "ok", "windows": []})
+
+        result = mcp.terminal_session_snapshot({"hwnd": [123], "include_text": True})
+
+        assert result["status"] == "ok"
+        command = mock_run.call_args.args[0]
+        assert command[2:] == ["snapshot", "--hwnd", "123", "--include-text", "--json"]
+
+    @patch("wizard_mcp_server.subprocess.run")
+    def test_close_tab_requires_explicit_confirmation(self, mock_run):
+        mock_run.return_value = mock_text_json_result({"status": "dry_run"})
+
+        result = mcp.terminal_session_close_tab({
+            "hwnd": 123,
+            "require_text": ["old transcript"],
+            "dry_run": True,
+        })
+
+        assert result["status"] == "dry_run"
+        command = mock_run.call_args.args[0]
+        assert "--require-text" in command
+        assert "old transcript" in command
+        assert "--confirm-close-tab" not in command
 
 
 # ═══════════════════════════════════════════════════════════════════════

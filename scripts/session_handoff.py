@@ -240,6 +240,19 @@ def _discover_codex_history(codex_home: Path | None = None) -> list[SessionCandi
     return candidates
 
 
+def _discover_codex_session_id(session_id: str, codex_home: Path | None = None) -> list[SessionCandidate]:
+    if not session_id:
+        return []
+    candidates: list[SessionCandidate] = []
+    for path in _iter_codex_session_files(codex_home):
+        if session_id not in path.stem:
+            continue
+        parsed = _parse_codex_session(path)
+        if parsed and parsed.session_id == session_id:
+            candidates.append(parsed)
+    return candidates
+
+
 def _iter_claude_session_files(claude_home: Path | None = None) -> Iterable[Path]:
     root = claude_home or _claude_home()
     projects = root / "projects"
@@ -294,6 +307,19 @@ def _discover_claude_history(claude_home: Path | None = None) -> list[SessionCan
     for path in _iter_claude_session_files(claude_home):
         parsed = _parse_claude_session(path)
         if parsed:
+            candidates.append(parsed)
+    return candidates
+
+
+def _discover_claude_session_id(session_id: str, claude_home: Path | None = None) -> list[SessionCandidate]:
+    if not session_id:
+        return []
+    candidates: list[SessionCandidate] = []
+    for path in _iter_claude_session_files(claude_home):
+        if path.stem != session_id and session_id not in path.stem:
+            continue
+        parsed = _parse_claude_session(path)
+        if parsed and parsed.session_id == session_id:
             candidates.append(parsed)
     return candidates
 
@@ -354,6 +380,134 @@ def _run_json_command(args: Sequence[str], *, timeout: float = 10.0) -> dict[str
     return data
 
 
+def _window_text(hwnd: int, *, timeout: float = 10.0) -> str:
+    dab = REPO_ROOT / "src" / "automation" / "python" / "dab.py"
+    result = _run_json_command([sys.executable, str(dab), "tree", str(hwnd)], timeout=timeout)
+    if result.get("status") == "error":
+        return ""
+
+    parts: list[str] = []
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        name = str(node.get("name") or "")
+        if name:
+            parts.append(name)
+        for child in node.get("children") or []:
+            walk(child)
+
+    walk(result.get("tree"))
+    return "\n".join(parts)
+
+
+def _window_exists(hwnd: int) -> bool:
+    dab = REPO_ROOT / "src" / "automation" / "python" / "dab.py"
+    result = _run_json_command([sys.executable, str(dab), "get_window_rect", str(hwnd)], timeout=5)
+    return result.get("status") == "ok"
+
+
+def _managed_by_hwnd() -> dict[int, dict[str, Any]]:
+    rows: dict[int, dict[str, Any]] = {}
+    for item in _discover_managed():
+        if item.hwnd is not None:
+            rows[int(item.hwnd)] = asdict(item)
+    return rows
+
+
+def terminal_snapshot(*, hwnds: Sequence[int] = (), include_text: bool = False) -> dict[str, Any]:
+    result = _run_json_command([sys.executable, str(REPO_ROOT / "src" / "automation" / "python" / "dab.py"), "list_windows"], timeout=10)
+    managed = _managed_by_hwnd()
+    rows: list[dict[str, Any]] = []
+    wanted = {int(hwnd) for hwnd in hwnds}
+    for window in result.get("windows") or []:
+        if not isinstance(window, dict) or not window.get("hwnd"):
+            continue
+        hwnd = int(window["hwnd"])
+        if wanted and hwnd not in wanted:
+            continue
+        title = str(window.get("title") or "")
+        if not wanted and not re.search(r"(codex|claude|wizard|slavatask|serial_to_google_doc|powershell)", title, re.I):
+            continue
+        row = {
+            "hwnd": hwnd,
+            "title": title,
+            "rect": window.get("rect"),
+            "managed_session": managed.get(hwnd),
+            "is_managed_loop": hwnd in managed,
+        }
+        if include_text:
+            text = _window_text(hwnd)
+            row["text_preview"] = _shorten(text, 2000)
+        rows.append(row)
+    return {"status": "ok", "windows": rows}
+
+
+def guarded_close_tab(
+    *,
+    hwnd: int,
+    require_text: Sequence[str],
+    forbid_text: Sequence[str] = (),
+    dry_run: bool = False,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    if not confirm:
+        return {"status": "refused", "msg": "pass --confirm-close-tab after reviewing the preview"}
+    managed = _managed_by_hwnd()
+    text = _window_text(hwnd)
+    missing = [item for item in require_text if item and item.casefold() not in text.casefold()]
+    forbidden = [item for item in forbid_text if item and item.casefold() in text.casefold()]
+    payload = {
+        "status": "dry_run" if dry_run else "ok",
+        "hwnd": hwnd,
+        "is_managed_loop": hwnd in managed,
+        "managed_session": managed.get(hwnd),
+        "text_preview": _shorten(text, 2000),
+        "missing_required_text": missing,
+        "matched_forbidden_text": forbidden,
+    }
+    if hwnd in managed:
+        payload["status"] = "refused"
+        payload["msg"] = "refusing to close a managed loop replacement"
+        return payload
+    if missing:
+        payload["status"] = "refused"
+        payload["msg"] = "required text was not found in target tab"
+        return payload
+    if forbidden:
+        payload["status"] = "refused"
+        payload["msg"] = "forbidden text was found in target tab"
+        return payload
+    if dry_run:
+        return payload
+
+    dab = REPO_ROOT / "src" / "automation" / "python" / "dab.py"
+    before_text = text
+    focus = _run_json_command([sys.executable, str(dab), "focus", str(hwnd)], timeout=10)
+    if focus.get("status") != "ok":
+        payload["status"] = "error"
+        payload["msg"] = "focus failed"
+        payload["focus"] = focus
+        return payload
+    closed = _run_json_command([sys.executable, str(dab), "send_keys", str(hwnd), "^+w"], timeout=10)
+    time.sleep(1.0)
+    after_text = _window_text(hwnd) if _window_exists(hwnd) else ""
+    required_still_visible = [item for item in require_text if item and item.casefold() in after_text.casefold()]
+    payload["close_result"] = closed
+    payload["exists_after"] = _window_exists(hwnd)
+    payload["required_text_still_visible"] = required_still_visible
+    payload["text_changed"] = before_text != after_text
+    if closed.get("status") != "ok":
+        payload["status"] = "error"
+        payload["msg"] = "tab close shortcut failed; do not fall back to terminal window close or coordinate clicks"
+    elif required_still_visible:
+        payload["status"] = "error"
+        payload["msg"] = "target text is still visible after tab close; do not fall back to terminal window close or coordinate clicks"
+    else:
+        payload["status"] = "ok"
+    return payload
+
+
 def _discover_windows() -> list[SessionCandidate]:
     dab = REPO_ROOT / "src" / "automation" / "python" / "dab.py"
     result = _run_json_command([sys.executable, str(dab), "list_windows"], timeout=10)
@@ -381,6 +535,26 @@ def discover_all(*, include_windows: bool = True) -> list[SessionCandidate]:
     if include_windows:
         rows.extend(_discover_windows())
     return rows
+
+
+def discover_for_selectors(args: argparse.Namespace) -> list[SessionCandidate]:
+    """Choose the cheapest discovery strategy that can satisfy the selectors."""
+    if (
+        args.session_id
+        and not args.managed_session_id
+        and not args.match_text
+        and args.hwnd is None
+        and args.process_pid is None
+    ):
+        provider = _norm(args.provider)
+        rows: list[SessionCandidate] = []
+        if provider in {"", "codex", "terminal"}:
+            rows.extend(_discover_codex_session_id(args.session_id))
+        if provider in {"", "claude"}:
+            rows.extend(_discover_claude_session_id(args.session_id))
+        if rows:
+            return rows
+    return discover_all(include_windows=not args.no_windows)
 
 
 def score_candidates(
@@ -474,7 +648,17 @@ def score_candidates(
     return out
 
 
-def build_resume_command(candidate: SessionCandidate, *, loop: bool, period: float = 60.0, max_seconds: float = 0.0) -> list[str]:
+def _format_number(value: float) -> str:
+    return str(int(value) if float(value).is_integer() else value)
+
+
+def build_resume_command(
+    candidate: SessionCandidate,
+    *,
+    loop: bool,
+    period: float | None = None,
+    max_seconds: float = 0.0,
+) -> list[str]:
     provider = candidate.provider.casefold()
     if provider not in {"codex", "terminal", ""}:
         if provider == "claude":
@@ -490,21 +674,48 @@ def build_resume_command(candidate: SessionCandidate, *, loop: bool, period: flo
         raise ValueError("Candidate has no resume session id")
     command = ["codex", "resume", target]
     if loop:
-        command.extend(["loop", "--period", str(int(period) if float(period).is_integer() else period)])
+        command.append("loop")
+        if period is not None:
+            command.extend(["--period", _format_number(period)])
         if max_seconds:
-            command.extend(["--max-seconds", str(int(max_seconds) if float(max_seconds).is_integer() else max_seconds)])
+            command.extend(["--max-seconds", _format_number(max_seconds)])
     return command
 
 
-def launch_resume(candidate: SessionCandidate, *, loop: bool, period: float, max_seconds: float, dry_run: bool) -> dict[str, Any]:
+def _windows_terminal_command(command: Sequence[str], cwd: str) -> list[str]:
+    command_text = subprocess.list2cmdline(list(command))
+    return ["wt.exe", "-w", "new", "new-tab", "-d", cwd, "powershell.exe", "-NoExit", "-Command", command_text]
+
+
+def launch_resume(
+    candidate: SessionCandidate,
+    *,
+    loop: bool,
+    period: float | None,
+    max_seconds: float,
+    dry_run: bool,
+    visible_terminal: bool = False,
+) -> dict[str, Any]:
     command = build_resume_command(candidate, loop=loop, period=period, max_seconds=max_seconds)
-    result = {"status": "dry_run" if dry_run else "launched", "command": command, "cwd": candidate.cwd or os.getcwd()}
+    cwd = candidate.cwd or os.getcwd()
+    launch_command = _windows_terminal_command(command, cwd) if visible_terminal and os.name == "nt" else command
+    result = {
+        "status": "dry_run" if dry_run else "launched",
+        "command": command,
+        "launch_command": launch_command,
+        "cwd": cwd,
+        "visible_terminal": visible_terminal,
+    }
     if dry_run:
         return result
-    kwargs: dict[str, Any] = {"cwd": candidate.cwd or None}
+    kwargs: dict[str, Any] = {"cwd": cwd or None}
+    if visible_terminal and os.name == "nt":
+        proc = subprocess.Popen(launch_command, **kwargs)
+        result["pid"] = proc.pid
+        return result
     if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
         kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-    proc = subprocess.Popen(command, **kwargs)
+    proc = subprocess.Popen(launch_command, **kwargs)
     result["pid"] = proc.pid
     return result
 
@@ -573,7 +784,7 @@ def _candidate_dicts(candidates: Sequence[SessionCandidate], *, limit: int = 20)
 
 def _select_one(args: argparse.Namespace) -> SessionCandidate:
     candidates = score_candidates(
-        discover_all(include_windows=not args.no_windows),
+        discover_for_selectors(args),
         provider=args.provider,
         session_id=args.session_id,
         managed_session_id=args.managed_session_id,
@@ -602,6 +813,8 @@ def _print(payload: dict[str, Any], *, json_mode: bool) -> None:
         print(f"- score={item.get('score')} provider={item.get('provider')} id={item.get('session_id') or item.get('managed_session_id')} cwd={item.get('cwd')} title={item.get('title')}")
     if "command" in payload:
         print("command:", " ".join(str(part) for part in payload["command"]))
+    if "launch_command" in payload:
+        print("launch:", " ".join(str(part) for part in payload["launch_command"]))
 
 
 def _add_selectors(parser: argparse.ArgumentParser) -> None:
@@ -630,14 +843,24 @@ def _excluded_current_session(args: argparse.Namespace) -> set[str]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Find, resume, loop, monitor, and close Codex/Claude terminal sessions.")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("discover", "inspect", "resume", "resume-loop", "close-original", "monitor", "handoff"):
+    for name in ("discover", "inspect", "resume", "resume-loop", "close-original", "monitor", "handoff", "snapshot", "close-tab"):
         p = sub.add_parser(name)
-        _add_selectors(p)
+        if name != "snapshot":
+            _add_selectors(p)
         p.add_argument("--json", action="store_true")
+        if name == "snapshot":
+            p.add_argument("--hwnd", type=int, action="append", default=[])
+            p.add_argument("--include-text", action="store_true")
+        if name == "close-tab":
+            p.add_argument("--require-text", action="append", default=[])
+            p.add_argument("--forbid-text", action="append", default=[])
+            p.add_argument("--dry-run", action="store_true")
+            p.add_argument("--confirm-close-tab", action="store_true")
         if name in {"resume", "resume-loop", "handoff"}:
             p.add_argument("--dry-run", action="store_true")
-            p.add_argument("--period", type=float, default=60.0)
+            p.add_argument("--period", type=float, default=None, help="Loop period seconds; omit to use the wrapper default")
             p.add_argument("--max-seconds", type=float, default=0.0)
+            p.add_argument("--visible-terminal", action="store_true", help="Open the resumed session in a visible Windows Terminal window")
         if name in {"close-original", "handoff"}:
             p.add_argument("--close-original", action="store_true")
             p.add_argument("--confirm-close-original", action="store_true")
@@ -651,9 +874,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "snapshot":
+        _print(terminal_snapshot(hwnds=args.hwnd, include_text=args.include_text), json_mode=args.json)
+        return 0
+    if args.command == "close-tab":
+        if args.hwnd is None:
+            raise SystemExit("--hwnd is required for close-tab")
+        payload = guarded_close_tab(
+            hwnd=args.hwnd,
+            require_text=args.require_text,
+            forbid_text=args.forbid_text,
+            dry_run=args.dry_run,
+            confirm=args.confirm_close_tab,
+        )
+        _print(payload, json_mode=args.json)
+        return 0 if payload.get("status") in {"ok", "dry_run"} else 2
     if args.command == "discover":
         candidates = score_candidates(
-            discover_all(include_windows=not args.no_windows),
+            discover_for_selectors(args),
             provider=args.provider,
             session_id=args.session_id,
             managed_session_id=args.managed_session_id,
@@ -682,6 +920,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             period=args.period,
             max_seconds=args.max_seconds,
             dry_run=args.dry_run,
+            visible_terminal=args.visible_terminal,
         )
         payload["candidate"] = asdict(candidate)
         _print(payload, json_mode=args.json)
@@ -703,7 +942,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if payload.get("status") == "ok" else 2
     if args.command == "handoff":
         payload: dict[str, Any] = {"status": "ok", "candidate": asdict(candidate), "steps": []}
-        launch = launch_resume(candidate, loop=True, period=args.period, max_seconds=args.max_seconds, dry_run=args.dry_run)
+        launch = launch_resume(
+            candidate,
+            loop=True,
+            period=args.period,
+            max_seconds=args.max_seconds,
+            dry_run=args.dry_run,
+            visible_terminal=args.visible_terminal,
+        )
         payload["steps"].append({"resume_loop": launch})
         if args.monitor_seconds:
             payload["steps"].append({"monitor": monitor(candidate, seconds=args.monitor_seconds, interval=args.monitor_interval)})

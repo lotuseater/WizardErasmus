@@ -222,6 +222,41 @@ def test_build_resume_loop_command():
     assert command == ["codex", "resume", "019d-test", "loop", "--period", "60", "--max-seconds", "3600"]
 
 
+def test_build_resume_loop_command_uses_wrapper_default_period():
+    candidate = session_handoff.SessionCandidate(provider="codex", score=1, session_id="019d-test", cwd=r"C:\Repo")
+
+    command = session_handoff.build_resume_command(candidate, loop=True)
+
+    assert command == ["codex", "resume", "019d-test", "loop"]
+
+
+def test_windows_terminal_launch_command_preserves_argv_boundaries():
+    command = session_handoff._windows_terminal_command(
+        ["codex", "resume", "019d-test", "loop"],
+        r"C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus",
+    )
+
+    assert command[:6] == ["wt.exe", "-w", "new", "new-tab", "-d", r"C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus"]
+    assert command[6:] == ["powershell.exe", "-NoExit", "-Command", "codex resume 019d-test loop"]
+
+
+def test_exact_session_id_uses_fast_discovery(monkeypatch):
+    args = session_handoff.build_parser().parse_args(["resume-loop", "--session-id", "aaa", "--dry-run", "--first"])
+    expected = [session_handoff.SessionCandidate(provider="codex", score=0, session_id="aaa", cwd=r"C:\Repo")]
+
+    monkeypatch.setattr(session_handoff, "_discover_codex_session_id", lambda session_id: expected)
+    monkeypatch.setattr(session_handoff, "_discover_claude_session_id", lambda session_id: [])
+    monkeypatch.setattr(
+        session_handoff,
+        "discover_all",
+        lambda include_windows=True: pytest.fail("broad discovery should not run for exact session id"),
+    )
+
+    rows = session_handoff.discover_for_selectors(args)
+
+    assert rows == expected
+
+
 def test_close_original_refuses_without_confirmation():
     candidate = session_handoff.SessionCandidate(provider="codex", score=1, session_id="x", hwnd=123)
 
@@ -229,6 +264,74 @@ def test_close_original_refuses_without_confirmation():
 
     assert result["status"] == "refused"
     assert "--confirm-close-original" in result["msg"]
+
+
+def test_guarded_close_tab_refuses_managed_loop(monkeypatch):
+    monkeypatch.setattr(session_handoff, "_managed_by_hwnd", lambda: {123: {"session_id": "loop-1"}})
+    monkeypatch.setattr(session_handoff, "_window_text", lambda hwnd: "target text")
+
+    result = session_handoff.guarded_close_tab(
+        hwnd=123,
+        require_text=["target text"],
+        confirm=True,
+    )
+
+    assert result["status"] == "refused"
+    assert "managed loop" in result["msg"]
+
+
+def test_guarded_close_tab_dry_run_requires_text(monkeypatch):
+    monkeypatch.setattr(session_handoff, "_managed_by_hwnd", lambda: {})
+    monkeypatch.setattr(session_handoff, "_window_text", lambda hwnd: "old Wizard transcript")
+
+    result = session_handoff.guarded_close_tab(
+        hwnd=123,
+        require_text=["missing"],
+        dry_run=True,
+        confirm=True,
+    )
+
+    assert result["status"] == "refused"
+    assert result["missing_required_text"] == ["missing"]
+
+
+def test_guarded_close_tab_dry_run_allows_exact_unmanaged_match(monkeypatch):
+    monkeypatch.setattr(session_handoff, "_managed_by_hwnd", lambda: {})
+    monkeypatch.setattr(session_handoff, "_window_text", lambda hwnd: "old Wizard transcript")
+
+    result = session_handoff.guarded_close_tab(
+        hwnd=123,
+        require_text=["Wizard transcript"],
+        dry_run=True,
+        confirm=True,
+    )
+
+    assert result["status"] == "dry_run"
+    assert result["missing_required_text"] == []
+
+
+def test_guarded_close_tab_errors_when_required_text_remains(monkeypatch):
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(session_handoff, "_managed_by_hwnd", lambda: {})
+    monkeypatch.setattr(session_handoff, "_window_text", lambda hwnd: "old Wizard transcript")
+    monkeypatch.setattr(session_handoff, "_window_exists", lambda hwnd: True)
+
+    def fake_run(args, *, timeout=10.0):
+        calls.append(tuple(args))
+        return {"status": "ok"}
+
+    monkeypatch.setattr(session_handoff, "_run_json_command", fake_run)
+
+    result = session_handoff.guarded_close_tab(
+        hwnd=123,
+        require_text=["Wizard transcript"],
+        confirm=True,
+    )
+
+    assert result["status"] == "error"
+    assert result["required_text_still_visible"] == ["Wizard transcript"]
+    assert "do not fall back" in result["msg"]
+    assert any("send_keys" in call for call in calls)
 
 
 def test_cli_discover_json_without_windows(tmp_path, monkeypatch, capsys):
@@ -272,3 +375,16 @@ def test_cli_resume_loop_dry_run_selects_first(tmp_path, monkeypatch, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "dry_run"
     assert payload["command"] == ["codex", "resume", "aaa", "loop", "--period", "30"]
+
+
+def test_cli_resume_loop_dry_run_omits_period_by_default(tmp_path, monkeypatch, capsys):
+    codex_home = tmp_path / ".codex"
+    _write_codex_session(codex_home, session_id="aaa", cwd=r"C:\Repo", user="Task A")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    rc = session_handoff.main(["resume-loop", "--session-id", "aaa", "--first", "--dry-run", "--json"])
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "dry_run"
+    assert payload["command"] == ["codex", "resume", "aaa", "loop"]

@@ -4,6 +4,7 @@ from ai_wrappers.terminal_semantics import (
     classify_claude_terminal_state,
     classify_codex_terminal_state,
     classify_managed_terminal_state,
+    current_prompt_region,
 )
 
 
@@ -33,3 +34,18 @@ def test_classify_claude_terminal_state_variants():
 def test_classify_managed_terminal_state_dispatches_by_provider():
     assert classify_managed_terminal_state("claude", "Claude Opus ready") == "claude_ready"
     assert classify_managed_terminal_state("codex", "Codex session ready") == "codex_ready"
+
+
+def test_codex_state_ignores_stale_permission_menu_in_scrollback():
+    stale = "Enable full access?\n› 1. Yes\n  2. No\n" + "\n".join(f"old line {i}" for i in range(80))
+
+    assert classify_codex_terminal_state(stale + "\n› Improve documentation in @filename") == "codex_ready"
+
+
+def test_current_prompt_region_keeps_tail_only():
+    text = "\n".join(f"line {i}" for i in range(60))
+
+    region = current_prompt_region(text, max_lines=5)
+
+    assert "line 54" not in region
+    assert "line 55" in region

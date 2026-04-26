@@ -51,8 +51,21 @@ _CLAUDE_READY_MARKER = re.compile(
 _CLAUDE_PLAIN_POWERSHELL = _CODEX_PLAIN_POWERSHELL
 
 
+def current_prompt_region(snapshot: str, *, max_lines: int = 45) -> str:
+    """Return the visible tail region most likely to contain the active prompt.
+
+    DAB/UIA terminal text can include a large scrollback buffer. Classifying the
+    whole buffer makes old permission menus look current, so semantic state must
+    be based on the active tail.
+    """
+    lines = (snapshot or "").splitlines()
+    if len(lines) <= max_lines:
+        return snapshot or ""
+    return "\n".join(lines[-max_lines:])
+
+
 def classify_codex_terminal_state(snapshot: str) -> str:
-    text = (snapshot or "").strip()
+    text = current_prompt_region(snapshot).strip()
     if not text:
         return "no_codex"
     if _CODEX_SANDBOX_MARKER.search(text):
@@ -75,7 +88,7 @@ def classify_codex_terminal_state(snapshot: str) -> str:
 
 
 def classify_claude_terminal_state(snapshot: str) -> str:
-    text = (snapshot or "").strip()
+    text = current_prompt_region(snapshot).strip()
     if not text:
         return "no_claude"
     if _CLAUDE_TRUST_MARKER.search(text):
