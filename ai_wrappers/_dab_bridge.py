@@ -269,18 +269,26 @@ def _candidate_console_pids(root_pid: int | None) -> list[int]:
     root = int(root_pid)
     candidates: list[int] = [root]
     seen = {root}
-    for child in _direct_child_processes(root):
-        try:
-            child_pid = int(child.get("ProcessId") or 0)
-        except (TypeError, ValueError):
-            continue
-        if not child_pid or child_pid in seen:
-            continue
-        name = str(child.get("Name") or "").lower()
-        command_line = str(child.get("CommandLine") or "").lower()
-        if name == "cmd.exe" and ("codex" in command_line or "claude" in command_line):
+    queue = [root]
+    while queue:
+        parent = queue.pop(0)
+        for child in _direct_child_processes(parent):
+            try:
+                child_pid = int(child.get("ProcessId") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not child_pid or child_pid in seen:
+                continue
             seen.add(child_pid)
-            candidates.append(child_pid)
+            queue.append(child_pid)
+            name = str(child.get("Name") or "").lower()
+            command_line = str(child.get("CommandLine") or "").lower()
+            if name in {"cmd.exe", "pwsh.exe", "powershell.exe"} and (
+                "codex" in command_line
+                or "claude" in command_line
+                or "wizard_managed_terminal_session_id" in command_line
+            ):
+                candidates.append(child_pid)
     return candidates
 
 

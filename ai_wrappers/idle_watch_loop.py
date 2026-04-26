@@ -1069,10 +1069,13 @@ def _launch_pwsh_for_loop(
     popen_kwargs = {"env": env}
     if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-    proc = launcher(
-        ["pwsh", "-NoLogo", "-NoExit", "-Command", launch_script],
-        **popen_kwargs,
-    )
+    command = ["pwsh", "-NoLogo", "-NoExit", "-Command", launch_script]
+    if os.name == "nt":
+        conhost = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "system32" / "conhost.exe"
+        if conhost.is_file():
+            command = [str(conhost), *command]
+            popen_kwargs.pop("creationflags", None)
+    proc = launcher(command, **popen_kwargs)
     updated = managed_terminal.update_session(
         str(session["session_id"]),
         process_pid=int(getattr(proc, "pid", 0) or 0),
