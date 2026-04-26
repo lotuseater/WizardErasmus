@@ -24,6 +24,7 @@ from ai_wrappers.idle_watch_loop import (
     DEFAULT_PLAN_MODE_STUCK_TIMEOUT,
     DEFAULT_PERMISSIONS_BOOTSTRAP,
     DEFAULT_PERIOD,
+    DEFAULT_PROMPT_CLEAR_KEYS,
     DEFAULT_PROMPT_IDLE_TIMEOUT,
     GENERIC_MENU_OVERRIDE,
     IdleWatchLoop,
@@ -197,6 +198,7 @@ def _make_loop(
     menu_detector=None,
     menu_timeout: float = DEFAULT_MENU_TIMEOUT,
     menu_type_gap: float = 0.0,
+    prompt_clear_keys: str = "",
     prompt_idle_timeout: float = DEFAULT_PROMPT_IDLE_TIMEOUT,
 ):
     clock = FakeClock()
@@ -215,6 +217,7 @@ def _make_loop(
         menu_timeout=menu_timeout,
         menu_type_gap=menu_type_gap,
         plan_mode_prefix=plan_mode_prefix,
+        prompt_clear_keys=prompt_clear_keys,
         prompt_idle_timeout=prompt_idle_timeout,
         clock=clock.monotonic,
         sleep_fn=clock.sleep,
@@ -227,6 +230,7 @@ def _make_loop(
 def test_default_period_and_nudge_match_spec():
     assert DEFAULT_PERIOD == 300.0
     assert DEFAULT_NUDGE == "go on"
+    assert DEFAULT_PROMPT_CLEAR_KEYS == "ctrl+u"
     assert DEFAULT_PROMPT_IDLE_TIMEOUT == 60.0
     assert DEFAULT_PLAN_MODE_STUCK_TIMEOUT == 60.0
     assert DEFAULT_PLAN_MODE_EXIT_KEYS == "{ESC}"
@@ -380,6 +384,27 @@ def test_plan_mode_prefix_is_typed_before_each_nudge():
     texts = [t for _, t in injections]
     assert texts == ["/plan", DEFAULT_NUDGE, "/plan", DEFAULT_NUDGE]
     assert loop.nudge_count == 2
+
+
+def test_nudge_clears_stale_prompt_text_before_typing():
+    clock = FakeClock()
+    injections: list[str] = []
+    keypresses: list[str] = []
+    loop = IdleWatchLoop(
+        observer=_sequence_observer(["SILENT"] * 20),
+        injector=lambda text: injections.append(text),
+        press_keys=lambda keys: keypresses.append(keys),
+        period=1.0,
+        plan_mode_prefix="/plan",
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+
+    loop.run(max_ticks=1)
+
+    assert keypresses == [DEFAULT_PROMPT_CLEAR_KEYS, DEFAULT_PROMPT_CLEAR_KEYS]
+    assert injections == ["/plan", DEFAULT_NUDGE]
 
 
 def test_plan_mode_prefix_custom_command():
@@ -876,7 +901,9 @@ def test_run_cli_dummy_mode_runs_to_max_ticks(no_real_sleep, capsys):
                   "--no-plan-mode-switch"])
     assert rc == 0
     err = capsys.readouterr().err
-    assert err.count("[INJECT") == 3
+    # Each tick clears stale input, then types the nudge.
+    assert err.count("[INJECT") == 6
+    assert DEFAULT_PROMPT_CLEAR_KEYS in err
     assert "go on" in err
 
 
@@ -884,8 +911,9 @@ def test_run_cli_dummy_mode_plan_mode_is_default(no_real_sleep, capsys):
     rc = run_cli(["--mode", "dummy", "--period", "1", "--max-ticks", "2"])
     assert rc == 0
     err = capsys.readouterr().err
-    # Each tick emits /plan then go on → 4 inject lines for 2 ticks.
-    assert err.count("[INJECT") == 4
+    # Each tick clears stale input, emits /plan, clears again, then nudges.
+    assert err.count("[INJECT") == 8
+    assert DEFAULT_PROMPT_CLEAR_KEYS in err
     assert "/plan" in err
     assert "go on" in err
 
@@ -1126,14 +1154,13 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
         "--period", "60", "--initial-nudge", "--mode", "dab", "--hwnd", "4242", "--session-id", "sess-1",
     ]
     assert "--allow-focus-fallback" not in captured["argv"], (
-        "loop must be background-only by default; the wrapper must not inject "
-        "--allow-focus-fallback unless the user explicitly passed it"
+        "loop must be background-only; the wrapper must not inject "
+        "--allow-focus-fallback"
     )
     assert captured["regex"].startswith("^")
     assert captured["bootstrap_called"] is True
     assert captured["bootstrap_allow_focus_fallback"] is False, (
-        "bootstrap injector must default to background-only; only opt-in when "
-        "the user passes --allow-focus-fallback in the loop args"
+        "bootstrap injector must be background-only"
     )
     assert created_sessions[0]["provider"] == "codex"
     assert ("sess-1", {"hwnd": 4242, "window_title": created_sessions[0]["window_title"], "state": "attached"}) in captured["session_updates"]
@@ -1190,11 +1217,8 @@ def test_run_wrapper_loop_skips_bootstrap_when_no_bootstrap_flag_present(monkeyp
     assert "--no-bootstrap" in captured["argv"]
 
 
-def test_run_wrapper_loop_propagates_explicit_focus_fallback_optin(monkeypatch):
-    """When the user explicitly passes --allow-focus-fallback, it must reach
-    both the bootstrap injector and the attach args. This is the strict
-    opt-in path; the default path (covered by the sibling test) must NOT
-    inject the flag."""
+def test_run_wrapper_loop_ignores_focus_fallback_optin(monkeypatch):
+    """Loop operation is no-focus only, even if stale callers pass the old flag."""
     captured: dict = {}
     import ai_wrappers.idle_watch_loop as iwl
 
@@ -1230,10 +1254,8 @@ def test_run_wrapper_loop_propagates_explicit_focus_fallback_optin(monkeypatch):
     )
 
     assert rc == 0
-    assert captured["bootstrap_allow_focus_fallback"] is True
-    assert "--allow-focus-fallback" in captured["argv"], (
-        "user-supplied --allow-focus-fallback must survive into attach args"
-    )
+    assert captured["bootstrap_allow_focus_fallback"] is False
+    assert "--allow-focus-fallback" not in captured["argv"]
 
 
 def test_supersede_duplicate_managed_loops_terminates_same_resume_target(monkeypatch):

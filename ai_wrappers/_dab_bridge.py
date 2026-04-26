@@ -166,7 +166,7 @@ def _inject_text_with_fallback(
     *,
     observer: Optional[Callable[[], str]] = None,
     console_pid: int | None = None,
-    allow_focus_fallback: bool = True,
+    allow_focus_fallback: bool = False,
 ) -> str:
     for pid in _candidate_console_pids(console_pid):
         text_result = dab_console_text(pid, text)
@@ -186,12 +186,7 @@ def _inject_text_with_fallback(
     dab_post_keys(hwnd, "{ENTER}")
     if _background_change_verified(observer, before):
         return "background_success"
-    if not allow_focus_fallback:
-        return "background_failed_no_focus"
-    dab_focus(hwnd)
-    dab_type_text(hwnd, text)
-    dab_send_keys(hwnd, "{ENTER}")
-    return "background_failed_fallback_focus"
+    return "background_failed_no_focus"
 
 
 def _press_keys_with_fallback(
@@ -200,7 +195,7 @@ def _press_keys_with_fallback(
     *,
     observer: Optional[Callable[[], str]] = None,
     console_pid: int | None = None,
-    allow_focus_fallback: bool = True,
+    allow_focus_fallback: bool = False,
 ) -> str:
     for pid in _candidate_console_pids(console_pid):
         key_result = dab_console_keys(pid, keys)
@@ -210,11 +205,7 @@ def _press_keys_with_fallback(
     dab_post_keys(hwnd, keys)
     if _background_change_verified(observer, before):
         return "background_success"
-    if not allow_focus_fallback:
-        return "background_failed_no_focus"
-    dab_focus(hwnd)
-    dab_send_keys(hwnd, keys)
-    return "background_failed_fallback_focus"
+    return "background_failed_no_focus"
 
 
 def _background_change_verified(
@@ -297,15 +288,14 @@ def build_dab_injector(
     hwnd: int,
     *,
     observer: Optional[Callable[[], str]] = None,
-    allow_focus_fallback: bool = True,
+    allow_focus_fallback: bool = False,
     session_id: str = "",
 ) -> Callable[[str], None]:
-    """Try no-focus injection first, then fall back to focused SendInput.
+    """Try no-focus injection only.
 
-    The Codex TUI often ignores background WM_CHAR/WM_KEY messages, so we
-    verify the background attempt by rereading the terminal text. If the
-    surface does not change, we fall back to focus + SendInput so the loop
-    still remains functional.
+    Focus-stealing fallback is deliberately disabled for managed loop
+    sessions: Windows Terminal focus is a window-level operation and cannot be
+    trusted to target the intended tab.
     """
 
     def injector(text: str) -> None:
@@ -332,10 +322,10 @@ def build_dab_press_keys(
     hwnd: int,
     *,
     observer: Optional[Callable[[], str]] = None,
-    allow_focus_fallback: bool = True,
+    allow_focus_fallback: bool = False,
     session_id: str = "",
 ) -> Callable[[str], None]:
-    """Try no-focus keys first, then fall back to focused SendInput."""
+    """Try no-focus keys only."""
 
     def press(keys: str) -> None:
         session = managed_terminal.load_session(session_id) if session_id else None

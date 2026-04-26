@@ -165,13 +165,13 @@ def test_console_injection_tries_child_console_owner(monkeypatch, tmp_path):
     ]
 
 
-def test_build_dab_injector_falls_back_to_focus_when_background_does_not_change(monkeypatch):
+def test_build_dab_injector_never_focuses_when_background_does_not_change(monkeypatch):
     calls: list[tuple[str, str]] = []
 
     monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
     monkeypatch.setattr(dab_bridge, "dab_post_text", lambda hwnd, text: calls.append(("post_text", text)) or {"status": "ok"})
     monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: calls.append(("post_keys", keys)) or {"status": "ok"})
-    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: calls.append(("focus", "")) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: (_ for _ in ()).throw(AssertionError("focus should not be called")))
     monkeypatch.setattr(dab_bridge, "dab_type_text", lambda hwnd, text: calls.append(("type_text", text)) or {"status": "ok"})
     monkeypatch.setattr(dab_bridge, "dab_send_keys", lambda hwnd, keys: calls.append(("send_keys", keys)) or {"status": "ok"})
 
@@ -181,24 +181,21 @@ def test_build_dab_injector_falls_back_to_focus_when_background_does_not_change(
     assert calls == [
         ("post_text", "go on"),
         ("post_keys", "{ENTER}"),
-        ("focus", ""),
-        ("type_text", "go on"),
-        ("send_keys", "{ENTER}"),
     ]
 
 
-def test_build_dab_press_keys_falls_back_to_focus_when_background_does_not_change(monkeypatch):
+def test_build_dab_press_keys_never_focuses_when_background_does_not_change(monkeypatch):
     calls: list[tuple[str, str]] = []
 
     monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
     monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: calls.append(("post_keys", keys)) or {"status": "ok"})
-    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: calls.append(("focus", "")) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_focus", lambda hwnd: (_ for _ in ()).throw(AssertionError("focus should not be called")))
     monkeypatch.setattr(dab_bridge, "dab_send_keys", lambda hwnd, keys: calls.append(("send_keys", keys)) or {"status": "ok"})
 
     press = dab_bridge.build_dab_press_keys(99, observer=lambda: "same")
     press("{DOWN}")
 
-    assert calls == [("post_keys", "{DOWN}"), ("focus", ""), ("send_keys", "{DOWN}")]
+    assert calls == [("post_keys", "{DOWN}")]
 
 
 def test_build_dab_injector_can_refuse_focus_fallback(monkeypatch):
@@ -264,7 +261,7 @@ def test_terminal_write_input_updates_delivery_mode(monkeypatch, tmp_path):
     result = dab_bridge.terminal_write_input("go on", session_id=str(session["session_id"]))
 
     assert result["status"] == "ok"
-    assert result["delivery_mode"] in {"console_success", "background_success", "background_failed_fallback_focus"}
+    assert result["delivery_mode"] in {"console_success", "background_success", "background_failed_no_focus"}
 
 
 def test_terminal_write_input_records_no_focus_failure(monkeypatch, tmp_path):

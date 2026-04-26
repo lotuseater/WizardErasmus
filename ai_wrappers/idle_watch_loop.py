@@ -30,7 +30,11 @@ from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from ai_wrappers import managed_terminal
-from ai_wrappers.terminal_semantics import classify_codex_terminal_state, current_prompt_region
+from ai_wrappers.terminal_semantics import (
+    classify_claude_terminal_state,
+    classify_codex_terminal_state,
+    current_prompt_region,
+)
 
 DEFAULT_PERIOD: float = 300.0  # 5 minutes — production default.
 # Kept as a tuple for documentation (these are the manual-matrix test
@@ -70,6 +74,7 @@ TEAM_APP_MAX_PERIOD: float = 90.0
 # mode so the nudge ("go on", by default) produces a plan rather than
 # plunging straight into code.  Empty string disables the switch.
 DEFAULT_PLAN_MODE_PREFIX: str = "/plan"
+DEFAULT_PROMPT_CLEAR_KEYS: str = "ctrl+u"
 DEFAULT_PERMISSIONS_BOOTSTRAP: str = "/permissions"
 DEFAULT_LAUNCH_COMMAND: str = "codex"
 DEFAULT_LAUNCH_TITLE_PREFIX: str = "Codex Loop"
@@ -92,9 +97,9 @@ _LOOP_OPTION_ARITY: dict[str, int] = {
     "--menu-dummy": 1,
     "--max-seconds": 1,
     "--plan-mode-prefix": 1,
+    "--prompt-clear-keys": 1,
     "--no-plan-mode-switch": 0,
     "--initial-nudge": 0,
-    "--allow-focus-fallback": 0,
     "--no-bootstrap": 0,
     "--with-bootstrap": 0,
     "--prompt-idle-timeout": 1,
@@ -383,9 +388,11 @@ class IdleWatchLoop:
     menu_poll_period: float = DEFAULT_MENU_POLL_PERIOD
     menu_type_gap: float = 0.5  # pause between arrow-Enter and the override text
     plan_mode_prefix: str = DEFAULT_PLAN_MODE_PREFIX
+    prompt_clear_keys: str = DEFAULT_PROMPT_CLEAR_KEYS
     plan_mode_stuck_timeout: float = DEFAULT_PLAN_MODE_STUCK_TIMEOUT
     plan_mode_exit_keys: str = DEFAULT_PLAN_MODE_EXIT_KEYS
     prompt_idle_timeout: float = DEFAULT_PROMPT_IDLE_TIMEOUT
+    provider: str = "codex"  # which classifier to use ("codex" | "claude")
     baseline: Optional[str] = None
     nudge_count: int = 0
     menu_answer_count: int = 0
@@ -545,10 +552,14 @@ class IdleWatchLoop:
         return True
 
     def _inject_nudge(self) -> None:
+        if self.prompt_clear_keys:
+            self._send_keys(self.prompt_clear_keys)
         if self.plan_mode_prefix:
             self.injector(self.plan_mode_prefix)
             if self.menu_type_gap:
                 self.sleep_fn(self.menu_type_gap)
+            if self.prompt_clear_keys:
+                self._send_keys(self.prompt_clear_keys)
         self.injector(self.nudge)
         self.nudge_count += 1
 
@@ -571,7 +582,7 @@ class IdleWatchLoop:
             self._record("changed")
             return "changed"
 
-        terminal_state = classify_terminal_state(current, self.menu_detector)
+        terminal_state = classify_terminal_state(current, self.menu_detector, self.provider)
         if terminal_state == "no_codex":
             self.baseline = current
             self._refresh_menu_tracking(current)
@@ -1202,7 +1213,26 @@ def wait_for_codex_session_ready(
 def classify_terminal_state(
     snapshot: str,
     menu_detector: Optional[Callable[[str], Optional[MenuDecision]]] = None,
+    provider: str = "codex",
 ) -> str:
+    """Map provider-specific prompt classification onto the loop's state machine.
+
+    The loop uses unified state names ("codex", "no_codex", "plan_mode",
+    "question", "resume_picker"). For Claude provider we translate:
+    claude_ready → "codex" (i.e. ready for nudge), no_claude → "no_codex",
+    claude permission/trust prompts → "question".
+    """
+    normalized = (provider or "codex").strip().lower()
+    if normalized == "claude":
+        state = classify_claude_terminal_state(snapshot)
+        if state in {"trust_prompt", "permissions_prompt", "generic_question"}:
+            return "question"
+        if state == "no_claude":
+            return "no_codex"
+        # claude_ready or any other recognized "ready" state
+        if menu_detector is not None and menu_detector(snapshot) is not None:
+            return "question"
+        return "codex"
     state = classify_codex_terminal_state(snapshot)
     if state == "resume_picker":
         return "resume_picker"
@@ -1234,7 +1264,10 @@ def run_wrapper_loop(
     caller explicitly supplied direct CLI targeting args like ``--window``,
     ``--hwnd``, ``--mode``, or ``--help``.
     """
-    normalized_loop_args = list(loop_args)
+    normalized_loop_args = [
+        arg for arg in loop_args
+        if arg != "--allow-focus-fallback"
+    ]
     normalized_child_args = list(child_args)
     if loop_wants_direct_cli(normalized_loop_args):
         if normalized_child_args:
@@ -1271,13 +1304,12 @@ def run_wrapper_loop(
         current_session_id=str(session["session_id"]),
         child_args=normalized_child_args,
     )
-    allow_focus_fallback = _loop_has_flag(normalized_loop_args, "--allow-focus-fallback")
     skip_bootstrap = _loop_has_flag(normalized_loop_args, "--no-bootstrap")
     bootstrap_observer, bootstrap_injector, bootstrap_press_keys = _build_dab_triple(
         None,
         hwnd,
         session_id=str(session["session_id"]),
-        allow_focus_fallback=allow_focus_fallback,
+        allow_focus_fallback=False,
     )
     if skip_bootstrap:
         managed_terminal.update_session(
@@ -1357,16 +1389,14 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
                    help="Slash-command typed before each silence nudge to "
                         "switch Codex into plan mode (default '/plan'). "
                         "Pass an empty string to disable.")
+    p.add_argument("--prompt-clear-keys", type=str, default=DEFAULT_PROMPT_CLEAR_KEYS,
+                   help=f"Keys pressed before loop-typed prompt text to clear "
+                        f"stale input (default {DEFAULT_PROMPT_CLEAR_KEYS!r}). "
+                        "Pass an empty string to disable.")
     p.add_argument("--no-plan-mode-switch", action="store_true",
                    help="Shortcut for --plan-mode-prefix ''.")
     p.add_argument("--initial-nudge", action="store_true",
                    help="Immediately send the nudge once an attached session is ready.")
-    p.add_argument("--allow-focus-fallback", action="store_true",
-                   help="STRICT OPT-IN. Allow the session-id-guarded focus+typing "
-                        "fallback when background delivery fails. Off by default: "
-                        "the loop is background-only and never steals focus or "
-                        "activates the target tab. Pass this flag only if you "
-                        "know the wrapper has no other way to reach the agent.")
     p.add_argument("--prompt-idle-timeout", type=float, default=DEFAULT_PROMPT_IDLE_TIMEOUT,
                    help=f"Seconds an unchanged ready prompt may sit before a fast nudge "
                         f"(default {int(DEFAULT_PROMPT_IDLE_TIMEOUT)}).")
@@ -1507,7 +1537,7 @@ def run_cli(argv: Sequence[str]) -> int:
                 args.window,
                 args.hwnd,
                 session_id=args.session_id,
-                allow_focus_fallback=args.allow_focus_fallback,
+                allow_focus_fallback=False,
             )
         except Exception as exc:  # pragma: no cover - requires DAB
             print(f"[loop] DAB setup failed: {exc}", file=sys.stderr)
@@ -1533,6 +1563,7 @@ def run_cli(argv: Sequence[str]) -> int:
         menu_timeout=args.menu_timeout,
         menu_poll_period=args.menu_poll_period,
         plan_mode_prefix=plan_prefix,
+        prompt_clear_keys=args.prompt_clear_keys,
         prompt_idle_timeout=args.prompt_idle_timeout,
     )
     loop.run(max_ticks=args.max_ticks, max_seconds=args.max_seconds)
