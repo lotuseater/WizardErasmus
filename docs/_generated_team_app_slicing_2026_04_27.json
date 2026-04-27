@@ -1,0 +1,1014 @@
+{
+  "files": [
+    {
+      "file": "src\\team_app\\console_shell.cpp",
+      "language": "cpp",
+      "symbol_count": 164,
+      "helper_count": 26,
+      "method_count": 138,
+      "groups": [
+        {
+          "name": "on_*Done",
+          "score": 43,
+          "loc": 52,
+          "symbols": [
+            "ConsoleShell::onValidationDone"
+          ],
+          "helper_fan_in": [],
+          "cross_calls": [
+            "appendChatLine",
+            "persistVisibleStateSoon",
+            "startTask",
+            "syncPrint"
+          ],
+          "external_call_count": 16,
+          "win32_calls": 0
+        },
+        {
+          "name": "single_setStartupProfileForAutomation",
+          "score": 40,
+          "loc": 122,
+          "symbols": [
+            "ConsoleShell::setStartupProfileForAutomation"
+          ],
+          "helper_fan_in": [
+            "optionalJsonStringField",
+            "parsePresetField",
+            "parseRunModeField",
+            "presetName"
+          ],
+          "cross_calls": [
+            "optionalJsonStringField",
+            "parsePresetField",
+            "parseRunModeField",
+            "presetName",
+            "requestResumePendingAgentPrompts"
+          ],
+          "external_call_count": 17,
+          "win32_calls": 0
+        },
+        {
+          "name": "component_29",
+          "score": 40,
+          "loc": 21,
+          "symbols": [
+            "ConsoleShell::agentFailedRunSnapshot",
+            "ConsoleShell::getAgentLatestError"
+          ],
+          "helper_fan_in": [],
+          "cross_calls": [],
+          "external_call_count": 4,
+          "win32_calls": 0
+        },
+        {
+          "name": "sync_*",
+          "score": 40,
+          "loc": 7,
+          "symbols": [
+            "ConsoleShell::syncPrint"
+          ],
+          "helper_fan_in": [],
+          "cross_calls": [],
+          "external_call_count": 4,
+          "win32_calls": 0
+        },
+        {
+          "name": "ensure_*",
+          "score": 37,
+          "loc": 21,
+          "symbols": [
+            "ConsoleShell::ensureProjectTrust"
+          ],
+          "helper_fan_in": [],
+          "cross_calls": [
+            "requestProjectTrust"
+          ],
+          "external_call_count": 5,
+          "win32_calls": 0
+        }
+      ]
+    },
+    {
+      "file": "src\\team_app\\app_window.cpp",
+      "language": "cpp",
+      "symbol_count": 194,
+      "helper_count": 122,
+      "method_count": 72,
+      "groups": [
+        {
+          "name": "component_3",
+          "score": 40,
+          "loc": 23,
+          "symbols": [
+            "AppWindow::isResumeCommand",
+            "AppWindow::toUtf8"
+          ],
+          "helper_fan_in": [],
+          "cross_calls": [],
+          "external_call_count": 9,
+          "win32_calls": 0
+        },
+        {
+          "name": "component_2",
+          "score": 20,
+          "loc": 485,
+          "symbols": [
+            "AppWindow::setStatusText",
+            "AppWindow::queueTeamCreation",
+            "AppWindow::refreshSessionTitleUi",
+            "AppWindow::processStartupAutomationRequests",
+            "AppWindow::toWide",
+            "AppWindow::appendRunLogEvent",
+            "AppWindow::codexStartupPauseMessage",
+            "AppWindow::sendTerminalForAutomation",
+            "AppWindow::appendUiTraceTiming",
+            "AppWindow::noteWorkflowActivity",
+            "AppWindow::showRecentRestoreMenu",
+            "AppWindow::cliPresetLabel",
+            "AppWindow::preserveCodexPromptForRetry",
+            "AppWindow::codexStartupPauseDetail",
+            "AppWindow::markTerminalSelectionManual",
+            "AppWindow::pollAutomation",
+            "AppWindow::lastRuntimeDispatchFailureDetail",
+            "AppWindow::selectAgentForAutomation"
+          ],
+          "helper_fan_in": [
+            "compactSessionIdDisplayWide",
+            "defaultSessionTitleLabel",
+            "defaultWindowCaption",
+            "ellipsizeWide",
+            "isExecPreset",
+            "sessionIdTitlePrefix",
+            "setWindowTextIfChanged",
+            "shutdownStateBadge",
+            "utf8ToWideLocal"
+          ],
+          "cross_calls": [
+            "compactSessionIdDisplayWide",
+            "defaultSessionTitleLabel",
+            "defaultWindowCaption",
+            "ellipsizeWide",
+            "isExecPreset",
+            "sessionIdTitlePrefix",
+            "setWindowTextIfChanged",
+            "shutdownStateBadge",
+            "utf8ToWideLocal"
+          ],
+          "external_call_count": 43,
+          "win32_calls": 4
+        },
+        {
+          "name": "misc",
+          "score": 3,
+          "loc": 1087,
+          "symbols": [
+            "AppWindow::AppWindow",
+            "AppWindow::setStatusText",
+            "AppWindow::refreshSessionTitleUi",
+            "AppWindow::isResumeCommand",
+            "AppWindow::cliPresetLabel",
+            "AppWindow::codexStartupPauseDetail",
+            "AppWindow::codexStartupPauseMessage",
+            "AppWindow::preserveCodexPromptForRetry",
+            "AppWindow::agentHasActiveOrPendingTurn",
+            "AppWindow::requestEranaWarmup",
+            "AppWindow::dispatchInitialErasmusPlanIfReady",
+            "AppWindow::markTerminalSelectionManual",
+            "AppWindow::markTerminalSelectionRestored",
+            "AppWindow::initAutomation",
+            "AppWindow::noteWorkflowActivity",
+            "AppWindow::processStartupAutomationRequests",
+            "AppWindow::appendRunLogEvent",
+            "AppWindow::appendUiTraceTiming",
+            "AppWindow::cleanupAutomationArtifactsOnExit",
+            "AppWindow::setPhase",
+            "AppWindow::noteShutdownReason",
+            "AppWindow::pollAutomation",
+            "AppWindow::showRecentRestoreMenu",
+            "AppWindow::startQueuedTeamPlanWrite",
+            "AppWindow::queueTerminalSelectionRefresh",
+            "AppWindow::markSummaryDirty",
+            "AppWindow::shutdownAutomation",
+            "AppWindow::writeBeaconFile",
+            "AppWindow::resolveRepoRoot",
+            "AppWindow::toWide",
+            "AppWindow::toUtf8",
+            "AppWindow::jsonEscape",
+            "AppWindow::quoteCmdArg",
+            "AppWindow::presetFromComboIndex",
+            "AppWindow::comboIndexForPreset",
+            "AppWindow::teamRunModeFromComboIndex",
+            "AppWindow::comboIndexForTeamRunMode",
+            "AppWindow::agentHasTagActiveOrQueued",
+            "AppWindow::activeExecAgentIds",
+            "AppWindow::legacyProcessNeedsRecovery",
+            "AppWindow::agentProcessSnapshot",
+            "AppWindow::agentFailedRunSnapshot",
+            "AppWindow::agentManagedTerminalSnapshot",
+            "AppWindow::getAgentLatestError",
+            "AppWindow::clearAgentFailedRun",
+            "AppWindow::abortStalledAgent",
+            "AppWindow::nudgeStalledAgent",
+            "AppWindow::markAgentTerminationHandled",
+            "AppWindow::agentDerivedVisibleStatus",
+            "AppWindow::agentVisibleStatusReason",
+            "AppWindow::requestResumePendingAgentPrompts",
+            "AppWindow::agentTranscriptSize",
+            "AppWindow::interruptActiveAgentRun",
+            "AppWindow::agentCpuUsagePercent",
+            "AppWindow::agentCurrentModel",
+            "AppWindow::lastRuntimeDispatchFailureDetail",
+            "AppWindow::summaryTextUtf8",
+            "AppWindow::queueTeamCreation",
+            "AppWindow::selectAgentForAutomation",
+            "AppWindow::sendTerminalForAutomation",
+            "AppWindow::setControlTextForAutomation",
+            "AppWindow::clickControlForAutomation",
+            "AppWindow::sendKeyForAutomation",
+            "AppWindow::selectComboForAutomation",
+            "AppWindow::setCheckForAutomation",
+            "AppWindow::selectTabForAutomation",
+            "AppWindow::invokeAutomationAction",
+            "AppWindow::controlTextForAutomation",
+            "AppWindow::viewMetricsForAutomation",
+            "AppWindow::selectedAgentId",
+            "AppWindow::selectedTerminalAgentId",
+            "AppWindow::requestEranaCommentary"
+          ],
+          "helper_fan_in": [
+            "appendStartupTraceLine",
+            "compactSessionIdDisplayWide",
+            "defaultSessionTitleLabel",
+            "defaultWindowCaption",
+            "ellipsizeWide",
+            "isExecPreset",
+            "meaningfulOutputSize",
+            "sessionIdTitlePrefix",
+            "setWindowTextIfChanged",
+            "shutdownStateBadge",
+            "utf8ToWideLocal"
+          ],
+          "cross_calls": [
+            "appendStartupTraceLine",
+            "compactSessionIdDisplayWide",
+            "defaultSessionTitleLabel",
+            "defaultWindowCaption",
+            "ellipsizeWide",
+            "isExecPreset",
+            "meaningfulOutputSize",
+            "sessionIdTitlePrefix",
+            "setWindowTextIfChanged",
+            "shutdownStateBadge",
+            "utf8ToWideLocal"
+          ],
+          "external_call_count": 119,
+          "win32_calls": 6
+        }
+      ]
+    },
+    {
+      "file": "src\\team_app\\session_restore_service.cpp",
+      "language": "cpp",
+      "symbol_count": 72,
+      "helper_count": 62,
+      "method_count": 10,
+      "groups": [
+        {
+          "name": "single_replayRestoreSessions",
+          "score": 46,
+          "loc": 229,
+          "symbols": [
+            "SessionRestoreService::replayRestoreSessions"
+          ],
+          "helper_fan_in": [
+            "isRestorableRuntimeSessionState",
+            "normalizeRestoredPlanningGateState",
+            "repairRestoredPlannedWorkersInTree"
+          ],
+          "cross_calls": [
+            "isRestorableRuntimeSessionState",
+            "normalizeRestoredPlanningGateState",
+            "repairRestoredPlannedWorkersInTree"
+          ],
+          "external_call_count": 25,
+          "win32_calls": 0
+        },
+        {
+          "name": "single_writeRestorableSessionState",
+          "score": 34,
+          "loc": 249,
+          "symbols": [
+            "SessionRestoreService::writeRestorableSessionState"
+          ],
+          "helper_fan_in": [
+            "archivedRestoreStatePathForSession",
+            "attachSidecarRef",
+            "removeIfExists",
+            "restoreSidecarPath",
+            "sharedRecentSessionIndexPath",
+            "utf8PathString",
+            "writeJsonAtomic"
+          ],
+          "cross_calls": [
+            "archivedRestoreStatePathForSession",
+            "attachSidecarRef",
+            "removeIfExists",
+            "restoreSidecarPath",
+            "sharedRecentSessionIndexPath",
+            "utf8PathString",
+            "writeJsonAtomic"
+          ],
+          "external_call_count": 39,
+          "win32_calls": 0
+        },
+        {
+          "name": "single_refreshRecentRestoreEntries",
+          "score": 34,
+          "loc": 211,
+          "symbols": [
+            "SessionRestoreService::refreshRecentRestoreEntries"
+          ],
+          "helper_fan_in": [
+            "archivedRestoreStatePathForSession",
+            "classifyPersistedShutdownState",
+            "loadNamedRestoreSidecar",
+            "mergeRuntimeLivenessPayload",
+            "recentSessionDiscoveryRoots",
+            "repairMissingRestoreMainFile",
+            "sharedRecentSessionIndexPath"
+          ],
+          "cross_calls": [
+            "archivedRestoreStatePathForSession",
+            "classifyPersistedShutdownState",
+            "loadNamedRestoreSidecar",
+            "mergeRuntimeLivenessPayload",
+            "recentSessionDiscoveryRoots",
+            "repairMissingRestoreMainFile",
+            "sharedRecentSessionIndexPath"
+          ],
+          "external_call_count": 39,
+          "win32_calls": 0
+        },
+        {
+          "name": "single_findRestoreEntry",
+          "score": 34,
+          "loc": 148,
+          "symbols": [
+            "SessionRestoreService::findRestoreEntry"
+          ],
+          "helper_fan_in": [
+            "archivedRestoreStatePathForSession",
+            "classifyPersistedShutdownState",
+            "loadNamedRestoreSidecar",
+            "mergeRuntimeLivenessPayload",
+            "recentSessionDiscoveryRoots",
+            "repairMissingRestoreMainFile",
+            "sharedRecentSessionIndexPath"
+          ],
+          "cross_calls": [
+            "archivedRestoreStatePathForSession",
+            "classifyPersistedShutdownState",
+            "loadNamedRestoreSidecar",
+            "mergeRuntimeLivenessPayload",
+            "recentSessionDiscoveryRoots",
+            "repairMissingRestoreMainFile",
+            "sharedRecentSessionIndexPath"
+          ],
+          "external_call_count": 27,
+          "win32_calls": 0
+        },
+        {
+          "name": "component_1",
+          "score": 25,
+          "loc": 1989,
+          "symbols": [
+            "SessionRestoreService::buildSnapshot",
+            "SessionRestoreService::buildRestorableSessionState",
+            "SessionRestoreService::writeRestorableSessionState",
+            "SessionRestoreService::persistRestorableSessionState",
+            "SessionRestoreService::replayRestoreSessions",
+            "SessionRestoreService::refreshRecentRestoreEntries",
+            "SessionRestoreService::findRestoreEntry",
+            "SessionRestoreService::resolveRestoreStatePath",
+            "SessionRestoreService::loadRestoreState"
+          ],
+          "helper_fan_in": [
+            "activeInstancesFromBeacon",
+            "archivedRestoreStatePathForSession",
+            "attachSidecarRef",
+            "chatLineFromJson",
+            "chatLineToJson",
+            "classifyPersistedShutdownState",
+            "compactSessionIdDisplay",
+            "completionReviewStateFromJson",
+            "completionReviewStateToJson",
+            "followUpItemFromJson",
+            "followUpItemToJson",
+            "interventionFromJson",
+            "interventionToJson",
+            "isRestorableRuntimeSessionState",
+            "launchPresetFromName",
+            "launchPresetNameLocal",
+            "launchProfileFromJson",
+            "loadNamedRestoreSidecar",
+            "mergeRuntimeLivenessPayload",
+            "normalizeRestoredPlanningGateState",
+            "pendingResumeBelongsToRestoreProject",
+            "phaseFromLabel",
+            "planDraftFromJson",
+            "planDraftToJson",
+            "projectPathKey",
+            "recentSessionDiscoveryRoots",
+            "removeIfExists",
+            "repairMissingRestoreMainFile",
+            "repairRestoredPlannedWorkersInTree",
+            "restoreSidecarPath",
+            "reviewGateFromJson",
+            "reviewGateToJson",
+            "runInspectionStateFromJson",
+            "runInspectionStateToJson",
+            "runtimeSessionBelongsToRestoreProject",
+            "sanitizeJsonForDump",
+            "sharedRecentSessionIndexPath",
+            "taskNodeFromJson",
+            "taskNodeToJson",
+            "transportLabel",
+            "treeAgentFromJson",
+            "treeAgentToJson",
+            "utf8PathString",
+            "workerSubplanStateFromJson",
+            "workerSubplanStateToJson",
+            "workstreamFromJson",
+            "workstreamToJson",
+            "writeJsonAtomic"
+          ],
+          "cross_calls": [
+            "activeInstancesFromBeacon",
+            "archivedRestoreStatePathForSession",
+            "attachSidecarRef",
+            "chatLineFromJson",
+            "chatLineToJson",
+            "classifyPersistedShutdownState",
+            "compactSessionIdDisplay",
+            "completionReviewStateFromJson",
+            "completionReviewStateToJson",
+            "followUpItemFromJson",
+            "followUpItemToJson",
+            "interventionFromJson",
+            "interventionToJson",
+            "isRestorableRuntimeSessionState",
+            "launchPresetFromName",
+            "launchPresetNameLocal",
+            "launchProfileFromJson",
+            "loadNamedRestoreSidecar",
+            "mergeRuntimeLivenessPayload",
+            "normalizeRestoredPlanningGateState",
+            "pendingResumeBelongsToRestoreProject",
+            "phaseFromLabel",
+            "planDraftFromJson",
+            "planDraftToJson",
+            "projectPathKey",
+            "recentSessionDiscoveryRoots",
+            "removeIfExists",
+            "repairMissingRestoreMainFile",
+            "repairRestoredPlannedWorkersInTree",
+            "restoreSidecarPath",
+            "reviewGateFromJson",
+            "reviewGateToJson",
+            "runInspectionStateFromJson",
+            "runInspectionStateToJson",
+            "runtimeSessionBelongsToRestoreProject",
+            "sanitizeJsonForDump",
+            "sharedRecentSessionIndexPath",
+            "taskNodeFromJson",
+            "taskNodeToJson",
+            "transportLabel",
+            "treeAgentFromJson",
+            "treeAgentToJson",
+            "utf8PathString",
+            "workerSubplanStateFromJson",
+            "workerSubplanStateToJson",
+            "workstreamFromJson",
+            "workstreamToJson",
+            "writeJsonAtomic"
+          ],
+          "external_call_count": 111,
+          "win32_calls": 0
+        }
+      ]
+    },
+    {
+      "file": "src\\team_app\\agent_process.cpp",
+      "language": "cpp",
+      "symbol_count": 112,
+      "helper_count": 48,
+      "method_count": 64,
+      "groups": [
+        {
+          "name": "apply_*",
+          "score": 55,
+          "loc": 5,
+          "symbols": [
+            "AgentProcess::applyLaunchProfile"
+          ],
+          "helper_fan_in": [],
+          "cross_calls": [],
+          "external_call_count": 2,
+          "win32_calls": 0
+        },
+        {
+          "name": "single_processStreamJsonLineLocked",
+          "score": 46,
+          "loc": 195,
+          "symbols": [
+            "AgentProcess::processStreamJsonLineLocked"
+          ],
+          "helper_fan_in": [
+            "looksTransientCodexFailure",
+            "trim"
+          ],
+          "cross_calls": [
+            "appendPlainLocked",
+            "looksTransientCodexFailure",
+            "trim"
+          ],
+          "external_call_count": 21,
+          "win32_calls": 0
+        },
+        {
+          "name": "build_*",
+          "score": 34,
+          "loc": 168,
+          "symbols": [
+            "AgentProcess::buildCodexExecCommandLine",
+            "AgentProcess::buildConPtyCommandLine",
+            "AgentProcess::buildLegacyCommandLine",
+            "AgentProcess::buildStreamJsonCommandLine"
+          ],
+          "helper_fan_in": [
+            "appendClaudeReasoningEffortArg",
+            "appendCommandPrefix",
+            "needsCmdWrapper",
+            "quoteCmdArg",
+            "splitResolvedCommandArgs",
+            "utf8ToWide"
+          ],
+          "cross_calls": [
+            "appendClaudeReasoningEffortArg",
+            "appendCommandPrefix",
+            "needsCmdWrapper",
+            "quoteCmdArg",
+            "resolvedCommand",
+            "splitResolvedCommandArgs",
+            "utf8ToWide"
+          ],
+          "external_call_count": 19,
+          "win32_calls": 0
+        },
+        {
+          "name": "restore_*",
+          "score": 31,
+          "loc": 84,
+          "symbols": [
+            "AgentProcess::restoreState"
+          ],
+          "helper_fan_in": [
+            "agentStatusFromName",
+            "agentStatusName",
+            "launchProfileFromJson",
+            "sessionBackendFromName",
+            "sessionBackendName",
+            "utf8ToWide",
+            "wideToUtf8"
+          ],
+          "cross_calls": [
+            "agentStatusFromName",
+            "agentStatusName",
+            "launchProfileFromJson",
+            "resetChildHandles",
+            "sessionBackendFromName",
+            "sessionBackendName",
+            "utf8ToWide",
+            "wideToUtf8"
+          ],
+          "external_call_count": 14,
+          "win32_calls": 0
+        },
+        {
+          "name": "single_startReader",
+          "score": 30,
+          "loc": 196,
+          "symbols": [
+            "AgentProcess::startReader"
+          ],
+          "helper_fan_in": [
+            "looksTransientCodexFailure",
+            "tailForDiagnostic",
+            "trim"
+          ],
+          "cross_calls": [
+            "appendChunk",
+            "appendPlainLocked",
+            "looksTransientCodexFailure",
+            "processCodexExecLineLocked",
+            "processStreamJsonLineLocked",
+            "tailForDiagnostic",
+            "trim"
+          ],
+          "external_call_count": 22,
+          "win32_calls": 2
+        }
+      ]
+    },
+    {
+      "file": "src\\team_app\\team_workflow_controller.cpp",
+      "language": "cpp",
+      "symbol_count": 53,
+      "helper_count": 32,
+      "method_count": 21,
+      "groups": [
+        {
+          "name": "misc",
+          "score": 49,
+          "loc": 429,
+          "symbols": [
+            "TeamWorkflowController::TeamWorkflowController",
+            "TeamWorkflowController::maxPlanReviewRounds",
+            "TeamWorkflowController::nextTag",
+            "TeamWorkflowController::hasPendingResume",
+            "TeamWorkflowController::pendingReviewSubjectsForReviewer",
+            "TeamWorkflowController::completionReviewReachedLimit",
+            "TeamWorkflowController::directChildAgentIds",
+            "TeamWorkflowController::teamChatDirectiveTargetIds",
+            "TeamWorkflowController::leaderExecutionWorkerIds",
+            "TeamWorkflowController::executionSupervisorIds",
+            "TeamWorkflowController::superviseeIds",
+            "TeamWorkflowController::areAllTreeAgentsSettled",
+            "TeamWorkflowController::areAllSubworkersDone",
+            "TeamWorkflowController::resolveAgentIdForProcess",
+            "TeamWorkflowController::setPhase",
+            "TeamWorkflowController::noteShutdownReason",
+            "TeamWorkflowController::updateAgentStatus",
+            "TeamWorkflowController::markSupervisorDirty",
+            "TeamWorkflowController::markRelevantSupervisorsDirty",
+            "TeamWorkflowController::spawnWorkers"
+          ],
+          "helper_fan_in": [
+            "analyzePlanStructure",
+            "buildStructuralPlanRepairPrompt"
+          ],
+          "cross_calls": [
+            "analyzePlanStructure",
+            "buildStructuralPlanRepairPrompt"
+          ],
+          "external_call_count": 59,
+          "win32_calls": 0
+        },
+        {
+          "name": "component_2",
+          "score": 21,
+          "loc": 1167,
+          "symbols": [
+            "TeamWorkflowController::maxPlanReviewRounds",
+            "TeamWorkflowController::handleCompletedPrompt",
+            "TeamWorkflowController::superviseeIds",
+            "TeamWorkflowController::teamChatDirectiveTargetIds",
+            "TeamWorkflowController::hasPendingResume",
+            "TeamWorkflowController::setPhase",
+            "TeamWorkflowController::updateAgentStatus",
+            "TeamWorkflowController::spawnWorkers",
+            "TeamWorkflowController::markRelevantSupervisorsDirty",
+            "TeamWorkflowController::markSupervisorDirty",
+            "TeamWorkflowController::leaderExecutionWorkerIds",
+            "TeamWorkflowController::directChildAgentIds",
+            "TeamWorkflowController::executionSupervisorIds",
+            "TeamWorkflowController::areAllSubworkersDone"
+          ],
+          "helper_fan_in": [
+            "analyzePlanStructure",
+            "buildSerialSharedFileNoProgressRetryPrompt",
+            "buildStructuralPlanRepairPrompt",
+            "buildVerifiedSharedFileContributionResultFromStructuredReply",
+            "exactOperationalResultNeedsRetry",
+            "hasActiveWorkerTurn",
+            "hasConcreteOperationalEvidence",
+            "looksLikeOperationalInProgressReply"
+          ],
+          "cross_calls": [
+            "analyzePlanStructure",
+            "buildSerialSharedFileNoProgressRetryPrompt",
+            "buildStructuralPlanRepairPrompt",
+            "buildVerifiedSharedFileContributionResultFromStructuredReply",
+            "exactOperationalResultNeedsRetry",
+            "hasActiveWorkerTurn",
+            "hasConcreteOperationalEvidence",
+            "looksLikeOperationalInProgressReply"
+          ],
+          "external_call_count": 117,
+          "win32_calls": 0
+        },
+        {
+          "name": "handle_*",
+          "score": 15,
+          "loc": 847,
+          "symbols": [
+            "TeamWorkflowController::handleCompletedPrompt"
+          ],
+          "helper_fan_in": [
+            "analyzePlanStructure",
+            "buildSerialSharedFileNoProgressRetryPrompt",
+            "buildStructuralPlanRepairPrompt",
+            "buildVerifiedSharedFileContributionResultFromStructuredReply",
+            "exactOperationalResultNeedsRetry",
+            "hasActiveWorkerTurn",
+            "hasConcreteOperationalEvidence",
+            "looksLikeOperationalInProgressReply"
+          ],
+          "cross_calls": [
+            "analyzePlanStructure",
+            "buildSerialSharedFileNoProgressRetryPrompt",
+            "buildStructuralPlanRepairPrompt",
+            "buildVerifiedSharedFileContributionResultFromStructuredReply",
+            "exactOperationalResultNeedsRetry",
+            "hasActiveWorkerTurn",
+            "hasConcreteOperationalEvidence",
+            "hasPendingResume",
+            "looksLikeOperationalInProgressReply",
+            "markRelevantSupervisorsDirty",
+            "markSupervisorDirty",
+            "maxPlanReviewRounds",
+            "setPhase",
+            "spawnWorkers",
+            "superviseeIds",
+            "teamChatDirectiveTargetIds",
+            "updateAgentStatus"
+          ],
+          "external_call_count": 91,
+          "win32_calls": 0
+        },
+        {
+          "name": "single_handleCompletedPrompt",
+          "score": 15,
+          "loc": 847,
+          "symbols": [
+            "TeamWorkflowController::handleCompletedPrompt"
+          ],
+          "helper_fan_in": [
+            "analyzePlanStructure",
+            "buildSerialSharedFileNoProgressRetryPrompt",
+            "buildStructuralPlanRepairPrompt",
+            "buildVerifiedSharedFileContributionResultFromStructuredReply",
+            "exactOperationalResultNeedsRetry",
+            "hasActiveWorkerTurn",
+            "hasConcreteOperationalEvidence",
+            "looksLikeOperationalInProgressReply"
+          ],
+          "cross_calls": [
+            "analyzePlanStructure",
+            "buildSerialSharedFileNoProgressRetryPrompt",
+            "buildStructuralPlanRepairPrompt",
+            "buildVerifiedSharedFileContributionResultFromStructuredReply",
+            "exactOperationalResultNeedsRetry",
+            "hasActiveWorkerTurn",
+            "hasConcreteOperationalEvidence",
+            "hasPendingResume",
+            "looksLikeOperationalInProgressReply",
+            "markRelevantSupervisorsDirty",
+            "markSupervisorDirty",
+            "maxPlanReviewRounds",
+            "setPhase",
+            "spawnWorkers",
+            "superviseeIds",
+            "teamChatDirectiveTargetIds",
+            "updateAgentStatus"
+          ],
+          "external_call_count": 91,
+          "win32_calls": 0
+        }
+      ]
+    },
+    {
+      "file": "src\\team_app\\automation_controller.cpp",
+      "language": "cpp",
+      "symbol_count": 34,
+      "helper_count": 19,
+      "method_count": 15,
+      "groups": [
+        {
+          "name": "build_*",
+          "score": 43,
+          "loc": 349,
+          "symbols": [
+            "AutomationController::buildV1Snapshot",
+            "AutomationController::buildLightweightV1Snapshot",
+            "AutomationController::buildBeaconEntry"
+          ],
+          "helper_fan_in": [
+            "beaconPath",
+            "envUnsignedLongLongOrDefault",
+            "headExcerpt",
+            "utf8PathString"
+          ],
+          "cross_calls": [
+            "beaconPath",
+            "envUnsignedLongLongOrDefault",
+            "headExcerpt",
+            "utf8PathString"
+          ],
+          "external_call_count": 32,
+          "win32_calls": 0
+        },
+        {
+          "name": "single_buildV1Snapshot",
+          "score": 43,
+          "loc": 144,
+          "symbols": [
+            "AutomationController::buildV1Snapshot"
+          ],
+          "helper_fan_in": [
+            "beaconPath",
+            "envUnsignedLongLongOrDefault",
+            "headExcerpt",
+            "utf8PathString"
+          ],
+          "cross_calls": [
+            "beaconPath",
+            "envUnsignedLongLongOrDefault",
+            "headExcerpt",
+            "utf8PathString"
+          ],
+          "external_call_count": 29,
+          "win32_calls": 0
+        },
+        {
+          "name": "component_1",
+          "score": 25,
+          "loc": 1345,
+          "symbols": [
+            "AutomationController::init",
+            "AutomationController::refreshBeaconLifecycle",
+            "AutomationController::pruneStaleArtifactDirectories",
+            "AutomationController::appendRunLogEvent",
+            "AutomationController::initRunLog",
+            "AutomationController::poll",
+            "AutomationController::shutdown",
+            "AutomationController::writeBeaconFile",
+            "AutomationController::buildBeaconEntry",
+            "AutomationController::attachResponseEnvelope",
+            "AutomationController::buildV1Snapshot",
+            "AutomationController::removeBeaconEntry",
+            "AutomationController::markActivity",
+            "AutomationController::buildLightweightV1Snapshot"
+          ],
+          "helper_fan_in": [
+            "appendFile",
+            "beaconPath",
+            "compactJsonLinesTail",
+            "defaultRunArtifactRoot",
+            "envUnsignedLongLongOrDefault",
+            "headExcerpt",
+            "normalizeSnapshotForInspectRevision",
+            "parseBeaconInstancesPayload",
+            "readBeaconTick",
+            "responseFileHasSeq",
+            "revisionForJsonPayload",
+            "revisionForTextPayload",
+            "sanitizeFilePart",
+            "sanitizeJsonForDump",
+            "snapshotSelectionIncoherent",
+            "timestampForFilename",
+            "touchFile",
+            "utf8PathString"
+          ],
+          "cross_calls": [
+            "appendFile",
+            "beaconPath",
+            "compactJsonLinesTail",
+            "defaultRunArtifactRoot",
+            "envUnsignedLongLongOrDefault",
+            "headExcerpt",
+            "normalizeSnapshotForInspectRevision",
+            "parseBeaconInstancesPayload",
+            "readBeaconTick",
+            "responseFileHasSeq",
+            "revisionForJsonPayload",
+            "revisionForTextPayload",
+            "sanitizeFilePart",
+            "sanitizeJsonForDump",
+            "snapshotSelectionIncoherent",
+            "timestampForFilename",
+            "touchFile",
+            "utf8PathString"
+          ],
+          "external_call_count": 98,
+          "win32_calls": 0
+        },
+        {
+          "name": "misc",
+          "score": 25,
+          "loc": 1019,
+          "symbols": [
+            "AutomationController::init",
+            "AutomationController::initRunLog",
+            "AutomationController::appendRunLogEvent",
+            "AutomationController::cleanupArtifacts",
+            "AutomationController::attachResponseEnvelope",
+            "AutomationController::markActivity",
+            "AutomationController::refreshBeaconLifecycle",
+            "AutomationController::pruneStaleArtifactDirectories",
+            "AutomationController::poll",
+            "AutomationController::shutdown",
+            "AutomationController::writeBeaconFile",
+            "AutomationController::removeBeaconEntry"
+          ],
+          "helper_fan_in": [
+            "appendFile",
+            "beaconPath",
+            "compactJsonLinesTail",
+            "defaultRunArtifactRoot",
+            "envUnsignedLongLongOrDefault",
+            "headExcerpt",
+            "normalizeSnapshotForInspectRevision",
+            "parseBeaconInstancesPayload",
+            "readBeaconTick",
+            "responseFileHasSeq",
+            "revisionForJsonPayload",
+            "revisionForTextPayload",
+            "sanitizeFilePart",
+            "sanitizeJsonForDump",
+            "snapshotSelectionIncoherent",
+            "timestampForFilename",
+            "touchFile",
+            "utf8PathString"
+          ],
+          "cross_calls": [
+            "appendFile",
+            "beaconPath",
+            "buildBeaconEntry",
+            "buildLightweightV1Snapshot",
+            "buildV1Snapshot",
+            "compactJsonLinesTail",
+            "defaultRunArtifactRoot",
+            "envUnsignedLongLongOrDefault",
+            "headExcerpt",
+            "normalizeSnapshotForInspectRevision",
+            "parseBeaconInstancesPayload",
+            "readBeaconTick",
+            "responseFileHasSeq",
+            "revisionForJsonPayload",
+            "revisionForTextPayload",
+            "sanitizeFilePart",
+            "sanitizeJsonForDump",
+            "snapshotSelectionIncoherent",
+            "timestampForFilename",
+            "touchFile",
+            "utf8PathString"
+          ],
+          "external_call_count": 87,
+          "win32_calls": 0
+        },
+        {
+          "name": "single_poll",
+          "score": 25,
+          "loc": 585,
+          "symbols": [
+            "AutomationController::poll"
+          ],
+          "helper_fan_in": [
+            "appendFile",
+            "beaconPath",
+            "compactJsonLinesTail",
+            "headExcerpt",
+            "normalizeSnapshotForInspectRevision",
+            "responseFileHasSeq",
+            "revisionForJsonPayload",
+            "revisionForTextPayload",
+            "sanitizeJsonForDump",
+            "snapshotSelectionIncoherent",
+            "utf8PathString"
+          ],
+          "cross_calls": [
+            "appendFile",
+            "attachResponseEnvelope",
+            "beaconPath",
+            "buildLightweightV1Snapshot",
+            "buildV1Snapshot",
+            "compactJsonLinesTail",
+            "headExcerpt",
+            "markActivity",
+            "normalizeSnapshotForInspectRevision",
+            "refreshBeaconLifecycle",
+            "responseFileHasSeq",
+            "revisionForJsonPayload",
+            "revisionForTextPayload",
+            "sanitizeJsonForDump",
+            "snapshotSelectionIncoherent",
+            "utf8PathString"
+          ],
+          "external_call_count": 55,
+          "win32_calls": 0
+        }
+      ]
+    }
+  ]
+}
