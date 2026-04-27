@@ -19,6 +19,7 @@ real CLI can plug in DAB-backed callables.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -1064,8 +1065,27 @@ def _child_has_cli_option(args: Sequence[str], short_name: str, long_name: str) 
     return False
 
 
-def _child_args_with_loop_defaults(child_args: Sequence[str]) -> list[str]:
+def _child_has_any_cli_option(args: Sequence[str], *names: str) -> bool:
+    long_names = {name for name in names if name.startswith("--")}
+    for item in args:
+        if item in set(names):
+            return True
+        if any(item.startswith(long_name + "=") for long_name in long_names):
+            return True
+    return False
+
+
+def _child_args_with_loop_defaults(child_args: Sequence[str], *, provider: str = "codex") -> list[str]:
     normalized = list(child_args)
+    if str(provider).casefold() == "claude":
+        if not _child_has_any_cli_option(
+            normalized,
+            "--dangerously-skip-permissions",
+            "--permission-mode",
+            "--permissions",
+        ):
+            normalized = ["--dangerously-skip-permissions", *normalized]
+        return normalized
     if not _child_has_cli_option(normalized, "-s", "--sandbox"):
         normalized = ["--sandbox", "danger-full-access", *normalized]
     if not _child_has_cli_option(normalized, "-a", "--ask-for-approval"):
@@ -1288,6 +1308,10 @@ def _build_pwsh_launch_script(
     return "; ".join(bootstrap)
 
 
+def _powershell_encoded_command(script: str) -> str:
+    return base64.b64encode(script.encode("utf-16le")).decode("ascii")
+
+
 def _loop_title_prefix(provider: str = "codex") -> str:
     return "Claude Loop" if str(provider).casefold() == "claude" else DEFAULT_LAUNCH_TITLE_PREFIX
 
@@ -1346,19 +1370,9 @@ def _launch_pwsh_for_loop(
     launcher = popen_factory or subprocess.Popen
     popen_kwargs = {"env": env}
     if os.name == "nt" and visible_terminal:
-        command = [
-            "wt.exe",
-            "-w",
-            "WizardLoopSessions",
-            "new-tab",
-            "--title",
-            launch_title,
-            "-d",
-            os.getcwd(),
-            "powershell.exe",
-            "-Command",
-            launch_script,
-        ]
+        if hasattr(subprocess, "CREATE_NEW_CONSOLE"):
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+        command = ["powershell.exe", "-NoLogo", "-EncodedCommand", _powershell_encoded_command(launch_script)]
     else:
         if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
@@ -1603,9 +1617,10 @@ def run_wrapper_loop(
             return 2
         return run_cli(_loop_args_with_default_attach_mode(normalized_loop_args))
 
-    ensure_project_trust(os.getcwd())
-    normalized_child_args = _child_args_with_loop_defaults(normalized_child_args)
     provider = _provider_from_loop_args(normalized_loop_args, command_name)
+    if provider == "codex":
+        ensure_project_trust(os.getcwd())
+    normalized_child_args = _child_args_with_loop_defaults(normalized_child_args, provider=provider)
 
     session = _launch_pwsh_for_loop(
         normalized_child_args,
