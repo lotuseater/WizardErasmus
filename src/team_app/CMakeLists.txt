@@ -68,6 +68,7 @@ set(team_app_windows_sources
     app_window_session.cpp
     app_window_snapshot.cpp
     app_window_terminal.cpp
+    app_window_terminal_selection.cpp
     app_window_restore.cpp
     app_window_layout.cpp
     app_window_rendering.cpp
