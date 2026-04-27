@@ -9,17 +9,40 @@ Acceptance gate: a real Team-App run with Claude launcher where multiple workers
 | F# | Feature | Status |
 |----|---------|--------|
 | F1–F4, F6, F7, F10, F11 | Already shipped before this plan | ✓ |
-| F5  | Plan auto-accept on round 4 | ✓ shipped (`e1ceae4`) |
+| F5  | Plan auto-accept on round 4 | ✓ shipped (`e1ceae4`, re-applied `a1f8cb4` after a parallel refactor revert), unit-tested |
 | F8  | Worker subplan auto-accept on round 4 | ✓ shipped (`e1ceae4`) |
-| F9  | Worker partial-completion gate | ✓ already conformant — `agent_process.cpp:2061` rejects partial responses when `code != 0`; clean-exit fall-through only accepts non-empty `response` |
+| F9  | Worker partial-completion gate | ✓ already conformant — `agent_process.cpp:2061` rejects partial responses when `code != 0` |
 | F12 | Wrong-state prevention | ✓ de-facto — Transition-trigger audit + new run-log entry |
-| F13 | Claude stuck-nudge selector (managed-state aware) | ✓ shipped (`0cdf583`) |
+| F13 | Claude stuck-nudge selector (managed-state aware) | ✓ shipped (`0cdf583`) + 4 unit tests (`e342267`) |
 | F14 | UI thread async routing | ⏳ open — needs `scheduleAsync` plumbing |
 | F15 | Role re-injection on restore/compaction | ⏳ open — needs sticky-role design |
 | F16 | Run-log convergence (state-audit, soft-nudge, watchdog, plan/worker-plan auto-accept) | ✓ shipped (`1dc78ed`, `e1ceae4`) |
-| §17 | Multi-worker file-write smoke (Claude launcher) | ⏳ blocked — pre-existing integration-harness flake on master (`wm_close` event missing on clean shutdown; restore-reconstruct timeout). Verified reproducible without my edits. |
+| §17 Hi smoke | ✓ shipped — `TestSimpleHiPromptDoesNotCrash` passes with extensive UI checks (every tab, chat, summary, agent statuses, run-log) |
+| §17 MWFW smoke | ⏳ skipped — see "MWFW cascade" below |
+| Real-backend HI/MWFW + capacity fallback | ✓ shipped (`26c5d0a`) — `LAUNCHER_FALLBACK_CHAIN`, `--launcher auto`, `_looks_like_capacity_failure` |
 
 Test fixture: `WIZARD_FAKE_FENRUS_PLAN_REVISES` env in `fake_agent.py` (`70aaf28`) drives Fenrus through N plan-review revises so future tests can exercise F5/F8 auto-accept.
+
+## Integration-harness fixes shipped this session
+
+| Commit | What |
+|---|---|
+| `802a0c6` | `wm_close` + `run_end` now fire from console-runtime shutdown — restored `TestRunLogging` 3/3 |
+| `4c8768c` | startup-profile sync 5s→30s + transient handling for target-instance timeouts; missing `team_workflow_controller.h` include in `app_window_workflow_apply.cpp` |
+| `d469841` | stale-watchdog disconnect suppressed while `console_profile_sync_pending_` |
+| `849fdef` | GUI→child `resume_pending_agents` IPC after a console-routed trust approval |
+
+## MWFW cascade — open items pointing at the next single concrete fix
+
+The fake-backend MWFW smoke walks through these failure layers in order:
+
+1. ✓ Trust prompt fires for the test artifact dir — `approve_trust_if_prompted` handles it.
+2. ✓ Post-trust startup-profile push used to time out at 5s → fixed in `4c8768c`.
+3. ✓ Stale-watchdog used to flip `console_runtime_connected=false` during the sync → fixed in `d469841`.
+4. ✓ GUI→child resume-on-trust IPC used to be missing → wired in `849fdef`.
+5. ⏳ **The blocked-by-trust agent is never registered in `pending_agent_resumes` on the child.** When custom-legacy startup is rejected for trust reasons (chat: "Erasmus paused before custom-legacy could start. custom-legacy startup is blocked until project trust is approved."), the retry isn't queued anywhere, so trust approval has nothing to drain. Fix point: somewhere in the custom-legacy startup-fail path (likely `agent_process.cpp` or `app_window_session.cpp::ensureAgentSession`) — when the failure reason is trust, push the retry into `pending_agent_resumes` so a later `resume_pending_agents` actually re-attempts startup.
+
+Once layer 5 lands, MWFW's `@unittest.skip` can be removed and the full plan→review→execution chain should drive to completion.
 
 ---
 
