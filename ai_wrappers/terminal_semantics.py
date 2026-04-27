@@ -27,6 +27,10 @@ _CODEX_FAST_RESUME_PICKER = re.compile(
     r"\bFast\s+(?:resume|fork)\s+picker:\s+\d+\s+session\(s\)",
     re.IGNORECASE,
 )
+_CODEX_INTERRUPTED_MARKER = re.compile(
+    r"\bConversation interrupted\b",
+    re.IGNORECASE,
+)
 _CODEX_PLAIN_POWERSHELL = re.compile(
     r"(?:^|\n)\s*(?:PS [^\n>]+>|PowerShell \d|\s*Copyright \(C\))",
     re.IGNORECASE,
@@ -48,6 +52,14 @@ _CLAUDE_READY_MARKER = re.compile(
     r"(?:claude|sonnet|opus|type your message|enter to send|esc to cancel)",
     re.IGNORECASE,
 )
+_CLAUDE_PLAN_MODE_MARKER = re.compile(
+    r"(?:plan\s+mode|mode:\s*plan)\b",
+    re.IGNORECASE,
+)
+_CLAUDE_RATE_LIMIT_MARKER = re.compile(
+    r"(?:hit\s+your(?:\s+\w+){0,4}\s+limit|5-hour\s+limit\s+reached|usage\s+limit|rate\s+limit|limit\s+reached|resets?\s+\d{1,2}:\d{2}\s*(?:am|pm)?)",
+    re.IGNORECASE,
+)
 _CLAUDE_PLAIN_POWERSHELL = _CODEX_PLAIN_POWERSHELL
 
 
@@ -59,12 +71,19 @@ def current_prompt_region(snapshot: str, *, max_lines: int = 45) -> str:
     be based on the active tail.
     """
     lines = (snapshot or "").splitlines()
+    for index in range(len(lines) - 1, -1, -1):
+        if re.match(r"^\s*[-─]{8,}", lines[index]):
+            tail = "\n".join(lines[index + 1 :]).strip()
+            if tail:
+                return tail
     if len(lines) <= max_lines:
         return snapshot or ""
     return "\n".join(lines[-max_lines:])
 
 
 def classify_codex_terminal_state(snapshot: str) -> str:
+    if _CODEX_INTERRUPTED_MARKER.search(snapshot or ""):
+        return "interrupted"
     text = current_prompt_region(snapshot).strip()
     if not text:
         return "no_codex"
@@ -88,13 +107,19 @@ def classify_codex_terminal_state(snapshot: str) -> str:
 
 
 def classify_claude_terminal_state(snapshot: str) -> str:
+    if _CLAUDE_RATE_LIMIT_MARKER.search(snapshot or ""):
+        return "rate_limited"
     text = current_prompt_region(snapshot).strip()
     if not text:
         return "no_claude"
+    if _CLAUDE_RATE_LIMIT_MARKER.search(text):
+        return "rate_limited"
     if _CLAUDE_TRUST_MARKER.search(text):
         return "trust_prompt"
     if _CLAUDE_PERMISSION_MARKER.search(text) and _CODEX_NUMBERED_OPTION.search(text):
         return "approval_prompt"
+    if _CLAUDE_PLAN_MODE_MARKER.search(text) and not _CODEX_NUMBERED_OPTION.search(text):
+        return "plan_mode"
     if _CODEX_NUMBERED_OPTION.search(text):
         return "generic_question"
     if _CLAUDE_PLAIN_POWERSHELL.search(text) and not _CLAUDE_READY_MARKER.search(text):

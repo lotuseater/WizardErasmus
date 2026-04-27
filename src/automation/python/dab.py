@@ -258,6 +258,32 @@ class INPUT_RECORD(ctypes.Structure):
     ]
 
 
+class COORD(ctypes.Structure):
+    _fields_ = [
+        ("X", ctypes.c_short),
+        ("Y", ctypes.c_short),
+    ]
+
+
+class SMALL_RECT(ctypes.Structure):
+    _fields_ = [
+        ("Left", ctypes.c_short),
+        ("Top", ctypes.c_short),
+        ("Right", ctypes.c_short),
+        ("Bottom", ctypes.c_short),
+    ]
+
+
+class CONSOLE_SCREEN_BUFFER_INFO(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", COORD),
+        ("dwCursorPosition", COORD),
+        ("wAttributes", ctypes.wintypes.WORD),
+        ("srWindow", SMALL_RECT),
+        ("dwMaximumWindowSize", COORD),
+    ]
+
+
 KEY_EVENT = 0x0001
 LEFT_CTRL_PRESSED = 0x0008
 RIGHT_CTRL_PRESSED = 0x0004
@@ -287,6 +313,19 @@ kernel32.WriteConsoleInputW.argtypes = [
     ctypes.POINTER(ctypes.wintypes.DWORD),
 ]
 kernel32.WriteConsoleInputW.restype = ctypes.wintypes.BOOL
+kernel32.GetConsoleScreenBufferInfo.argtypes = [
+    ctypes.wintypes.HANDLE,
+    ctypes.POINTER(CONSOLE_SCREEN_BUFFER_INFO),
+]
+kernel32.GetConsoleScreenBufferInfo.restype = ctypes.wintypes.BOOL
+kernel32.ReadConsoleOutputCharacterW.argtypes = [
+    ctypes.wintypes.HANDLE,
+    ctypes.wintypes.LPWSTR,
+    ctypes.wintypes.DWORD,
+    COORD,
+    ctypes.POINTER(ctypes.wintypes.DWORD),
+]
+kernel32.ReadConsoleOutputCharacterW.restype = ctypes.wintypes.BOOL
 kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
 kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
 user32.VkKeyScanW.argtypes = [ctypes.wintypes.WCHAR]
@@ -2048,14 +2087,14 @@ def _console_records_for_text(text):
     return records
 
 
-def _with_attached_console(pid, callback):
+def _with_attached_console_handle(pid, device, access, callback):
     pid = int(pid)
     kernel32.FreeConsole()
     if not kernel32.AttachConsole(pid):
         raise RuntimeError(f"AttachConsole({pid}) failed: {ctypes.GetLastError()}")
     handle = kernel32.CreateFileW(
-        "CONIN$",
-        GENERIC_READ | GENERIC_WRITE,
+        device,
+        access,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         None,
         OPEN_EXISTING,
@@ -2064,12 +2103,21 @@ def _with_attached_console(pid, callback):
     )
     if handle in (0, INVALID_HANDLE_VALUE):
         kernel32.FreeConsole()
-        raise RuntimeError(f"CreateFileW(CONIN$) failed: {ctypes.GetLastError()}")
+        raise RuntimeError(f"CreateFileW({device}) failed: {ctypes.GetLastError()}")
     try:
         return callback(handle)
     finally:
         kernel32.CloseHandle(handle)
         kernel32.FreeConsole()
+
+
+def _with_attached_console(pid, callback):
+    return _with_attached_console_handle(
+        pid,
+        "CONIN$",
+        GENERIC_READ | GENERIC_WRITE,
+        callback,
+    )
 
 
 def _write_console_input(pid, records):
@@ -2088,6 +2136,52 @@ def _write_console_input(pid, records):
     return _with_attached_console(pid, writer)
 
 
+def _read_console_output(pid, max_lines=120):
+    max_lines = max(1, min(int(max_lines), 500))
+
+    def reader(handle):
+        info = CONSOLE_SCREEN_BUFFER_INFO()
+        if not kernel32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)):
+            raise RuntimeError(f"GetConsoleScreenBufferInfo failed: {ctypes.GetLastError()}")
+        width = max(1, int(info.dwSize.X))
+        height = max(1, int(info.dwSize.Y))
+        bottom = int(info.srWindow.Bottom)
+        if bottom < 0 or bottom >= height:
+            bottom = min(height - 1, max(0, int(info.dwCursorPosition.Y)))
+        top = max(0, bottom - max_lines + 1)
+        lines = []
+        for row in range(top, bottom + 1):
+            buffer = ctypes.create_unicode_buffer(width)
+            read = ctypes.wintypes.DWORD()
+            ok = kernel32.ReadConsoleOutputCharacterW(
+                handle,
+                buffer,
+                width,
+                COORD(0, row),
+                ctypes.byref(read),
+            )
+            if not ok:
+                raise RuntimeError(f"ReadConsoleOutputCharacterW failed: {ctypes.GetLastError()}")
+            lines.append("".join(buffer[: int(read.value)]).rstrip())
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        text = "\n".join(lines)
+        return {
+            "status": "ok",
+            "text": text,
+            "lines": lines,
+            "size": [width, height],
+            "window": [
+                int(info.srWindow.Left),
+                int(info.srWindow.Top),
+                int(info.srWindow.Right),
+                int(info.srWindow.Bottom),
+            ],
+        }
+
+    return _with_attached_console_handle(pid, "CONOUT$", GENERIC_READ, reader)
+
+
 def cmd_console_text(pid, text):
     """Inject literal text into a console input buffer without focusing its window."""
     try:
@@ -2104,6 +2198,15 @@ def cmd_console_keys(pid, keys):
         records = _console_records_for_keys(str(keys))
         result = _write_console_input(pid, records)
         j({"status": "ok", "method": "writeconsoleinput", "pid": int(pid), **result})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def cmd_console_read(pid, max_lines=120):
+    """Read a console screen buffer without focusing its window."""
+    try:
+        result = _read_console_output(pid, max_lines)
+        j({"status": "ok", "method": "readconsoleoutput", "pid": int(pid), **result})
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -3483,6 +3586,7 @@ def main():
         "post_text":       (cmd_post_text, 2),
         "console_text":    (cmd_console_text, 2),
         "console_keys":    (cmd_console_keys, 2),
+        "console_read":    (cmd_console_read, [1, 2]),
         # Element waiting
         "wait_element":    (cmd_wait_element, [2, 3]),
         # OCR

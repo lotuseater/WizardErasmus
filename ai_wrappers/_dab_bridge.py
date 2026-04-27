@@ -92,6 +92,10 @@ def dab_console_keys(pid: int, keys: str) -> Dict:
     return run_dab("console_keys", pid, keys, timeout=3)
 
 
+def dab_console_read(pid: int, max_lines: int = 120) -> Dict:
+    return run_dab("console_read", pid, max_lines, timeout=5)
+
+
 def dab_focus(hwnd: int) -> Dict:
     return run_dab("focus", hwnd)
 
@@ -233,8 +237,11 @@ def _press_keys_with_fallback(
     allow_window_message_fallback: bool = True,
 ) -> str:
     for pid in _candidate_console_pids(console_pid):
+        before = observer() if observer is not None else None
         key_result = dab_console_keys(pid, keys)
-        if _console_write_ok(key_result):
+        if _console_write_ok(key_result) and (
+            observer is None or _background_change_verified(observer, before)
+        ):
             return "console_success"
     if not allow_window_message_fallback:
         return "background_failed_no_focus"
@@ -272,6 +279,17 @@ def _console_write_ok(result: Dict) -> bool:
         return int(written) > 0
     except (TypeError, ValueError):
         return True
+
+
+def _console_read_text(console_pid: int | None) -> tuple[str, int] | None:
+    for pid in _candidate_console_pids(console_pid):
+        result = dab_console_read(pid)
+        if result.get("status") != "ok":
+            continue
+        text = str(result.get("text") or "").strip()
+        if text:
+            return text, pid
+    return None
 
 
 def _direct_child_processes(pid: int) -> list[dict]:
@@ -391,7 +409,7 @@ def build_dab_press_keys(
             observer=observer,
             console_pid=console_pid or None,
             allow_focus_fallback=allow_focus_fallback,
-            allow_window_message_fallback=not bool(session_id),
+            allow_window_message_fallback=True,
         )
         if session_id:
             managed_terminal.update_session(
@@ -447,6 +465,20 @@ def terminal_read_text(
     target_hwnd = session.get("hwnd")
     if target_hwnd is None:
         return {"status": "error", "msg": "managed terminal session has no hwnd", "session": session}
+    console_text = _console_read_text(int(session.get("process_pid") or 0))
+    if console_text is not None:
+        text, console_pid = console_text
+        managed_terminal.update_session(
+            str(session["session_id"]),
+            last_text_source="console",
+            last_console_read_pid=console_pid,
+        )
+        return {
+            "status": "ok",
+            "session": managed_terminal.load_session(str(session["session_id"])) or session,
+            "text": text,
+            "source": "console",
+        }
     text = dab_read_window_text(int(target_hwnd))
     source = "uia"
     if not text or _is_generic_terminal_chrome_text(text):
@@ -524,7 +556,7 @@ def terminal_send_keys(
         keys,
         observer=observer,
         console_pid=int(session.get("process_pid") or 0) or None,
-        allow_window_message_fallback=False,
+        allow_window_message_fallback=True,
     )
     managed_terminal.update_session(
         str(session["session_id"]),

@@ -155,6 +155,10 @@ def test_blind_console_attach_uses_console_injector_without_window_observer(monk
     monkeypatch.setattr(self_loop_attach._managed_terminal, "update_session", fake_update_session)
     monkeypatch.setattr("ai_wrappers._dab_bridge.build_dab_injector", fake_injector)
     monkeypatch.setattr("ai_wrappers._dab_bridge.build_dab_press_keys", fake_press)
+    monkeypatch.setattr(
+        "ai_wrappers._dab_bridge.terminal_read_text",
+        lambda session_id: {"status": "ok", "text": "Claude ready\nType your message"},
+    )
 
     rc = self_loop_attach.attach(
         session_id="sess-blind",
@@ -169,6 +173,52 @@ def test_blind_console_attach_uses_console_injector_without_window_observer(monk
     assert created[0]["provider"] == "claude"
     assert injected == ["go on", "go on"]
     assert updated[-1] == ("managed-blind", {"state": "self_loop_detached"})
+
+
+def test_blind_console_attach_reads_real_console_text_and_waits_on_claude_limit(monkeypatch):
+    created: list[dict] = []
+    updated: list[tuple[str, dict]] = []
+    injected: list[str] = []
+    sleeps: list[float] = []
+
+    def fake_create_session(**kwargs):
+        created.append(kwargs)
+        return {"session_id": "managed-blind-limit"}
+
+    def fake_update_session(session_id, **kwargs):
+        updated.append((session_id, kwargs))
+        return {"session_id": session_id, **kwargs}
+
+    def fake_injector(*_args, **_kwargs):
+        return lambda text: injected.append(text)
+
+    def fake_press(*_args, **_kwargs):
+        return lambda keys: injected.append(keys)
+
+    monkeypatch.setattr(self_loop_attach._managed_terminal, "create_session", fake_create_session)
+    monkeypatch.setattr(self_loop_attach._managed_terminal, "update_session", fake_update_session)
+    monkeypatch.setattr("ai_wrappers._dab_bridge.build_dab_injector", fake_injector)
+    monkeypatch.setattr("ai_wrappers._dab_bridge.build_dab_press_keys", fake_press)
+    monkeypatch.setattr(
+        "ai_wrappers._dab_bridge.terminal_read_text",
+        lambda session_id: {"status": "ok", "text": "You've hit your limit · resets 3:50am (Europe/Kiev)"},
+    )
+    monkeypatch.setattr(self_loop_attach.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    rc = self_loop_attach.attach(
+        session_id="sess-blind-limit",
+        target_hwnd=555,
+        target_pid=777,
+        target_provider="claude",
+        extra_loop_args=["--period", "1", "--max-ticks", "1", "--rate-limit-retry-margin", "0"],
+        blind_console=True,
+    )
+
+    assert rc == 0
+    assert created[0]["provider"] == "claude"
+    assert injected == ["go on"]
+    assert any(delay > 1.0 for delay in sleeps)
+    assert updated[-1] == ("managed-blind-limit", {"state": "self_loop_detached"})
 
 
 def test_attach_cleans_up_marker_when_loop_raises(monkeypatch):

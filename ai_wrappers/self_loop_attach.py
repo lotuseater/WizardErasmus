@@ -33,6 +33,8 @@ from typing import Iterable
 
 from ai_wrappers import managed_terminal as _managed_terminal
 from ai_wrappers.idle_watch_loop import (
+    DEFAULT_RATE_LIMIT_RETRY_MARGIN,
+    DEFAULT_RATE_LIMIT_FALLBACK_PERIOD,
     IdleWatchLoop,
     classify_terminal_state,
     default_menu_detector,
@@ -235,10 +237,22 @@ def attach(
     if blind_console:
         if target_pid is None or int(target_pid) <= 0:
             raise ValueError("blind_console attach requires target_pid")
-        from ai_wrappers._dab_bridge import build_dab_injector, build_dab_press_keys
+        from ai_wrappers._dab_bridge import (
+            build_dab_injector,
+            build_dab_press_keys,
+            terminal_read_text,
+        )
 
         ready_text = "Claude ready\nType your message" if str(target_provider).casefold() == "claude" else "Codex ready\nType your message"
-        observer = lambda: ready_text
+
+        def observer() -> str:
+            result = terminal_read_text(session_id=loop_session_id)
+            if result.get("status") == "ok":
+                text = str(result.get("text") or "").strip()
+                if text:
+                    return text
+            return ready_text
+
         injector = build_dab_injector(
             int(target_hwnd or 0),
             observer=observer,
@@ -254,6 +268,11 @@ def attach(
         max_ticks = None
         max_seconds = None
         text = "go on"
+        plan_mode_enter_keys = ""
+        plan_mode_exit_keys = "shift+{TAB}"
+        prompt_clear_keys = ""
+        rate_limit_retry_margin = DEFAULT_RATE_LIMIT_RETRY_MARGIN
+        rate_limit_fallback_period = DEFAULT_RATE_LIMIT_FALLBACK_PERIOD
         for index, item in enumerate(extra):
             if item == "--period" and index + 1 < len(extra):
                 period = float(extra[index + 1])
@@ -263,6 +282,16 @@ def attach(
                 max_seconds = float(extra[index + 1])
             elif item == "--text" and index + 1 < len(extra):
                 text = str(extra[index + 1])
+            elif item == "--plan-mode-enter-keys" and index + 1 < len(extra):
+                plan_mode_enter_keys = str(extra[index + 1])
+            elif item == "--plan-mode-exit-keys" and index + 1 < len(extra):
+                plan_mode_exit_keys = str(extra[index + 1])
+            elif item == "--prompt-clear-keys" and index + 1 < len(extra):
+                prompt_clear_keys = str(extra[index + 1])
+            elif item == "--rate-limit-retry-margin" and index + 1 < len(extra):
+                rate_limit_retry_margin = float(extra[index + 1])
+            elif item == "--rate-limit-fallback-period" and index + 1 < len(extra):
+                rate_limit_fallback_period = float(extra[index + 1])
         period = resolve_period(period)
         maybe_send_initial_nudge(
             observer,
@@ -270,8 +299,10 @@ def attach(
             press_keys=press_keys,
             nudge=text,
             plan_mode_prefix="",
+            plan_mode_enter_keys=plan_mode_enter_keys,
             provider=target_provider,
-            menu_detector=None,
+            menu_detector=default_menu_detector,
+            sleep_fn=time.sleep,
         )
         loop = IdleWatchLoop(
             observer=observer,
@@ -279,9 +310,15 @@ def attach(
             press_keys=press_keys,
             nudge=text,
             period=period,
-            menu_detector=None,
+            menu_detector=default_menu_detector,
             plan_mode_prefix="",
+            plan_mode_enter_keys=plan_mode_enter_keys,
+            prompt_clear_keys=prompt_clear_keys,
+            plan_mode_exit_keys=plan_mode_exit_keys,
+            rate_limit_retry_margin=rate_limit_retry_margin,
+            rate_limit_fallback_period=rate_limit_fallback_period,
             provider=target_provider,
+            sleep_fn=time.sleep,
         )
         try:
             return_code = 0

@@ -11,7 +11,9 @@ production default is 300 s. There is no escalation ladder.
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -42,6 +44,7 @@ from ai_wrappers.idle_watch_loop import (
     loop_wants_direct_cli,
     menu_snapshot_signature,
     maybe_send_initial_nudge,
+    parse_rate_limit_retry_delay,
     resolve_period,
     run_cli,
     run_wrapper_loop,
@@ -199,6 +202,9 @@ def _make_loop(
     menu_type_gap: float = 0.0,
     prompt_clear_keys: str = "",
     prompt_idle_timeout: float = DEFAULT_PROMPT_IDLE_TIMEOUT,
+    provider: str = "codex",
+    press_keys=None,
+    rate_limit_retry_margin: float = 30.0,
 ):
     clock = FakeClock()
     injections: list[tuple[float, str]] = []
@@ -218,6 +224,9 @@ def _make_loop(
         plan_mode_prefix=plan_mode_prefix,
         prompt_clear_keys=prompt_clear_keys,
         prompt_idle_timeout=prompt_idle_timeout,
+        rate_limit_retry_margin=rate_limit_retry_margin,
+        press_keys=press_keys,
+        provider=provider,
         clock=clock.monotonic,
         sleep_fn=clock.sleep,
     )
@@ -229,7 +238,7 @@ def _make_loop(
 def test_default_period_and_nudge_match_spec():
     assert DEFAULT_PERIOD == 300.0
     assert DEFAULT_NUDGE == "go on"
-    assert DEFAULT_PROMPT_CLEAR_KEYS == ""
+    assert DEFAULT_PROMPT_CLEAR_KEYS == "ctrl+u"
     assert DEFAULT_PROMPT_IDLE_TIMEOUT == 60.0
     assert DEFAULT_PLAN_MODE_STUCK_TIMEOUT == 60.0
     assert DEFAULT_PLAN_MODE_EXIT_KEYS == "shift+{TAB}"
@@ -283,7 +292,7 @@ Completed verification.
 
     assert clock.now == 60.0
     assert loop.last_event == "prompt_idle_injected"
-    assert [text for _, text in injections] == ["{ENTER}"]
+    assert [text for _, text in injections] == ["go on"]
 
 
 def test_non_prompt_silence_still_uses_full_period():
@@ -386,7 +395,7 @@ def test_plan_mode_prefix_is_typed_before_each_nudge():
     assert loop.nudge_count == 2
 
 
-def test_nudge_submits_existing_prompt_text_without_typing_over_it():
+def test_nudge_clears_stale_prompt_text_before_typing_go_on():
     clock = FakeClock()
     injections: list[str] = []
     keypresses: list[str] = []
@@ -403,8 +412,51 @@ def test_nudge_submits_existing_prompt_text_without_typing_over_it():
 
     loop.run(max_ticks=1)
 
+    assert keypresses == ["ctrl+u"]
+    assert injections == ["/plan", "go on"]
+
+
+def test_nudge_submits_loop_owned_prompt_text_without_retyping():
+    clock = FakeClock()
+    injections: list[str] = []
+    keypresses: list[str] = []
+    loop = IdleWatchLoop(
+        observer=_sequence_observer(["› go on"] * 20),
+        injector=lambda text: injections.append(text),
+        press_keys=lambda keys: keypresses.append(keys),
+        period=1.0,
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+
+    loop.run(max_ticks=1)
+
     assert keypresses == ["{ENTER}"]
     assert injections == []
+
+
+def test_interrupted_session_clears_stale_prompt_and_continues_immediately():
+    clock = FakeClock()
+    injections: list[str] = []
+    keypresses: list[str] = []
+    snapshot = "Conversation interrupted - tell the model what to do differently.\n\n› Find and fix a bug in @filename"
+    loop = IdleWatchLoop(
+        observer=_sequence_observer([snapshot] * 20),
+        injector=lambda text: injections.append(text),
+        press_keys=lambda keys: keypresses.append(keys),
+        period=300.0,
+        menu_detector=default_menu_detector,
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+
+    loop.run(max_ticks=1)
+
+    assert keypresses == ["ctrl+u"]
+    assert injections == ["go on"]
+    assert loop.last_event == "interrupted_recovered"
 
 
 def test_plan_mode_prefix_custom_command():
@@ -848,7 +900,7 @@ def test_plan_mode_waits_for_stuck_timeout_before_recovery():
 
 def test_stuck_plan_mode_cycles_to_default_mode_then_go_on():
     loop, _, injections = _make_loop(
-        snapshots=[PLAN_MODE_SNAPSHOT] * 50,
+        snapshots=[PLAN_MODE_SNAPSHOT] * 6 + ["Codex ready\n› "] * 20,
         period=300.0,
         menu_detector=default_menu_detector,
         menu_timeout=60.0,
@@ -857,6 +909,119 @@ def test_stuck_plan_mode_cycles_to_default_mode_then_go_on():
     assert [text for _, text in injections] == ["shift+{TAB}", DEFAULT_NUDGE]
     assert loop.nudge_count == 1
     assert loop.last_event == "plan_mode_recovered"
+
+
+def test_claude_plan_mode_cycles_to_default_mode_then_go_on():
+    keys: list[str] = []
+    loop, _, injections = _make_loop(
+        snapshots=["Claude Code\nPlan mode\nType your message"] * 6 + ["Claude Code\nType your message"] * 20,
+        period=300.0,
+        menu_detector=default_menu_detector,
+        menu_timeout=60.0,
+        provider="claude",
+        press_keys=keys.append,
+    )
+    loop.run(max_ticks=5)
+    assert keys == ["shift+{TAB}"]
+    assert [text for _, text in injections] == [DEFAULT_NUDGE]
+    assert loop.last_event == "plan_mode_recovered"
+
+
+def test_plan_mode_recovery_sends_go_on_in_same_tick_after_mode_change():
+    snapshots = ["Codex\nPlan mode\n› go on"] * 6 + [
+        "Codex\n› go on\n  default mode",
+        "Codex\n› go on\n  default mode",
+    ]
+    keys: list[str] = []
+    loop, _, injections = _make_loop(
+        snapshots=snapshots,
+        period=300.0,
+        menu_detector=default_menu_detector,
+        menu_timeout=60.0,
+        prompt_idle_timeout=9999.0,
+        press_keys=keys.append,
+    )
+
+    loop.run(max_ticks=5)
+
+    assert keys == ["shift+{TAB}", "{ENTER}"]
+    assert [text for _, text in injections] == []
+    assert loop.last_event == "plan_mode_recovered"
+
+
+def test_plan_mode_recovery_does_not_go_on_if_mode_did_not_change():
+    keys: list[str] = []
+    loop, _, injections = _make_loop(
+        snapshots=["Codex\nPlan mode\n› go on"] * 20,
+        period=300.0,
+        menu_detector=default_menu_detector,
+        menu_timeout=60.0,
+        prompt_idle_timeout=9999.0,
+        press_keys=keys.append,
+    )
+
+    loop.run(max_ticks=5)
+
+    assert keys == ["shift+{TAB}", "shift+{TAB}", "shift+{TAB}"]
+    assert injections == []
+    assert loop.last_event == "plan_mode_recovered"
+
+
+def test_claude_rate_limit_sleeps_until_reset_then_retries():
+    loop, clock, injections = _make_loop(
+        snapshots=["You've hit your limit"] * 10,
+        period=300.0,
+        menu_detector=default_menu_detector,
+        provider="claude",
+        rate_limit_retry_margin=0.0,
+    )
+    loop.run(max_ticks=1)
+    assert clock.sleep_calls == [15.0, 1800.0]
+    assert [text for _, text in injections] == [DEFAULT_NUDGE]
+    assert loop.last_event == "rate_limit_wait"
+
+
+def test_parse_rate_limit_retry_delay_uses_reset_timezone():
+    now = datetime(2026, 4, 27, 3, 40, tzinfo=ZoneInfo("Europe/Kiev"))
+    delay = parse_rate_limit_retry_delay(
+        "You've hit your limit · resets 3:50am (Europe/Kiev)",
+        now=now,
+        margin=30.0,
+    )
+    assert delay == 630.0
+
+
+def test_parse_rate_limit_retry_delay_accepts_future_date_variants():
+    now = datetime(2026, 4, 27, 3, 40, tzinfo=ZoneInfo("Europe/Kiev"))
+
+    assert parse_rate_limit_retry_delay(
+        "You've hit your limit · resets Apr 29, 2026 at 3:50am (Europe/Kiev)",
+        now=now,
+        margin=0.0,
+    ) == 173400.0
+    assert parse_rate_limit_retry_delay(
+        "usage limit reached; resets 2026-04-28 15:05 (Europe/Kiev)",
+        now=now,
+        margin=0.0,
+    ) == 127500.0
+    assert parse_rate_limit_retry_delay(
+        "You've hit your weekly limit · resets Mon 12:00am",
+        now=now,
+        margin=0.0,
+    ) == 591600.0
+
+
+def test_parse_rate_limit_retry_delay_supports_relative_reset_and_fallback():
+    assert parse_rate_limit_retry_delay(
+        "Usage limit reached; resets in 2 hours 15 minutes",
+        default_delay=1800.0,
+        margin=30.0,
+    ) == 8130.0
+    assert parse_rate_limit_retry_delay(
+        "You've hit your limit",
+        default_delay=1800.0,
+        margin=30.0,
+    ) == 1800.0
 
 
 def test_plain_shell_snapshot_blocks_injection_until_codex_is_ready():
@@ -1443,12 +1608,30 @@ def test_maybe_send_initial_nudge_sends_plan_prefix_then_nudge():
     assert sleeps == [0.5]
 
 
-def test_maybe_send_initial_nudge_submits_existing_prompt_text():
+def test_maybe_send_initial_nudge_clears_stale_prompt_text():
     injections: list[str] = []
     keypresses: list[str] = []
 
     sent = maybe_send_initial_nudge(
         lambda: "Codex session ready\n› Summarize recent commits",
+        injections.append,
+        press_keys=keypresses.append,
+        nudge="go on",
+        plan_mode_prefix="/plan",
+        sleep_fn=lambda _seconds: None,
+    )
+
+    assert sent is True
+    assert keypresses == ["ctrl+u"]
+    assert injections == ["/plan", "go on"]
+
+
+def test_maybe_send_initial_nudge_submits_loop_owned_prompt_text():
+    injections: list[str] = []
+    keypresses: list[str] = []
+
+    sent = maybe_send_initial_nudge(
+        lambda: "Codex session ready\n› go on",
         injections.append,
         press_keys=keypresses.append,
         nudge="go on",

@@ -26,7 +26,9 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from ai_wrappers import managed_terminal
@@ -44,7 +46,10 @@ DEFAULT_NUDGE: str = "go on"
 DEFAULT_MENU_TIMEOUT: float = 60.0
 DEFAULT_PLAN_MODE_STUCK_TIMEOUT: float = 60.0
 DEFAULT_PLAN_MODE_EXIT_KEYS: str = "shift+{TAB}"
+DEFAULT_PLAN_MODE_ENTER_KEYS: str = ""
 DEFAULT_PROMPT_IDLE_TIMEOUT: float = 60.0
+DEFAULT_RATE_LIMIT_RETRY_MARGIN: float = 30.0
+DEFAULT_RATE_LIMIT_FALLBACK_PERIOD: float = 1800.0
 # How often we re-check the terminal while a menu detector is active.
 # Decoupled from ``period`` so the menu answer still fires close to the
 # 60 s mark even when the silence-nudge period is 5 min. 15 s is a
@@ -74,7 +79,7 @@ TEAM_APP_MAX_PERIOD: float = 90.0
 # through --plan-mode-prefix, but it is opt-in so loops do not trap resumed
 # implementation sessions in read-only Plan mode.
 DEFAULT_PLAN_MODE_PREFIX: str = ""
-DEFAULT_PROMPT_CLEAR_KEYS: str = ""
+DEFAULT_PROMPT_CLEAR_KEYS: str = "ctrl+u"
 DEFAULT_PERMISSIONS_BOOTSTRAP: str = "/permissions"
 DEFAULT_LAUNCH_COMMAND: str = "codex"
 DEFAULT_LAUNCH_TITLE_PREFIX: str = "Codex Loop"
@@ -97,6 +102,7 @@ _LOOP_OPTION_ARITY: dict[str, int] = {
     "--menu-dummy": 1,
     "--max-seconds": 1,
     "--plan-mode-prefix": 1,
+    "--plan-mode-enter-keys": 1,
     "--prompt-clear-keys": 1,
     "--no-plan-mode-switch": 0,
     "--initial-nudge": 0,
@@ -104,6 +110,8 @@ _LOOP_OPTION_ARITY: dict[str, int] = {
     "--with-bootstrap": 0,
     "--provider": 1,
     "--prompt-idle-timeout": 1,
+    "--rate-limit-retry-margin": 1,
+    "--rate-limit-fallback-period": 1,
     "--help": 0,
     "-h": 0,
 }
@@ -376,6 +384,196 @@ def active_prompt_text(snapshot: str) -> str:
     return ""
 
 
+def _is_loop_owned_prompt_text(value: str, nudge: str) -> bool:
+    return _WS.sub(" ", (value or "").strip()).casefold() == _WS.sub(" ", (nudge or "").strip()).casefold()
+
+
+_RESET_CLAUSE_MARKER = re.compile(r"\bresets?\b(?P<body>.{0,160})", re.IGNORECASE | re.DOTALL)
+_RESET_TIME_MARKER = re.compile(
+    r"(?<![-/\d])(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>a\.?m\.?|p\.?m\.?)\b"
+    r"|(?<![-/\d])(?P<hour24>\d{1,2}):(?P<minute24>\d{2})(?![-/\d])",
+    re.IGNORECASE,
+)
+_RESET_TZ_MARKER = re.compile(r"\((?P<tz>[A-Za-z_]+/[A-Za-z0-9_+\-]+)\)")
+_RESET_ISO_DATE_MARKER = re.compile(
+    r"\b(?P<year>\d{4})[-/](?P<month>\d{1,2})[-/](?P<day>\d{1,2})\b"
+)
+_RESET_NUMERIC_DATE_MARKER = re.compile(
+    r"\b(?P<month>\d{1,2})[-/](?P<day>\d{1,2})(?:[-/](?P<year>\d{2,4}))?\b"
+)
+_MONTHS = {
+    name: index
+    for index, names in enumerate(
+        (
+            ("jan", "january"),
+            ("feb", "february"),
+            ("mar", "march"),
+            ("apr", "april"),
+            ("may",),
+            ("jun", "june"),
+            ("jul", "july"),
+            ("aug", "august"),
+            ("sep", "sept", "september"),
+            ("oct", "october"),
+            ("nov", "november"),
+            ("dec", "december"),
+        ),
+        start=1,
+    )
+    for name in names
+}
+_WEEKDAYS = {
+    name: index
+    for index, names in enumerate(
+        (
+            ("mon", "monday"),
+            ("tue", "tues", "tuesday"),
+            ("wed", "wednesday"),
+            ("thu", "thur", "thurs", "thursday"),
+            ("fri", "friday"),
+            ("sat", "saturday"),
+            ("sun", "sunday"),
+        )
+    )
+    for name in names
+}
+_MONTH_DATE_MARKER = re.compile(
+    r"\b(?:(?P<month_name>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(?P<year>\d{4}))?|(?P<day2>\d{1,2})(?:st|nd|rd|th)?\s+(?P<month_name2>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\.?)(?:,?\s+(?P<year2>\d{4}))?)\b",
+    re.IGNORECASE,
+)
+_WEEKDAY_MARKER = re.compile(
+    r"\b(?P<weekday>mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday|rday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b",
+    re.IGNORECASE,
+)
+_RELATIVE_RESET_MARKER = re.compile(
+    r"\b(?:in|after)\s+(?:(?P<hours>\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours))?\s*(?:(?P<minutes>\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes))?\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_reset_year(year_text: str | None, current_year: int) -> int:
+    if not year_text:
+        return current_year
+    year = int(year_text)
+    if year < 100:
+        year += 2000
+    return year
+
+
+def _parse_reset_date(body: str, current: datetime) -> Optional[tuple[int, int, int]]:
+    match = _RESET_ISO_DATE_MARKER.search(body)
+    if match:
+        return int(match.group("year")), int(match.group("month")), int(match.group("day"))
+    match = _MONTH_DATE_MARKER.search(body)
+    if match:
+        month_name = (match.group("month_name") or match.group("month_name2") or "").casefold()
+        month = _MONTHS.get(month_name[:3], 0)
+        day = int(match.group("day") or match.group("day2"))
+        year = _normalize_reset_year(match.group("year") or match.group("year2"), current.year)
+        if month:
+            return year, month, day
+    match = _RESET_NUMERIC_DATE_MARKER.search(body)
+    if match:
+        month = int(match.group("month"))
+        day = int(match.group("day"))
+        year = _normalize_reset_year(match.group("year"), current.year)
+        return year, month, day
+    return None
+
+
+def _parse_reset_weekday(body: str, current: datetime) -> Optional[datetime]:
+    match = _WEEKDAY_MARKER.search(body)
+    if not match:
+        return None
+    target = _WEEKDAYS.get(match.group("weekday").casefold()[:3])
+    if target is None:
+        return None
+    days_ahead = (target - current.weekday()) % 7
+    return current + timedelta(days=days_ahead)
+
+
+def _parse_relative_reset_delay(body: str, margin: float) -> Optional[float]:
+    for match in _RELATIVE_RESET_MARKER.finditer(body):
+        hours_text = match.group("hours")
+        minutes_text = match.group("minutes")
+        if not hours_text and not minutes_text:
+            continue
+        hours = float(hours_text or 0.0)
+        minutes = float(minutes_text or 0.0)
+        return max(0.0, hours * 3600.0 + minutes * 60.0 + float(margin))
+    return None
+
+
+def parse_rate_limit_retry_delay(
+    snapshot: str,
+    *,
+    now: Optional[datetime] = None,
+    default_delay: float = DEFAULT_PERIOD,
+    margin: float = DEFAULT_RATE_LIMIT_RETRY_MARGIN,
+) -> float:
+    """Return seconds to wait before retrying a visible CLI rate-limit reset."""
+    clause = _RESET_CLAUSE_MARKER.search(snapshot or "")
+    body = clause.group("body") if clause else (snapshot or "")
+    match = _RESET_TIME_MARKER.search(body)
+    if not match:
+        relative_delay = _parse_relative_reset_delay(body, margin)
+        if relative_delay is not None:
+            return relative_delay
+        return max(0.0, float(default_delay))
+    tz_match = _RESET_TZ_MARKER.search(body)
+    tz_name = (tz_match.group("tz") if tz_match else "").strip()
+    tz = None
+    if tz_name:
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = None
+    current = now or datetime.now(tz)
+    if tz is not None and current.tzinfo is None:
+        current = current.replace(tzinfo=tz)
+    elif tz is not None:
+        current = current.astimezone(tz)
+    hour_text = match.group("hour") or match.group("hour24")
+    minute_text = match.group("minute") or match.group("minute24") or "0"
+    hour = int(hour_text)
+    minute = int(minute_text)
+    ampm = (match.group("ampm") or "").replace(".", "").casefold()
+    if ampm == "pm" and hour < 12:
+        hour += 12
+    elif ampm == "am" and hour == 12:
+        hour = 0
+    if hour > 23 or minute > 59:
+        return max(0.0, float(default_delay))
+    date_part = _parse_reset_date(body[: match.start()] + " " + body[match.end() :], current)
+    weekday_part = _parse_reset_weekday(body[: match.start()] + " " + body[match.end() :], current)
+    try:
+        if date_part:
+            year, month, day = date_part
+            reset = current.replace(
+                year=year,
+                month=month,
+                day=day,
+                hour=hour,
+                minute=minute,
+                second=0,
+                microsecond=0,
+            )
+        elif weekday_part:
+            reset = weekday_part.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        else:
+            reset = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    except ValueError:
+        return max(0.0, float(default_delay))
+    if reset <= current:
+        if date_part:
+            reset += timedelta(days=365)
+        elif weekday_part:
+            reset += timedelta(days=7)
+        else:
+            reset += timedelta(days=1)
+    return max(0.0, (reset - current).total_seconds() + float(margin))
+
+
 def _menu_navigation_keys(snapshot: str, decision: MenuDecision) -> list[str]:
     if decision.target_number is None:
         return ["{DOWN}"] * decision.down_presses
@@ -404,10 +602,13 @@ class IdleWatchLoop:
     menu_poll_period: float = DEFAULT_MENU_POLL_PERIOD
     menu_type_gap: float = 0.5  # pause between arrow-Enter and the override text
     plan_mode_prefix: str = DEFAULT_PLAN_MODE_PREFIX
+    plan_mode_enter_keys: str = DEFAULT_PLAN_MODE_ENTER_KEYS
     prompt_clear_keys: str = DEFAULT_PROMPT_CLEAR_KEYS
     plan_mode_stuck_timeout: float = DEFAULT_PLAN_MODE_STUCK_TIMEOUT
     plan_mode_exit_keys: str = DEFAULT_PLAN_MODE_EXIT_KEYS
     prompt_idle_timeout: float = DEFAULT_PROMPT_IDLE_TIMEOUT
+    rate_limit_retry_margin: float = DEFAULT_RATE_LIMIT_RETRY_MARGIN
+    rate_limit_fallback_period: float = DEFAULT_RATE_LIMIT_FALLBACK_PERIOD
     provider: str = "codex"  # which classifier to use ("codex" | "claude")
     baseline: Optional[str] = None
     nudge_count: int = 0
@@ -528,16 +729,45 @@ class IdleWatchLoop:
         self._menu_snapshot = None
 
     def _recover_stuck_plan_mode(self, snapshot: str) -> None:
+        latest_snapshot = snapshot
         if self.plan_mode_exit_keys:
-            self._send_keys(self.plan_mode_exit_keys)
-            latest_snapshot = self._wait_for_snapshot_change(snapshot)
-            if latest_snapshot:
-                self.baseline = latest_snapshot
+            for _ in range(3):
+                self._send_keys(self.plan_mode_exit_keys)
+                latest_snapshot = self._wait_for_snapshot_change(latest_snapshot)
+                if latest_snapshot:
+                    self.baseline = latest_snapshot
+                if classify_terminal_state(latest_snapshot, self.menu_detector, self.provider) != "plan_mode":
+                    break
+                if self.menu_type_gap:
+                    self.sleep_fn(self.menu_type_gap)
+        if classify_terminal_state(latest_snapshot, self.menu_detector, self.provider) == "plan_mode":
+            self.plan_mode_first_seen = self.clock()
+            return
         if self.menu_type_gap:
             self.sleep_fn(self.menu_type_gap)
+        prompt_text = active_prompt_text(latest_snapshot)
+        if prompt_text and not _is_loop_owned_prompt_text(prompt_text, self.nudge) and self.prompt_clear_keys:
+            self._send_keys(self.prompt_clear_keys)
+            if self.menu_type_gap:
+                self.sleep_fn(self.menu_type_gap)
+        elif prompt_text and _is_loop_owned_prompt_text(prompt_text, self.nudge):
+            self._send_keys("{ENTER}")
+            self.nudge_count += 1
+            self.plan_mode_first_seen = None
+            return
         self.injector(self.nudge)
         self.nudge_count += 1
         self.plan_mode_first_seen = None
+
+    def _recover_rate_limit(self, snapshot: str) -> None:
+        delay = parse_rate_limit_retry_delay(
+            snapshot,
+            default_delay=self.rate_limit_fallback_period,
+            margin=self.rate_limit_retry_margin,
+        )
+        self.sleep_fn(delay)
+        self.injector(self.nudge)
+        self.nudge_count += 1
 
     def effective_poll_period(self) -> float:
         """Short poll cadence when a menu detector is wired up, else period.
@@ -559,18 +789,21 @@ class IdleWatchLoop:
         return True
 
     def _inject_nudge(self) -> None:
-        if active_prompt_text(self.observer()):
+        prompt_text = active_prompt_text(self.observer())
+        if prompt_text and _is_loop_owned_prompt_text(prompt_text, self.nudge):
             self._send_keys("{ENTER}")
             self.nudge_count += 1
             return
-        if self.prompt_clear_keys:
+        if prompt_text and self.prompt_clear_keys:
             self._send_keys(self.prompt_clear_keys)
+        if self.plan_mode_enter_keys:
+            self._send_keys(self.plan_mode_enter_keys)
+            if self.menu_type_gap:
+                self.sleep_fn(self.menu_type_gap)
         if self.plan_mode_prefix:
             self.injector(self.plan_mode_prefix)
             if self.menu_type_gap:
                 self.sleep_fn(self.menu_type_gap)
-            if self.prompt_clear_keys:
-                self._send_keys(self.prompt_clear_keys)
         self.injector(self.nudge)
         self.nudge_count += 1
 
@@ -585,6 +818,35 @@ class IdleWatchLoop:
         self.sleep_fn(self.effective_poll_period())
 
         current = self.observer()
+        terminal_state = classify_terminal_state(current, self.menu_detector, self.provider)
+        if terminal_state == "rate_limited":
+            self._recover_rate_limit(current)
+            self.baseline = self.observer()
+            self._refresh_menu_tracking(self.baseline)
+            self.silence_start = self.clock()
+            self._record("rate_limit_wait")
+            return "rate_limit_wait"
+        if terminal_state == "interrupted":
+            self._inject_nudge()
+            self.baseline = self.observer()
+            self._refresh_menu_tracking(self.baseline)
+            self.silence_start = self.clock()
+            self._record("interrupted_recovered")
+            return "interrupted_recovered"
+        if terminal_state == "plan_mode":
+            if self.plan_mode_first_seen is None:
+                self.plan_mode_first_seen = self.clock()
+            if (self.clock() - self.plan_mode_first_seen) >= self.plan_mode_stuck_timeout:
+                self._recover_stuck_plan_mode(current)
+                self.baseline = self.observer()
+                self._refresh_menu_tracking(self.baseline)
+                self.silence_start = self.clock()
+                self._record("plan_mode_recovered")
+                return "plan_mode_recovered"
+            self.baseline = current
+            self._refresh_menu_tracking(current)
+            self._record("plan_mode_wait")
+            return "plan_mode_wait"
         if not self._same_effective_snapshot(current):
             self.baseline = current
             self._refresh_menu_tracking(current)
@@ -593,7 +855,6 @@ class IdleWatchLoop:
             self._record("changed")
             return "changed"
 
-        terminal_state = classify_terminal_state(current, self.menu_detector, self.provider)
         if terminal_state == "no_codex":
             self.baseline = current
             self._refresh_menu_tracking(current)
@@ -601,18 +862,6 @@ class IdleWatchLoop:
             self.silence_start = self.clock()
             self._record("no_codex_wait")
             return "no_codex_wait"
-        if terminal_state == "plan_mode":
-            if self.plan_mode_first_seen is None:
-                self.plan_mode_first_seen = self.clock()
-            if (self.clock() - self.plan_mode_first_seen) >= self.plan_mode_stuck_timeout:
-                self._recover_stuck_plan_mode(self.baseline or current)
-                self.baseline = self.observer()
-                self._refresh_menu_tracking(self.baseline)
-                self.silence_start = self.clock()
-                self._record("plan_mode_recovered")
-                return "plan_mode_recovered"
-            self._record("plan_mode_wait")
-            return "plan_mode_wait"
         if terminal_state == "resume_picker":
             self.baseline = current
             self._refresh_menu_tracking(current)
@@ -1244,6 +1493,10 @@ def classify_terminal_state(
             return "question"
         if state == "no_claude":
             return "no_codex"
+        if state == "plan_mode":
+            return "plan_mode"
+        if state == "rate_limited":
+            return "rate_limited"
         # claude_ready or any other recognized "ready" state
         if menu_detector is not None and menu_detector(snapshot) is not None:
             return "question"
@@ -1253,6 +1506,8 @@ def classify_terminal_state(
         return "resume_picker"
     if state in {"sandbox_setup", "trust_prompt", "permissions_prompt", "plan_prompt", "generic_question"}:
         return "question"
+    if state == "interrupted":
+        return "interrupted"
     if state == "plan_mode":
         return "plan_mode"
     if state == "no_codex":
@@ -1404,6 +1659,9 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
                    help="Slash-command typed before each silence nudge to "
                         "switch Codex into plan mode. Empty by default; "
                         "pass '/plan' to opt in.")
+    p.add_argument("--plan-mode-enter-keys", type=str, default=DEFAULT_PLAN_MODE_ENTER_KEYS,
+                   help="Keys pressed before each silence nudge to enter plan mode. "
+                        "Empty by default; use shift+{TAB} for Claude/Codex plan toggles.")
     p.add_argument("--prompt-clear-keys", type=str, default=DEFAULT_PROMPT_CLEAR_KEYS,
                    help=f"Keys pressed before loop-typed prompt text to clear "
                         f"stale input (default {DEFAULT_PROMPT_CLEAR_KEYS!r}). "
@@ -1415,6 +1673,12 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
     p.add_argument("--prompt-idle-timeout", type=float, default=DEFAULT_PROMPT_IDLE_TIMEOUT,
                    help=f"Seconds an unchanged ready prompt may sit before a fast nudge "
                         f"(default {int(DEFAULT_PROMPT_IDLE_TIMEOUT)}).")
+    p.add_argument("--rate-limit-retry-margin", type=float, default=DEFAULT_RATE_LIMIT_RETRY_MARGIN,
+                   help=f"Extra seconds to wait after a parsed rate-limit reset time "
+                        f"(default {int(DEFAULT_RATE_LIMIT_RETRY_MARGIN)}).")
+    p.add_argument("--rate-limit-fallback-period", type=float, default=DEFAULT_RATE_LIMIT_FALLBACK_PERIOD,
+                   help=f"Seconds to wait before retrying a rate-limit message whose "
+                        f"reset time cannot be parsed (default {int(DEFAULT_RATE_LIMIT_FALLBACK_PERIOD)}).")
     p.add_argument("--no-bootstrap", action="store_true",
                    help="Skip the Codex-flavoured permissions bootstrap "
                         "(/permissions + 'Full' selection). Use when the agent "
@@ -1472,10 +1736,18 @@ def _build_dab_triple(
         build_dab_observer,
         build_dab_injector,
         build_dab_press_keys,
+        terminal_read_text,
     )
 
     resolved = int(hwnd) if hwnd is not None else _resolve_window(window_regex or "", session_id=session_id)
-    observer = build_dab_observer(resolved)
+    if session_id:
+        def observer() -> str:
+            result = terminal_read_text(session_id=str(session_id))
+            if result.get("status") == "ok":
+                return str(result.get("text") or "")
+            return build_dab_observer(resolved)()
+    else:
+        observer = build_dab_observer(resolved)
     return (
         observer,
         build_dab_injector(
@@ -1528,6 +1800,7 @@ def maybe_send_initial_nudge(
     press_keys: Optional[Callable[[str], None]] = None,
     nudge: str,
     plan_mode_prefix: str = "",
+    plan_mode_enter_keys: str = DEFAULT_PLAN_MODE_ENTER_KEYS,
     prompt_clear_keys: str = DEFAULT_PROMPT_CLEAR_KEYS,
     provider: str = "codex",
     menu_detector: Optional[Callable[[str], Optional[MenuDecision]]] = default_menu_detector,
@@ -1537,20 +1810,23 @@ def maybe_send_initial_nudge(
     snapshot = observer()
     if classify_terminal_state(snapshot, menu_detector, provider) != "codex":
         return False
-    if active_prompt_text(snapshot):
+    prompt_text = active_prompt_text(snapshot)
+    if prompt_text and _is_loop_owned_prompt_text(prompt_text, nudge):
         if press_keys is not None:
             press_keys("{ENTER}")
         else:
             injector("{ENTER}")
         return True
-    if prompt_clear_keys and press_keys is not None:
+    if prompt_text and prompt_clear_keys and press_keys is not None:
         press_keys(prompt_clear_keys)
+    if plan_mode_enter_keys and press_keys is not None:
+        press_keys(plan_mode_enter_keys)
+        if menu_type_gap:
+            sleep_fn(menu_type_gap)
     if plan_mode_prefix:
         injector(plan_mode_prefix)
         if menu_type_gap:
             sleep_fn(menu_type_gap)
-        if prompt_clear_keys and press_keys is not None:
-            press_keys(prompt_clear_keys)
     injector(nudge)
     return True
 
@@ -1589,6 +1865,7 @@ def run_cli(argv: Sequence[str]) -> int:
             press_keys=press_keys,
             nudge=args.text,
             plan_mode_prefix=plan_prefix,
+            plan_mode_enter_keys=args.plan_mode_enter_keys,
             prompt_clear_keys=args.prompt_clear_keys,
             provider=args.provider,
             menu_detector=menu_detector,
@@ -1603,8 +1880,11 @@ def run_cli(argv: Sequence[str]) -> int:
         menu_timeout=args.menu_timeout,
         menu_poll_period=args.menu_poll_period,
         plan_mode_prefix=plan_prefix,
+        plan_mode_enter_keys=args.plan_mode_enter_keys,
         prompt_clear_keys=args.prompt_clear_keys,
         prompt_idle_timeout=args.prompt_idle_timeout,
+        rate_limit_retry_margin=args.rate_limit_retry_margin,
+        rate_limit_fallback_period=args.rate_limit_fallback_period,
         provider=args.provider,
     )
     loop.run(max_ticks=args.max_ticks, max_seconds=args.max_seconds)

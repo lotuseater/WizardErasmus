@@ -10,6 +10,7 @@ from ai_wrappers.terminal_semantics import (
 
 def test_classify_codex_terminal_state_variants():
     assert classify_codex_terminal_state("PS C:\\repo> ") == "no_codex"
+    assert classify_codex_terminal_state("Conversation interrupted\n› Find and fix a bug") == "interrupted"
     assert classify_codex_terminal_state("Trust this project?\n› 1. Yes") == "trust_prompt"
     assert classify_codex_terminal_state(
         "Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit"
@@ -28,6 +29,10 @@ def test_classify_claude_terminal_state_variants():
         "Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit"
     ) == "trust_prompt"
     assert classify_claude_terminal_state("Would you like to approve this?\n› 1. Allow once\n  2. Always allow") == "approval_prompt"
+    assert classify_claude_terminal_state("You've hit your limit · resets 3:50am (Europe/Kiev)") == "rate_limited"
+    assert classify_claude_terminal_state("You've hit your weekly limit · resets Mon 12:00am") == "rate_limited"
+    assert classify_claude_terminal_state("5-hour limit reached - resets 11:00 PM") == "rate_limited"
+    assert classify_claude_terminal_state("Claude Code\nPlan mode\nType your message") == "plan_mode"
     assert classify_claude_terminal_state("Claude Opus ready\nType your message") == "claude_ready"
 
 

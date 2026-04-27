@@ -130,6 +130,38 @@ def test_build_dab_injector_prefers_console_input_for_managed_session(monkeypatc
     assert calls == [("console_text", "/permissions"), ("console_text", "\r"), ("console_keys", "{ENTER}")]
 
 
+def test_terminal_read_text_prefers_console_buffer_for_managed_session(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="claude",
+        command_name="claude",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Claude Loop Console",
+        transport="dab-background-first",
+        capabilities=["read_text"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_console_read",
+        lambda pid: {"status": "ok", "text": "You've hit your limit · resets Apr 28, 2026 3:50am (Europe/Kiev)"},
+    )
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_read_window_text",
+        lambda hwnd: (_ for _ in ()).throw(AssertionError("console buffer should be used before UIA")),
+    )
+
+    result = dab_bridge.terminal_read_text(session_id=str(session["session_id"]))
+
+    assert result["status"] == "ok"
+    assert result["source"] == "console"
+    assert "hit your limit" in result["text"]
+    refreshed = managed_terminal.load_session(str(session["session_id"]))
+    assert refreshed["last_text_source"] == "console"
+
+
 def test_console_injection_waits_for_slow_terminal_refresh(monkeypatch, tmp_path):
     monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
     session = managed_terminal.create_session(
@@ -254,6 +286,34 @@ def test_build_dab_press_keys_uses_console_key_events_for_shift_tab(monkeypatch,
     press("shift+{TAB}")
 
     assert calls == [("console_keys", "shift+{TAB}")]
+
+
+def test_build_dab_press_keys_falls_back_when_console_key_does_not_change_terminal(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Enter Fallback",
+        transport="dab-background-first",
+        capabilities=["send_keys"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
+    calls: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: calls.append(("console_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_post_keys", lambda hwnd, keys: calls.append(("post_keys", keys)) or {"status": "ok"})
+
+    press = dab_bridge.build_dab_press_keys(
+        99,
+        observer=iter(["same", "same", "same", "same", "same", "changed"]).__next__,
+        session_id=str(session["session_id"]),
+    )
+    press("{ENTER}")
+
+    assert calls == [("console_keys", "{ENTER}"), ("post_keys", "{ENTER}")]
 
 
 def test_build_dab_injector_can_refuse_focus_fallback(monkeypatch):
