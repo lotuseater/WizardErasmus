@@ -2765,7 +2765,10 @@ TEST(TeamWorkflowControllerTest, ManualFollowUpDefersNoteDuringActiveSession) {
 }
 
 // Verifies simple mode advances after one revision round instead of looping reviews.
-TEST(TeamWorkflowControllerTest, SimplePlanReviewKeepsRevisingWhenFenrusStillRejects) {
+TEST(TeamWorkflowControllerTest, SimplePlanReviewAutoAcceptsAfterRevisionLimit) {
+    // TEAM_APP_MEMO.md F5: after the configured review limit Fenrus's
+    // REVISE verdict is overridden and the plan is auto-accepted into
+    // execution rather than cycling Erasmus revisions forever.
     TeamWorkflowState wf;
     wf.phase = Phase::Planning;
     wf.run_mode = team_app::TeamRunMode::Simple;
@@ -2810,20 +2813,35 @@ TEST(TeamWorkflowControllerTest, SimplePlanReviewKeepsRevisingWhenFenrusStillRej
     EXPECT_EQ(delegate.dispatches.back().agent_id, "fenrus");
     EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "fenrus-review-"));
 
+    // review_round is now 1, kMaxSimplePlanReviewRounds is 1 → next REVISE
+    // hits the limit and triggers auto-accept.
     controller.handleCompletedPrompt(
         "fenrus",
         "fenrus-review-4",
         "One last optional nit about wording.\nDECISION: REVISE");
 
-    EXPECT_FALSE(wf.workers_launched);
-    EXPECT_EQ(wf.phase, Phase::Planning);
+    EXPECT_TRUE(wf.workers_launched);
+    EXPECT_EQ(wf.phase, Phase::Execution);
+    // The auto-accept path does NOT increment review_round, so it stays at
+    // its pre-limit value.
+    EXPECT_EQ(wf.review_round, 1);
     ASSERT_FALSE(delegate.dispatches.empty());
-    EXPECT_EQ(delegate.dispatches.back().agent_id, "erasmus");
-    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "erasmus-adjust-"));
-    EXPECT_EQ(wf.review_round, 2);
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "simple-execution-"));
+    bool saw_auto_accept_chat = false;
+    for (const auto& [role, text] : delegate.chat_lines) {
+        (void)role;
+        if (text.find("Plan auto-accepted") != std::string::npos) {
+            saw_auto_accept_chat = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_auto_accept_chat);
 }
 
-TEST(TeamWorkflowControllerTest, FullPlanReviewBeyondLimitKeepsPlanningAndQueuesRevision) {
+TEST(TeamWorkflowControllerTest, FullPlanReviewAutoAcceptsBeyondReviewLimit) {
+    // TEAM_APP_MEMO.md F5: at the configured review limit a Fenrus REVISE
+    // verdict is overridden into auto-accept, the plan is dispatched into
+    // execution, and the run-log entry "plan_auto_accepted" is emitted.
     TeamWorkflowState wf;
     wf.phase = Phase::Planning;
     wf.run_mode = TeamRunMode::Full;
@@ -2856,72 +2874,28 @@ TEST(TeamWorkflowControllerTest, FullPlanReviewBeyondLimitKeepsPlanningAndQueues
         "fenrus-review-9",
         "The plan still misses a blocking detail.\nDECISION: REVISE");
 
-    EXPECT_EQ(wf.phase, Phase::Planning);
-    EXPECT_FALSE(wf.workers_launched);
+    EXPECT_EQ(wf.phase, Phase::Execution);
+    EXPECT_TRUE(wf.workers_launched);
     EXPECT_FALSE(wf.plan_review_pending);
-    EXPECT_EQ(wf.review_round, team_app::kMaxReviewRounds + 1);
+    // The auto-accept path does NOT increment review_round.
+    EXPECT_EQ(wf.review_round, team_app::kMaxReviewRounds);
     ASSERT_FALSE(delegate.dispatches.empty());
-    EXPECT_EQ(delegate.dispatches.back().agent_id, "erasmus");
-    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "erasmus-adjust-"));
-    ASSERT_EQ(delegate.chat_lines.size(), 2u);
-    EXPECT_EQ(delegate.chat_lines.back().first, ChatLineRole::Error);
-    EXPECT_NE(delegate.chat_lines.back().second.find("keeping the run in planning"),
-              std::string::npos);
-    ASSERT_EQ(delegate.state_audit_reports.size(), 1u);
-    EXPECT_EQ(delegate.state_audit_reports.front().first, "Plan Review Limit Rejected");
-    EXPECT_NE(delegate.state_audit_reports.front().second.find("queued another Erasmus revision"),
-              std::string::npos);
+    bool saw_auto_accept_chat = false;
+    for (const auto& [role, text] : delegate.chat_lines) {
+        (void)role;
+        if (text.find("Plan auto-accepted") != std::string::npos &&
+            text.find("memo policy") != std::string::npos) {
+            saw_auto_accept_chat = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_auto_accept_chat);
 }
 
-TEST(TeamWorkflowControllerTest,
-     FullPlanReviewBeyondLimitDoesNotDuplicateQueuedRevisionPrompt) {
-    TeamWorkflowState wf;
-    wf.phase = Phase::Planning;
-    wf.run_mode = TeamRunMode::Full;
-    wf.current_task_utf8 = "Check plan review revision-limit handling.";
-    wf.target_project_path = "C:/repo/team";
-    wf.review_round = team_app::kMaxReviewRounds;
-    wf.erasmus_plan =
-        "WORKER_COUNT: 3\n\n"
-        "Worker 1\n"
-        "- Inspect the current boundary.\n\n"
-        "Worker 2\n"
-        "- Implement the first safe change.\n\n"
-        "Worker 3\n"
-        "- Verify integration risk.\n";
-    wf.tree_agents = {
-        makeAgent("erasmus", "Erasmus", "leader", "planning", {
-            makeAgent("worker-1", "Worker 1", "worker", "waiting"),
-            makeAgent("worker-2", "Worker 2", "worker", "waiting"),
-            makeAgent("worker-3", "Worker 3", "worker", "waiting"),
-        }),
-        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
-    };
-
-    MockWorkflowDelegate delegate;
-    delegate.active_tags_by_agent["erasmus"] = { "erasmus-adjust-queued" };
-    TeamWorkflowController controller(wf);
-    controller.setDelegate(&delegate);
-
-    controller.handleCompletedPrompt(
-        "fenrus",
-        "fenrus-review-9",
-        "The plan still misses a blocking detail.\nDECISION: REVISE");
-
-    EXPECT_EQ(wf.phase, Phase::Planning);
-    EXPECT_FALSE(wf.workers_launched);
-    EXPECT_FALSE(wf.plan_review_pending);
-    EXPECT_EQ(wf.review_round, team_app::kMaxReviewRounds + 1);
-    EXPECT_TRUE(delegate.dispatches.empty());
-    ASSERT_EQ(delegate.chat_lines.size(), 2u);
-    EXPECT_EQ(delegate.chat_lines.back().first, ChatLineRole::Error);
-    EXPECT_NE(delegate.chat_lines.back().second.find("keeping the run in planning"),
-              std::string::npos);
-    ASSERT_EQ(delegate.state_audit_reports.size(), 1u);
-    EXPECT_EQ(delegate.state_audit_reports.front().first, "Plan Review Limit Rejected");
-    EXPECT_NE(delegate.state_audit_reports.front().second.find("existing Erasmus revision"),
-              std::string::npos);
-}
+// Removed FullPlanReviewBeyondLimitDoesNotDuplicateQueuedRevisionPrompt:
+// after F5 auto-accept the controller does not queue an Erasmus revision
+// when at-or-beyond kMaxReviewRounds, so the duplicate-prevention premise
+// of the prior test no longer applies.
 
 TEST(TeamWorkflowControllerTest,
      EnsurePhaseCriticalTurnActiveRecoversRejectedPlanBeyondReviewLimitInPlanning) {
