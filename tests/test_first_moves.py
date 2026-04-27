@@ -1,0 +1,388 @@
+"""Tests for the first_moves predictor + hook + DB + corpus miner.
+
+Layered: pure functions first (predictor, db), then subprocess hook
+integration, finally the corpus miner against a synthetic transcript.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parent.parent
+_SRC = _REPO / "src" / "mcp"
+_HOOKS = _SRC / "hooks"
+_SCRIPTS = _REPO / "scripts"
+
+# Make src/mcp importable for the in-process tests.
+sys.path.insert(0, str(_SRC))
+
+import move_predictor  # type: ignore  # noqa: E402
+import first_moves_db  # type: ignore  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# move_predictor — pure-function tests
+# ---------------------------------------------------------------------------
+
+class PredictorTests(unittest.TestCase):
+    def test_classify_intent_explore(self):
+        self.assertEqual(
+            move_predictor.classify_intent("please study repos in /a and /b"),
+            "explore",
+        )
+
+    def test_classify_intent_fix(self):
+        self.assertEqual(
+            move_predictor.classify_intent("fix the bug in foo"),
+            "fix",
+        )
+
+    def test_classify_intent_commit(self):
+        self.assertEqual(
+            move_predictor.classify_intent("commit and push these changes"),
+            "commit",
+        )
+
+    def test_classify_intent_unknown(self):
+        self.assertEqual(
+            move_predictor.classify_intent("hello"),
+            "unknown",
+        )
+
+    def test_extract_paths_windows(self):
+        msg = r"study repos in C:\Users\X and C:/Users/Y"
+        paths = move_predictor.extract_paths(msg)
+        self.assertIn(r"C:\Users\X", paths)
+        self.assertTrue(any("Y" in p for p in paths))
+
+    def test_predict_uses_baseline_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "CLAUDE.md").write_text("hello", encoding="utf-8")
+            (Path(tmp) / "README.md").write_text("x", encoding="utf-8")
+            bundle = move_predictor.predict(tmp, "fix the bug")
+            paths = [m.payload.get("file_path") for m in bundle.moves if m.kind == "read"]
+            self.assertTrue(any(p.endswith("CLAUDE.md") for p in paths))
+            self.assertTrue(any(p.endswith("README.md") for p in paths))
+
+    def test_predict_local_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "magic.md").write_text("x", encoding="utf-8")
+            override = {"version": 1, "always_read": ["magic.md"]}
+            (tmp_path / ".first_moves.json").write_text(json.dumps(override))
+            # Force a fresh load by clearing the predictor's per-process cache.
+            move_predictor._LOCAL_CACHE.clear()
+            bundle = move_predictor.predict(tmp, "anything")
+            top = bundle.moves[0]
+            self.assertTrue(top.payload.get("file_path", "").endswith("magic.md"))
+            self.assertGreaterEqual(top.confidence, 0.95)
+
+    def test_predict_intent_specific_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "fix-notes.md").write_text("x", encoding="utf-8")
+            (tmp_path / "review-notes.md").write_text("x", encoding="utf-8")
+            override = {
+                "version": 1,
+                "intent_overrides": {
+                    "fix": {"always_read": ["fix-notes.md"]},
+                    "review": {"always_read": ["review-notes.md"]},
+                },
+            }
+            (tmp_path / ".first_moves.json").write_text(json.dumps(override))
+            move_predictor._LOCAL_CACHE.clear()
+            fix_bundle = move_predictor.predict(tmp, "fix the bug in foo")
+            review_bundle = move_predictor.predict(tmp, "review my changes")
+            fix_paths = [m.payload.get("file_path") for m in fix_bundle.moves
+                         if m.payload.get("file_path")]
+            review_paths = [m.payload.get("file_path") for m in review_bundle.moves
+                            if m.payload.get("file_path")]
+            self.assertTrue(any(p.endswith("fix-notes.md") for p in fix_paths))
+            self.assertFalse(any(p.endswith("fix-notes.md") for p in review_paths))
+            self.assertTrue(any(p.endswith("review-notes.md") for p in review_paths))
+
+    def test_no_index_no_crash(self):
+        # Should still return baseline + path-mention picks even with a missing
+        # global index file.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "CLAUDE.md").write_text("x", encoding="utf-8")
+            bundle = move_predictor.predict(
+                tmp,
+                "explore the project",
+                index_path=Path(tmp) / "nonexistent.json",
+            )
+            self.assertGreater(len(bundle.moves), 0)
+
+
+# ---------------------------------------------------------------------------
+# first_moves_db — pure-function tests
+# ---------------------------------------------------------------------------
+
+class FirstMovesDbTests(unittest.TestCase):
+    def test_record_and_recall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = first_moves_db.record_prefetch(
+                project_root=tmp,
+                session_id="s1",
+                prompt_sha256="abc",
+                intent="explore",
+                paths=["a.txt", "b.txt"],
+                confidence=0.9,
+            )
+            self.assertTrue(ok)
+            ok2 = first_moves_db.record_prefetch(
+                project_root=tmp,
+                session_id="s2",
+                prompt_sha256="def",
+                intent="fix",
+                paths=["a.txt", "c.txt"],
+                confidence=0.7,
+            )
+            self.assertTrue(ok2)
+            freq = first_moves_db.recent_path_frequencies(tmp)
+            # a.txt observed twice, b.txt and c.txt once each → a is heaviest.
+            self.assertEqual(max(freq, key=freq.get), "a.txt")
+            self.assertEqual(freq["a.txt"], 1.0)
+            stats = first_moves_db.stats(tmp)
+            self.assertEqual(stats.get("total_fires"), 2)
+            self.assertEqual(stats.get("unique_paths"), 3)
+
+    def test_no_db_when_no_root(self):
+        self.assertEqual(first_moves_db.recent_path_frequencies(""), {})
+        self.assertFalse(first_moves_db.record_prefetch(
+            project_root="", session_id="x", prompt_sha256="x",
+            intent="x", paths=["a"], confidence=0.5,
+        ))
+
+    def test_predictor_uses_local_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target = tmp_path / "important.txt"
+            target.write_text("x", encoding="utf-8")
+            # Seed the local DB so that important.txt has high observed weight.
+            for i in range(5):
+                first_moves_db.record_prefetch(
+                    project_root=tmp, session_id=f"s{i}",
+                    prompt_sha256=f"h{i}", intent="explore",
+                    paths=[str(target)], confidence=0.8,
+                )
+            move_predictor._LOCAL_CACHE.clear()
+            bundle = move_predictor.predict(tmp, "explore the codebase")
+            paths = [m.payload.get("file_path") for m in bundle.moves]
+            self.assertTrue(any(str(target) == p or p.endswith("important.txt") for p in paths))
+
+
+# ---------------------------------------------------------------------------
+# Subprocess hook integration
+# ---------------------------------------------------------------------------
+
+class HookSubprocessTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="fm_hook_test_")
+        # Sandbox both the cache and the per-user fired-marker dir.
+        self.env = os.environ.copy()
+        self.env["WIZARD_TOOL_CACHE_DIR"] = self.tmpdir
+        self.env["HOME"] = self.tmpdir
+        self.env["USERPROFILE"] = self.tmpdir
+        # Make a synthetic project the hook will run against.
+        self.project = Path(self.tmpdir) / "proj"
+        self.project.mkdir()
+        (self.project / "CLAUDE.md").write_text("project instructions", encoding="utf-8")
+        (self.project / "README.md").write_text("readme content", encoding="utf-8")
+
+    def _run_first_moves(self, prompt: str, session_id: str = "s-test"):
+        event = {
+            "session_id": session_id,
+            "cwd": str(self.project),
+            "prompt": prompt,
+        }
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS / "first_moves_hook.py")],
+            input=json.dumps(event), capture_output=True, text=True,
+            env=self.env, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc
+
+    def test_first_moves_emits_context_and_caches(self):
+        proc = self._run_first_moves("explore this project")
+        self.assertTrue(proc.stdout.strip(), "expected non-empty stdout")
+        payload = json.loads(proc.stdout)
+        ctx = payload["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("first_moves_hook fired", ctx)
+        self.assertIn("CLAUDE.md", ctx)
+        # cache db must have at least one Read row
+        db = sqlite3.connect(os.path.join(self.tmpdir, "tool_cache.sqlite"))
+        n = db.execute("SELECT COUNT(*) FROM tool_cache WHERE tool_name='Read'").fetchone()[0]
+        self.assertGreater(n, 0)
+        # per-repo .first_moves.db should exist
+        self.assertTrue((self.project / ".first_moves.db").exists())
+
+    def test_first_moves_idempotent_per_session(self):
+        p1 = self._run_first_moves("explore", session_id="same-id")
+        self.assertTrue(p1.stdout.strip())
+        p2 = self._run_first_moves("explore again", session_id="same-id")
+        # Second fire on same session_id is a no-op.
+        self.assertEqual(p2.stdout.strip(), "")
+
+    def test_first_moves_disabled_via_env(self):
+        env = self.env.copy()
+        env["WIZARD_FIRST_MOVES"] = "0"
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS / "first_moves_hook.py")],
+            input=json.dumps({
+                "session_id": "disabled",
+                "cwd": str(self.project),
+                "prompt": "explore",
+            }),
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "")
+
+    def test_first_moves_skips_slash_commands(self):
+        proc = self._run_first_moves("/help")
+        self.assertEqual(proc.stdout.strip(), "")
+
+
+class ExploreInterceptTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ei_test_")
+        self.env = os.environ.copy()
+        self.env["WIZARD_TOOL_CACHE_DIR"] = self.tmpdir
+        self.env["HOME"] = self.tmpdir
+        self.env["USERPROFILE"] = self.tmpdir
+        self.project = Path(self.tmpdir) / "proj"
+        self.project.mkdir()
+        (self.project / "CLAUDE.md").write_text("p", encoding="utf-8")
+        # Seed cache via first_moves hook.
+        seed = subprocess.run(
+            [sys.executable, str(_HOOKS / "first_moves_hook.py")],
+            input=json.dumps({
+                "session_id": "ei-seed",
+                "cwd": str(self.project),
+                "prompt": "explore this project",
+            }),
+            capture_output=True, text=True, env=self.env, timeout=15,
+        )
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+
+    def _intercept(self, mode: str, agent_input: dict) -> subprocess.CompletedProcess:
+        env = self.env.copy()
+        env["WIZARD_EXPLORE_INTERCEPT_MODE"] = mode
+        return subprocess.run(
+            [sys.executable, str(_HOOKS / "explore_intercept_hook.py")],
+            input=json.dumps({
+                "tool_name": "Agent",
+                "tool_input": agent_input,
+                "cwd": str(self.project),
+            }),
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+
+    def test_off_mode_passthrough(self):
+        proc = self._intercept("off", {
+            "subagent_type": "Explore",
+            "description": "look around",
+            "prompt": "study the project",
+        })
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "")
+
+    def test_hint_mode_attaches_context(self):
+        proc = self._intercept("hint", {
+            "subagent_type": "Explore",
+            "description": "look around",
+            "prompt": "study the project",
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.strip())
+        payload = json.loads(proc.stdout)
+        self.assertIn("additionalContext", payload["hookSpecificOutput"])
+        self.assertNotIn("permissionDecision", payload["hookSpecificOutput"])
+
+    def test_deny_mode_blocks(self):
+        proc = self._intercept("deny", {
+            "subagent_type": "Explore",
+            "description": "look around",
+            "prompt": "study the project",
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.strip())
+        payload = json.loads(proc.stdout)
+        self.assertEqual(
+            payload["hookSpecificOutput"]["permissionDecision"], "deny",
+        )
+
+    def test_non_explore_subagent_ignored(self):
+        proc = self._intercept("hint", {
+            "subagent_type": "Plan",
+            "description": "design",
+            "prompt": "plan it",
+        })
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "")
+
+
+# ---------------------------------------------------------------------------
+# Corpus miner — synthetic transcript fixture
+# ---------------------------------------------------------------------------
+
+class CorpusMinerTests(unittest.TestCase):
+    def test_extract_session_filters_role_prompts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "session.jsonl"
+            transcript.write_text("\n".join([
+                json.dumps({
+                    "type": "user",
+                    "message": {"role": "user", "content": "You are Fenrus, supervising"},
+                    "cwd": tmp, "sessionId": "x",
+                }),
+                json.dumps({
+                    "type": "assistant",
+                    "message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "name": "Read", "input": {"file_path": "x.py"}},
+                    ]},
+                }),
+            ]) + "\n", encoding="utf-8")
+            sys.path.insert(0, str(_SCRIPTS))
+            import build_first_moves_corpus as mine  # type: ignore
+            entry = mine._extract_session(transcript)
+            self.assertIsNone(entry, "role-prompt session must be filtered")
+
+    def test_extract_session_keeps_human_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "session.jsonl"
+            transcript.write_text("\n".join([
+                json.dumps({
+                    "type": "user",
+                    "message": {"role": "user", "content": "fix the build"},
+                    "cwd": tmp, "sessionId": "y", "gitBranch": "main",
+                    "timestamp": "2026-04-28T00:00:00Z",
+                }),
+                json.dumps({
+                    "type": "assistant",
+                    "message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "name": "Read", "input": {"file_path": "main.py"}},
+                        {"type": "tool_use", "name": "Bash", "input": {"command": "git status"}},
+                    ]},
+                }),
+            ]) + "\n", encoding="utf-8")
+            sys.path.insert(0, str(_SCRIPTS))
+            import build_first_moves_corpus as mine  # type: ignore
+            entry = mine._extract_session(transcript)
+            self.assertIsNotNone(entry)
+            self.assertEqual(entry["first_user_text"], "fix the build")
+            self.assertEqual(len(entry["tool_calls"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

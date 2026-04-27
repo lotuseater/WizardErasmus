@@ -1,5 +1,8 @@
 # Research Summary: Cognos Evolution
 
+> Cross-repo schema coordination lives in [research/ontology_schema_shared_2026_04_24.md](research/ontology_schema_shared_2026_04_24.md). Wizard and Cognos both adopt the Stryzhak/Yaremenko/Gorborukov 2025 ontology-driven memory scheme with identical string values for `ontological_role` and a shared monotone-extension write contract on `truth_status`.
+
+
 ## 1. Jaynesian Probability Integration
 Traditional Softmax is a closed-world probability. We ported Jaynes' Open-World Evidence theory. By converting probability to Decibels ($dB$), the AI can accumulate evidence additively. Logic validation adds $+20dB$ (certainty), while contradictions add $-\infty dB$ (instant rejection).
 

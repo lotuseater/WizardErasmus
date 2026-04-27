@@ -1,0 +1,16 @@
+1. Please improve loop functionality (codex loop, codex loop resume, claude loop).
+Add optional parameter prompt specifying initial text the loop type sends into agent sessions in plan mode.
+Improve loop PowerShell's tabs and windows usage. With the custom C:\Users\Oleh\Documents\GitHub\PowerShell it is possible. Make loop open controlled session not in a new window, but in a new tab in its own window.
+2. Read recent, updated last 44 hours conversations on this PC with Codex and Claude. 
+Run in loops Codex sessions on most valuable topics giving them initial prompts or restoring older conversations: 
+ + About token usage reduction - in particular see one of the newest talks with Claude about
+  initial repo studying tool to save tokens for initial operations of AI done on a task - implement or extend such for Codex.
+ + PowerShell repo improvements. In particular tab and windows navigation used by dab. Optimising loop and team app using custom PowerShell etc.
+ + Moving all code in GitHub\Serial_to_Google_Doc_topdown to C++
+ + Fixing team app issues. Making it actually work and work according to TEAM_APP_MEMO.md.
+ Currently it actually still crashes just on simple "Hi" prompt - agent should look on "C:\Users\Oleh\AppData\Local\Temp\wizard_team_app_crash.dmp".
+Before initiating those conversations and while reading, make notes about problematic moments in them and possible improvements and write in new Problems_Improvements.md doc in the repo.
+Using this notes, improve initial prompts to new loop-talks and send propmts with suggestions to the restored talks.
+3. Using Problems_Improvements.md, you may come with a few tasks on your own. 
+Create prompts for them, write them in Problems_Improvements.md.
+And then launch Codex loop-sessions with those prompts.

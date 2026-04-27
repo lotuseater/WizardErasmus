@@ -37,6 +37,7 @@ from ai_wrappers import managed_terminal
 from ai_wrappers.terminal_semantics import (
     classify_claude_terminal_state,
     classify_codex_terminal_state,
+    classify_gemini_terminal_state,
     current_prompt_region,
 )
 
@@ -173,11 +174,21 @@ _ALWAYS_ALLOW_LABEL = re.compile(r"\balways\s+allow\b", re.IGNORECASE)
 _DONT_ASK_AGAIN_LABEL = re.compile(r"\b(?:yes[^\n]*don't\s+ask\s+again|don't\s+ask\s+again)\b", re.IGNORECASE)
 _ALLOW_SESSION_LABEL = re.compile(r"\ballow\s+for\s+this\s+session\b", re.IGNORECASE)
 _POSITIVE_ALLOW_LABEL = re.compile(r"\b(?:allow(?:\s+once)?|yes|proceed)\b", re.IGNORECASE)
+# Trust-prompt marker. Originally only matched Codex phrasing
+# ("trust the contents of this project|folder|directory"). Broadened on 2026-04-27 to
+# also catch:
+#   - Claude Code TUI: "Do you trust the files in this folder?"
+#   - Claude Code Web/Desktop: "Trust this workspace?"
+#   - Generic "trust ... files|workspace" phrasings.
+# The prior narrow regex caused the auto-answerer to fall through to the generic
+# "highest-numbered option" branch on Claude Code trust prompts, which selected
+# "No, exit" (option 2) and silently closed the freshly relaunched tab. Two new
+# windows opened by `terminal_session_handoff(loop=true)` were both terminated this way.
 _TRUST_PROMPT_MARKER = re.compile(
-    r"\btrust\s+(?:the\s+contents\s+of\s+)?(?:this\s+)?(?:project|folder|directory)\b",
+    r"\btrust\b[^\n]{0,80}\b(?:project|folder|directory|files|workspace|workspaces)\b",
     re.IGNORECASE,
 )
-_TRUST_OPTION_LABEL = re.compile(r"\b(?:trust|yes)\b", re.IGNORECASE)
+_TRUST_OPTION_LABEL = re.compile(r"\b(?:trust|yes|proceed)\b", re.IGNORECASE)
 _SANDBOX_SETUP_PROMPT_MARKER = re.compile(
     r"set up the codex agent sandbox",
     re.IGNORECASE,
@@ -1870,12 +1881,12 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
                         "permissions already configured externally — e.g. "
                         "Claude with --dangerously-skip-permissions.")
     p.add_argument("--provider", type=str, default="codex",
-                   choices=("codex", "claude"),
+                   choices=("codex", "claude", "gemini"),
                    help="Which prompt-classifier to use. 'codex' (default) "
                         "looks for Codex-shaped prompts; 'claude' looks for "
-                        "Claude Code prompts. Plain pwsh (no agent) will be "
-                        "classified as 'no_codex' / 'no_claude' and the loop "
-                        "will skip nudges, regardless of provider.")
+                        "Claude Code prompts; 'gemini' looks for Gemini CLI. "
+                        "Plain pwsh (no agent) will be classified as 'no_codex' "
+                        "and the loop will skip nudges, regardless of provider.")
     return p
 
 
@@ -2089,7 +2100,7 @@ def run_cli(argv: Sequence[str]) -> int:
             return 3
 
     plan_prefix = "" if args.no_plan_mode_switch else args.plan_mode_prefix
-    if str(args.provider).casefold() == "claude" and not args.no_plan_mode_switch:
+    if str(args.provider).casefold() in ("claude", "gemini") and not args.no_plan_mode_switch:
         plan_prefix = ""
     menu_detector = None if args.no_menu_detect else default_menu_detector
     emit_loop_status(

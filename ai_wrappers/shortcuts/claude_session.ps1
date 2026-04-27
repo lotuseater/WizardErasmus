@@ -6,14 +6,12 @@
 # Usage (from any pwsh prompt):
 #     pwsh -File ai_wrappers/shortcuts/claude_session.ps1
 #
-# Then in a second pwsh window, attach the loop. The loop is provider-aware
-# and stays background-only (no focus stealing, no tab activation):
-#     python -m ai_wrappers.claude_cli_wrapper_copy loop `
-#         --mode dab `
-#         --window 'Claude \(ai_wrappers loop\)'
-#
-# Pass --allow-focus-fallback only if you knowingly accept that the loop will
-# steal focus from your active tab when background delivery fails.
+# Then in a second pwsh window, attach the loop using the printed PID:
+#     pwsh -File ai_wrappers/shortcuts/_self_loop_runner.ps1 `
+#         -SessionId claude-self-1 `
+#         -WindowRegex 'Claude \(ai_wrappers loop\)' `
+#         -TargetPid <printed-pid> `
+#         -TargetProvider claude
 
 [CmdletBinding()]
 param(
@@ -22,7 +20,7 @@ param(
 )
 
 $inner = "`$Host.UI.RawUI.WindowTitle = '$Title'; & $ClaudeCommand"
-Start-Process pwsh -ArgumentList @(
+$proc = Start-Process pwsh -PassThru -ArgumentList @(
     '-NoLogo',
     '-NoExit',
     '-Command',
@@ -31,8 +29,11 @@ Start-Process pwsh -ArgumentList @(
 
 Write-Host "Launched Claude in a new pwsh window titled:" -ForegroundColor Green
 Write-Host "    $Title"
+Write-Host ("PowerShell host PID: {0}" -f $proc.Id) -ForegroundColor Green
 Write-Host ""
-Write-Host "Attach the loop from another pwsh (background-only by default):" -ForegroundColor Cyan
-Write-Host "    python -m ai_wrappers.claude_cli_wrapper_copy loop ``"
-Write-Host "        --mode dab ``"
-Write-Host "        --window 'Claude \(ai_wrappers loop\)'"
+Write-Host "Attach the loop from another pwsh:" -ForegroundColor Cyan
+Write-Host "    pwsh -File ai_wrappers/shortcuts/_self_loop_runner.ps1 ``"
+Write-Host "        -SessionId claude-self-1 ``"
+Write-Host "        -WindowRegex 'Claude \(ai_wrappers loop\)' ``"
+Write-Host ("        -TargetPid {0} ``" -f $proc.Id)
+Write-Host "        -TargetProvider claude"

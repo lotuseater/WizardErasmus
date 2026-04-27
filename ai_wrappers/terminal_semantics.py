@@ -75,6 +75,23 @@ _CLAUDE_RATE_LIMIT_MARKER = re.compile(
 )
 _CLAUDE_PLAIN_POWERSHELL = _CODEX_PLAIN_POWERSHELL
 
+_GEMINI_READY_MARKER = re.compile(
+    r"(?:gemini|type your message|enter to send|esc to cancel)",
+    re.IGNORECASE,
+)
+_GEMINI_RATE_LIMIT_MARKER = re.compile(
+    r"(?:rate\s+limit|429\b|too\s+many\s+requests|quota)",
+    re.IGNORECASE,
+)
+_GEMINI_PERMISSION_MARKER = re.compile(
+    r"(?:allow|always allow|don't ask again|permission|approve|approval)",
+    re.IGNORECASE,
+)
+_GEMINI_PLAN_MODE_MARKER = re.compile(
+    r"(?:plan\s+mode|mode:\s*plan)\b",
+    re.IGNORECASE,
+)
+
 
 def current_prompt_region(snapshot: str, *, max_lines: int = 45) -> str:
     """Return the visible tail region most likely to contain the active prompt.
@@ -143,9 +160,29 @@ def classify_claude_terminal_state(snapshot: str) -> str:
         return "no_claude"
     return "claude_ready"
 
+def classify_gemini_terminal_state(snapshot: str) -> str:
+    if _GEMINI_RATE_LIMIT_MARKER.search(snapshot or ""):
+        return "rate_limited"
+    text = current_prompt_region(snapshot).strip()
+    if not text:
+        return "no_gemini"
+    if _GEMINI_RATE_LIMIT_MARKER.search(text):
+        return "rate_limited"
+    if _GEMINI_PERMISSION_MARKER.search(text) and _CODEX_NUMBERED_OPTION.search(text):
+        return "approval_prompt"
+    if _GEMINI_PLAN_MODE_MARKER.search(text) and not _CODEX_NUMBERED_OPTION.search(text):
+        return "plan_mode"
+    if _CODEX_NUMBERED_OPTION.search(text):
+        return "generic_question"
+    if _CODEX_PLAIN_POWERSHELL.search(text) and not _GEMINI_READY_MARKER.search(text):
+        return "no_gemini"
+    return "gemini_ready"
+
 
 def classify_managed_terminal_state(provider: str, snapshot: str) -> str:
     normalized = (provider or "").strip().lower()
     if normalized == "claude":
         return classify_claude_terminal_state(snapshot)
+    if normalized == "gemini":
+        return classify_gemini_terminal_state(snapshot)
     return classify_codex_terminal_state(snapshot)

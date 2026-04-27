@@ -1,0 +1,445 @@
+"""Predict the first moves Claude/Codex is likely to make at the start of a
+session, given (project_root, first_user_message).
+
+Used by `hooks/first_moves_hook.py` to speculatively warm `tool_cache.sqlite`
+before the model issues its first Read/Grep/Glob/Agent call. Pure function:
+no LLM, no MCP server, no I/O beyond reading the static index file produced
+by `scripts/build_first_moves_corpus.py`.
+
+Heuristics layered (in order of weight):
+  1. Explicit path mentions in the user message ("study repos in C:\\X" →
+     preload Glob X, Read X/README.md, Read X/CLAUDE.md). Highest precision.
+  2. Per-project read frequency baseline (e.g. for Wizard_Erasmus, 47% of
+     sessions read app_window.cpp first; preload it).
+  3. Intent keyword → tool kind (commit → git status/log; fix → recent error
+     memories; review → git diff). Adjusts the bundle composition.
+  4. Always-on baseline: CLAUDE.md, README.md at the project root, plus a
+     short git status. Cheap, almost never wrong.
+
+Returns at most 5 file reads + 3 search hints + 3 bash commands. The bundle
+is intentionally small so even when wrong it costs <3k tokens.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+DEFAULT_INDEX_PATH = (
+    Path(__file__).resolve().parent.parent.parent / "data" / "first_moves_index.json"
+)
+
+# Per-repo override: a project may ship its own .first_moves.json at its root
+# to declare files the predictor should always preload, plus per-intent extras.
+# Schema:
+#   {
+#     "version": 1,
+#     "always_read": ["src/main.py", "README.md"],
+#     "intent_overrides": {
+#       "fix":   {"always_read": ["docs/known_issues.md"]},
+#       "review":{"always_read": [".github/CODEOWNERS"]}
+#     },
+#     "exclude_paths": ["build/**", ".cache/**"]
+#   }
+# Paths can be absolute or relative to the project root.
+LOCAL_OVERRIDE_FILENAMES = (".first_moves.json", ".first_moves.local.json")
+
+MAX_FILE_READS = 5
+MAX_SEARCH_HINTS = 3
+MAX_BASH_HINTS = 3
+MAX_BYTES_PER_FILE = 64_000   # cap pre-read size (≈ 1k lines of 64 chars)
+
+
+@dataclass
+class Move:
+    kind: str           # "read" | "grep" | "bash" | "glob"
+    payload: dict       # {"file_path":...} / {"pattern":...,"path":...} / {"command":...}
+    confidence: float   # 0.0–1.0
+    reason: str         # short human-readable why
+
+
+@dataclass
+class PredictionBundle:
+    intent: str = "unknown"
+    moves: list[Move] = field(default_factory=list)
+    confidence: float = 0.0
+    notes: list[str] = field(default_factory=list)
+
+
+# --- intent classification ---------------------------------------------------
+
+INTENT_RULES: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\b(study|survey|explore|look at|investigate|read through)\b", re.I), "explore"),
+    (re.compile(r"\b(fix|bug|broken|crash|error|fails?|failing)\b", re.I), "fix"),
+    (re.compile(r"\b(commit|push|stage|amend)\b", re.I), "commit"),
+    (re.compile(r"\b(review|audit|check (?:my|the))\b", re.I), "review"),
+    (re.compile(r"\b(refactor|extract|inline|rename)\b", re.I), "refactor"),
+    (re.compile(r"\b(implement|add|create|build|make|introduce)\b", re.I), "implement"),
+    (re.compile(r"\b(test|tests|coverage|pytest|ctest)\b", re.I), "test"),
+    (re.compile(r"\b(explain|how does|what does|describe)\b", re.I), "explain"),
+    (re.compile(r"\b(research|compare|borrow ideas|cross.?project)\b", re.I), "research"),
+]
+
+
+def classify_intent(message: str) -> str:
+    if not message:
+        return "unknown"
+    for rx, tag in INTENT_RULES:
+        if rx.search(message):
+            return tag
+    return "unknown"
+
+
+# --- explicit path mentions --------------------------------------------------
+
+# Windows: drive letter + colon + slash; Unix: leading / or ~
+_PATH_REGEX = re.compile(
+    r"""(?P<path>
+        (?:[A-Za-z]:[\\/])[\w\\/.\-]+      # C:\... or D:/...
+        | (?:~|/)[\w/.\-]+                 # /etc/x or ~/foo
+    )""",
+    re.VERBOSE,
+)
+
+
+def extract_paths(message: str) -> list[str]:
+    if not message:
+        return []
+    seen: list[str] = []
+    for m in _PATH_REGEX.finditer(message):
+        p = m.group("path").strip(' "\'`,;:')
+        if p and p not in seen:
+            seen.append(p)
+    return seen
+
+
+# --- baseline files we always check ----------------------------------------
+
+PROJECT_BASELINE_FILES = (
+    "CLAUDE.md",
+    "AGENTS.md",
+    "README.md",
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "CMakeLists.txt",
+)
+
+
+def _existing(path: str | Path) -> str | None:
+    try:
+        if Path(path).is_file():
+            return str(path)
+    except OSError:
+        return None
+    return None
+
+
+# --- index loading -----------------------------------------------------------
+
+_INDEX_CACHE: dict | None = None
+_INDEX_MTIME: float | None = None
+_LOCAL_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def load_local_overrides(project_root: str) -> dict:
+    """Look for `.first_moves.json` at the project root; return its parsed
+    contents or {} if none. Cached by mtime per project."""
+    if not project_root:
+        return {}
+    for name in LOCAL_OVERRIDE_FILENAMES:
+        candidate = Path(project_root) / name
+        try:
+            mtime = candidate.stat().st_mtime
+        except OSError:
+            continue
+        cached = _LOCAL_CACHE.get(str(candidate))
+        if cached and cached[0] == mtime:
+            return cached[1]
+        try:
+            with candidate.open("r", encoding="utf-8") as fh:
+                data = json.load(fh) or {}
+        except Exception:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        _LOCAL_CACHE[str(candidate)] = (mtime, data)
+        return data
+    return {}
+
+
+def load_index(index_path: Path | None = None) -> dict:
+    """Load corpus index from disk; cached by mtime."""
+    global _INDEX_CACHE, _INDEX_MTIME
+    p = Path(index_path or DEFAULT_INDEX_PATH)
+    try:
+        mtime = p.stat().st_mtime
+    except OSError:
+        return {}
+    if _INDEX_CACHE is not None and _INDEX_MTIME == mtime:
+        return _INDEX_CACHE
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {}
+    _INDEX_CACHE = data
+    _INDEX_MTIME = mtime
+    return data
+
+
+def _project_key(project_root: str) -> str:
+    return os.path.normcase(os.path.normpath(project_root)) if project_root else ""
+
+
+def _project_top_reads(index: dict, project_root: str) -> list[dict]:
+    if not project_root:
+        return []
+    key = _project_key(project_root)
+    table = index.get("top_reads_per_project") or {}
+    # Direct match first, then fuzzy substring fallback (handles drive-case drift).
+    if key in table:
+        return table[key]
+    for k, v in table.items():
+        if k.lower() == key.lower() or k.lower().endswith(key.lower()):
+            return v
+    return []
+
+
+# --- main entry --------------------------------------------------------------
+
+def predict(
+    project_root: str,
+    first_user_message: str,
+    *,
+    index_path: Path | None = None,
+    max_moves: int = MAX_FILE_READS + MAX_SEARCH_HINTS + MAX_BASH_HINTS,
+) -> PredictionBundle:
+    """Return predicted moves for this session opening.
+
+    The caller (the hook) decides which subset to actually execute; this
+    function is pure and deterministic so unit tests can assert exactly.
+    """
+    bundle = PredictionBundle(intent=classify_intent(first_user_message))
+    seen_paths: set[str] = set()
+    local = load_local_overrides(project_root)
+
+    # 0. Per-repo overrides (.first_moves.json) — strongest signal because
+    # the project owner declared them. Applies BEFORE everything else so
+    # they appear at the top of the bundle.
+    if local:
+        excludes = {os.path.normcase(os.path.normpath(e))
+                    for e in (local.get("exclude_paths") or []) if isinstance(e, str)}
+        intent_block = (local.get("intent_overrides") or {}).get(bundle.intent) or {}
+        always_read = list(local.get("always_read") or [])
+        always_read.extend(intent_block.get("always_read") or [])
+        for entry in always_read:
+            if not isinstance(entry, str):
+                continue
+            full = entry if os.path.isabs(entry) else os.path.join(project_root, entry)
+            if os.path.normcase(os.path.normpath(full)) in excludes:
+                continue
+            real = _existing(full)
+            if real and real not in seen_paths:
+                seen_paths.add(real)
+                bundle.moves.append(Move(
+                    kind="read",
+                    payload={"file_path": real},
+                    confidence=0.97,
+                    reason=f"declared in {LOCAL_OVERRIDE_FILENAMES[0]} (always_read)",
+                ))
+        bundle.notes.append(
+            f"loaded local overrides from {LOCAL_OVERRIDE_FILENAMES[0]}"
+        )
+
+    # 1. Explicit path mentions in the user message — highest precision.
+    for p in extract_paths(first_user_message):
+        # If the user mentions a directory, queue Glob + read its README/CLAUDE.md
+        # If they mention a file, just queue a Read.
+        try:
+            is_dir = Path(p).is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir:
+            bundle.moves.append(Move(
+                kind="glob",
+                payload={"pattern": "**/*.md", "path": p},
+                confidence=0.85,
+                reason=f"user mentioned directory {p}",
+            ))
+            for fname in ("README.md", "CLAUDE.md", "AGENTS.md"):
+                fpath = os.path.join(p, fname)
+                if _existing(fpath) and fpath not in seen_paths:
+                    seen_paths.add(fpath)
+                    bundle.moves.append(Move(
+                        kind="read",
+                        payload={"file_path": fpath},
+                        confidence=0.80,
+                        reason=f"baseline of mentioned dir {p}",
+                    ))
+        else:
+            real = _existing(p)
+            if real and real not in seen_paths:
+                seen_paths.add(real)
+                bundle.moves.append(Move(
+                    kind="read",
+                    payload={"file_path": real},
+                    confidence=0.90,
+                    reason="user mentioned this exact file",
+                ))
+
+    # 2. Project baseline files (CLAUDE.md, README.md, etc.) at the project root.
+    if project_root:
+        for fname in PROJECT_BASELINE_FILES:
+            fpath = os.path.join(project_root, fname)
+            if _existing(fpath) and fpath not in seen_paths:
+                seen_paths.add(fpath)
+                conf = 0.95 if fname in ("CLAUDE.md", "AGENTS.md") else 0.6
+                bundle.moves.append(Move(
+                    kind="read",
+                    payload={"file_path": fpath},
+                    confidence=conf,
+                    reason=f"project baseline ({fname})",
+                ))
+
+    # 3. Per-project frequency baseline from the corpus index.
+    index = load_index(index_path)
+    for entry in _project_top_reads(index, project_root):
+        path = entry.get("path")
+        freq = float(entry.get("frequency") or 0.0)
+        if not path or freq < 0.20:
+            continue
+        # Only preload files that EXIST on disk now (the corpus is historical;
+        # the file may have been renamed).
+        real = _existing(path)
+        if not real or real in seen_paths:
+            continue
+        seen_paths.add(real)
+        bundle.moves.append(Move(
+            kind="read",
+            payload={"file_path": real},
+            confidence=min(0.85, 0.30 + freq),
+            reason=f"read in {int(freq*100)}% of past sessions in this project",
+        ))
+        if sum(1 for m in bundle.moves if m.kind == "read") >= MAX_FILE_READS:
+            break
+
+    # 3b. Per-repo dynamic DB (`<repo>/.first_moves.db`). Self-tuning signal
+    # that grows as the user works in this repo over time. Boosts existing
+    # moves and may surface paths the global corpus has not yet learned.
+    try:
+        from . import first_moves_db  # type: ignore
+    except ImportError:
+        try:
+            import first_moves_db  # type: ignore
+        except ImportError:
+            first_moves_db = None  # type: ignore
+    if first_moves_db is not None and project_root:
+        try:
+            local_freq = first_moves_db.recent_path_frequencies(project_root)
+        except Exception:
+            local_freq = {}
+        if local_freq:
+            existing_paths = {m.payload.get("file_path") for m in bundle.moves
+                              if m.kind == "read"}
+            # 3b.i. Boost confidence on already-listed paths.
+            for m in bundle.moves:
+                if m.kind != "read":
+                    continue
+                w = local_freq.get(m.payload.get("file_path") or "")
+                if w:
+                    m.confidence = min(0.99, m.confidence + 0.05 * w)
+                    m.reason = m.reason + f" (+local repo history weight {w:.2f})"
+            # 3b.ii. Surface new high-frequency paths the global index missed.
+            ranked = sorted(local_freq.items(), key=lambda kv: -kv[1])
+            for path, weight in ranked:
+                if weight < 0.30:
+                    break
+                if path in existing_paths or path in seen_paths:
+                    continue
+                real = _existing(path)
+                if not real:
+                    continue
+                seen_paths.add(real)
+                bundle.moves.append(Move(
+                    kind="read",
+                    payload={"file_path": real},
+                    confidence=min(0.85, 0.40 + 0.40 * weight),
+                    reason=f"local repo history (recent_path_frequencies weight={weight:.2f})",
+                ))
+                if sum(1 for m in bundle.moves if m.kind == "read") >= MAX_FILE_READS:
+                    break
+
+    # 4. Intent-driven Bash/Grep hints.
+    intent = bundle.intent
+    if project_root and intent in {"commit", "review", "fix", "test"}:
+        bundle.moves.append(Move(
+            kind="bash",
+            payload={"command": f"git -C \"{project_root}\" status --short --untracked-files=no"},
+            confidence=0.80,
+            reason=f"intent={intent} usually wants git state",
+        ))
+    if project_root and intent in {"commit", "review"}:
+        bundle.moves.append(Move(
+            kind="bash",
+            payload={"command": f"git -C \"{project_root}\" log --oneline -n 8"},
+            confidence=0.75,
+            reason="recent commit history is part of every commit/review opener",
+        ))
+    if intent == "fix":
+        bundle.moves.append(Move(
+            kind="grep",
+            payload={"pattern": r"TODO|FIXME|XXX", "output_mode": "files_with_matches"},
+            confidence=0.45,
+            reason="fix-intent often triggers a TODO scan",
+        ))
+
+    # Trim to caps.
+    reads = [m for m in bundle.moves if m.kind == "read"][:MAX_FILE_READS]
+    greps = [m for m in bundle.moves if m.kind == "grep"][:MAX_SEARCH_HINTS]
+    globs = [m for m in bundle.moves if m.kind == "glob"][:MAX_SEARCH_HINTS]
+    bashes = [m for m in bundle.moves if m.kind == "bash"][:MAX_BASH_HINTS]
+    bundle.moves = (reads + greps + globs + bashes)[:max_moves]
+
+    # Aggregate confidence: max of any move (a single very-confident hint is
+    # enough to justify firing the hook).
+    bundle.confidence = max((m.confidence for m in bundle.moves), default=0.0)
+    if not index:
+        bundle.notes.append("no corpus index loaded — using on-disk baseline only")
+    return bundle
+
+
+def to_dict(bundle: PredictionBundle) -> dict:
+    return {
+        "intent": bundle.intent,
+        "confidence": bundle.confidence,
+        "notes": list(bundle.notes),
+        "moves": [
+            {"kind": m.kind, "payload": m.payload, "confidence": m.confidence, "reason": m.reason}
+            for m in bundle.moves
+        ],
+    }
+
+
+# --- CLI entrypoint for debugging -------------------------------------------
+
+def _cli(argv: list[str]) -> int:
+    import argparse
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--project-root", required=True)
+    p.add_argument("--message", required=True)
+    p.add_argument("--index-path", type=Path, default=None)
+    args = p.parse_args(argv)
+    bundle = predict(args.project_root, args.message, index_path=args.index_path)
+    json.dump(to_dict(bundle), sys.stdout, indent=2, default=str)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_cli(sys.argv[1:]))

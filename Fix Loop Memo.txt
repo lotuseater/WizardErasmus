@@ -1,0 +1,27 @@
+Please fix "codex loop" - codex wrapper's modifier.
+It shouldn't relaunch current session in a loop. 
+It only needs to:
+1. launch a new bare session in loop
+2. if combined with resume (codex resume loop, codex loop resume)
+show the list of sessions to resume. When user picks one, run in it in loop.
+
+Other requirements to loop:
+It should handle automatically all the user interaction on its own - questions, plan mode, permissions.
+Check with default or user-specified period if there is no change in session - type "go on" or user-specified text. Handle stuck situations.
+Allow always actions automatically. Set permissions level to reduce questions asked amount.
+Start a new conversation in plan mode.
+First version of plan - ask to improve.
+Second version of plan - accept at once.
+If not sure on multiline question - answer something like "Think on your own, what is better in longer perspective and proceed".
+If agent stuck in wrong state - say, plan without question - switch to action.
+Loop can fully and conveniantly access any terminal-codex session with recently added functionality for that, terminal wrapper.
+
+please
+1. write tests for all these requirement, if missing, including a test with Codex on real task
+2. run tests, fix all that needed
+3. first change anything on wrapper copy somewhere in WizardErasmus repo - then spread across the system
+
+Actual failure - loop resume not usable - I can't launch specific old session in a loop. Also loop with session or terminal window may not work - check
+
+PS:
+"codex resume" in terminal actually calls not native, but custom resume, at least should - it is faster. If it is not so - fix.
