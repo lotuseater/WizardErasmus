@@ -1874,7 +1874,10 @@ def _parse_key_combo(combo_str):
     elif modifiers:
         ch = key_token.upper()
         vk = ord(ch) if len(ch) == 1 else VK_MAP.get(ch, 0)
-        return modifiers, vk, None
+        control_char = None
+        if len(ch) == 1 and 0x11 in modifiers and "A" <= ch <= "Z":
+            control_char = chr(ord(ch) - ord("A") + 1)
+        return modifiers, vk, control_char
     else:
         return [], None, key_token
 
@@ -2046,8 +2049,8 @@ def _console_records_for_keys(keys):
             control_state |= _modifier_state_for_vk(modifier)
             records.append(_make_console_key_event(key_down=True, vk=modifier, control_state=control_state))
         if vk is not None:
-            records.append(_make_console_key_event(key_down=True, vk=vk, control_state=control_state))
-            records.append(_make_console_key_event(key_down=False, vk=vk, control_state=control_state))
+            records.append(_make_console_key_event(key_down=True, vk=vk, char=chars, control_state=control_state))
+            records.append(_make_console_key_event(key_down=False, vk=vk, char=chars, control_state=control_state))
         elif chars:
             for ch in chars:
                 records.append(_make_console_key_event(key_down=True, char=ch, control_state=control_state))

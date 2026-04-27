@@ -35,3 +35,15 @@ def test_console_shift_tab_uses_virtual_key_records_not_escape_text():
     assert records[2].Event.KeyEvent.wVirtualKeyCode == dab.VK_MAP["TAB"]
     assert records[3].Event.KeyEvent.bKeyDown == 0
     assert (records[3].Event.KeyEvent.dwControlKeyState & dab.SHIFT_PRESSED) == 0
+
+
+def test_console_ctrl_u_carries_control_character():
+    dab = _load_dab_module()
+
+    records = dab._console_records_for_keys("ctrl+u")
+
+    assert len(records) == 4
+    assert records[1].Event.KeyEvent.bKeyDown == 1
+    assert records[1].Event.KeyEvent.wVirtualKeyCode == ord("U")
+    assert records[1].Event.KeyEvent.uChar.UnicodeChar == "\x15"
+    assert records[1].Event.KeyEvent.dwControlKeyState & dab.LEFT_CTRL_PRESSED
