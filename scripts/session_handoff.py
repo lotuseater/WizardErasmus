@@ -700,9 +700,19 @@ def build_resume_command(
 DEFAULT_VISIBLE_TERMINAL_WINDOW = "WizardLoopSessions"
 
 
-def _windows_terminal_command(command: Sequence[str], cwd: str, *, window_name: str = DEFAULT_VISIBLE_TERMINAL_WINDOW) -> list[str]:
+def _windows_terminal_command(
+    command: Sequence[str],
+    cwd: str,
+    *,
+    window_name: str = DEFAULT_VISIBLE_TERMINAL_WINDOW,
+    keep_open: bool = True,
+) -> list[str]:
     command_text = subprocess.list2cmdline(list(command))
-    return ["wt.exe", "-w", window_name, "new-tab", "-d", cwd, "powershell.exe", "-NoExit", "-Command", command_text]
+    shell_args = ["powershell.exe"]
+    if keep_open:
+        shell_args.append("-NoExit")
+    shell_args.extend(["-Command", command_text])
+    return ["wt.exe", "-w", window_name, "new-tab", "-d", cwd, *shell_args]
 
 
 def launch_resume(
@@ -725,7 +735,11 @@ def launch_resume(
     except ValueError as exc:
         return {"status": "error", "msg": str(exc), "candidate": asdict(candidate)}
     cwd = candidate.cwd or os.getcwd()
-    launch_command = _windows_terminal_command(command, cwd, window_name=terminal_window) if visible_terminal and os.name == "nt" else command
+    launch_command = (
+        _windows_terminal_command(command, cwd, window_name=terminal_window, keep_open=not loop)
+        if visible_terminal and os.name == "nt"
+        else command
+    )
     result = {
         "status": "dry_run" if dry_run else "launched",
         "command": command,

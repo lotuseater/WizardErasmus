@@ -329,10 +329,17 @@ def test_windows_terminal_launch_command_preserves_argv_boundaries():
     command = session_handoff._windows_terminal_command(
         ["codex", "resume", "019d-test", "loop"],
         r"C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus",
+        keep_open=False,
     )
 
     assert command[:6] == ["wt.exe", "-w", session_handoff.DEFAULT_VISIBLE_TERMINAL_WINDOW, "new-tab", "-d", r"C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus"]
-    assert command[6:] == ["powershell.exe", "-NoExit", "-Command", "codex resume 019d-test loop"]
+    assert command[6:] == ["powershell.exe", "-Command", "codex resume 019d-test loop"]
+
+
+def test_windows_terminal_launch_command_can_keep_non_loop_tabs_open():
+    command = session_handoff._windows_terminal_command(["codex", "resume", "019d-test"], r"C:\Repo")
+
+    assert command[6:] == ["powershell.exe", "-NoExit", "-Command", "codex resume 019d-test"]
 
 
 def test_windows_terminal_launch_command_allows_named_tab_window():

@@ -1342,9 +1342,11 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
 
     assert rc == 0
     if launched["cmd"][0].lower().endswith("conhost.exe"):
-        assert launched["cmd"][1:4] == ["pwsh", "-NoLogo", "-NoExit"]
+        assert launched["cmd"][1:3] == ["pwsh", "-NoLogo"]
+        assert "-NoExit" not in launched["cmd"]
     else:
-        assert launched["cmd"][:3] == ["pwsh", "-NoLogo", "-NoExit"]
+        assert launched["cmd"][:2] == ["pwsh", "-NoLogo"]
+        assert "-NoExit" not in launched["cmd"]
     assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume', 'sess-explicit')" in launched["cmd"][-1]
     assert DEFAULT_LAUNCH_TITLE_PREFIX in launched["cmd"][-1]
     assert "$env:WIZARD_MANAGED_TERMINAL_SESSION_ID = 'sess-1'" in launched["cmd"][-1]

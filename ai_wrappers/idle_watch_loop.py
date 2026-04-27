@@ -1330,7 +1330,7 @@ def _launch_pwsh_for_loop(
     popen_kwargs = {"env": env}
     if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-    command = ["pwsh", "-NoLogo", "-NoExit", "-Command", launch_script]
+    command = ["pwsh", "-NoLogo", "-Command", launch_script]
     if os.name == "nt":
         conhost = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "system32" / "conhost.exe"
         if conhost.is_file():
