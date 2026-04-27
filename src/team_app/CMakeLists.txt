@@ -118,6 +118,7 @@ set(team_app_macos_support_files
 set(team_app_console_sources
     validation_helpers.cpp
     console_shell.cpp
+    console_shell_snapshots.cpp
     main_console.cpp
 )
 
