@@ -189,6 +189,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
     if(WIN32)
         target_sources(wizard_tests PRIVATE
             src/team_app/agent_process.cpp
+            src/team_app/agent_process_command_lines.cpp
             tests/unit/team_app_agent_process_test.cpp
             tests/unit/team_app_win_cmdline_test.cpp
         )

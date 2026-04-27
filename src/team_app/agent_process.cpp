@@ -1,4 +1,5 @@
 #include "agent_process.h"
+#include "agent_process_internal.h"
 #include "launch_profile_utils.h"
 #include "python_bridge.h"
 #include "team_types.h"
@@ -24,6 +25,7 @@
 #endif
 
 using json = nlohmann::json;
+using namespace team_app_internal;
 
 namespace {
 
@@ -113,19 +115,6 @@ std::string trim(std::string value) {
     return value;
 }
 
-std::wstring utf8ToWide(const std::string& text) {
-    if (text.empty()) {
-        return {};
-    }
-    int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
-    if (len <= 0) {
-        return {};
-    }
-    std::wstring buffer(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len);
-    buffer.resize(static_cast<size_t>(len - 1));
-    return buffer;
-}
 
 std::string wideToUtf8(const std::wstring& text) {
     if (text.empty()) {
@@ -191,13 +180,6 @@ std::string buildCreateProcessFailureDetail(std::string_view step,
     return detail.str();
 }
 
-void appendClaudeReasoningEffortArg(std::vector<std::string>& args,
-                                    const LaunchProfile& profile) {
-    if (!profile.reasoning_effort.empty()) {
-        args.push_back("--effort");
-        args.push_back(profile.reasoning_effort);
-    }
-}
 
 std::filesystem::path teamAppArtifactRoot() {
     for (const char* key : { "WIZARD_TEAM_APP_TEMP_DIR", "WIZARD_TEAM_APP_ARTIFACT_DIR" }) {
@@ -217,32 +199,6 @@ std::filesystem::path teamAppArtifactRoot() {
     return path;
 }
 
-std::vector<std::string> splitCommandArgs(const std::string& raw) {
-    if (raw.empty()) {
-        return {};
-    }
-    std::wstring wide = utf8ToWide("x " + raw);
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(wide.c_str(), &argc);
-    if (!argv) {
-        return { raw };
-    }
-
-    std::vector<std::string> args;
-    args.reserve(static_cast<size_t>(std::max(argc - 1, 0)));
-    for (int i = 1; i < argc; ++i) {
-        int bytes = WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, nullptr, 0, nullptr, nullptr);
-        if (bytes <= 0) {
-            continue;
-        }
-        std::string value(static_cast<size_t>(bytes), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, value.data(), bytes, nullptr, nullptr);
-        value.resize(static_cast<size_t>(bytes - 1));
-        args.push_back(std::move(value));
-    }
-    LocalFree(argv);
-    return args;
-}
 
 std::optional<std::filesystem::path> searchPathForExecutable(const wchar_t* name) {
     DWORD len = SearchPathW(nullptr, name, nullptr, 0, nullptr, nullptr);
@@ -447,18 +403,7 @@ std::optional<std::filesystem::path> discoverClaudeCliPathImpl() {
     return std::nullopt;
 }
 
-bool needsCmdWrapper(const std::string& command) {
-    std::filesystem::path path(command);
-    std::string ext = path.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
-    return ext == ".cmd" || ext == ".bat";
-}
 
-std::string quoteCmdArg(const std::string& arg) {
-    return team_app::quoteWindowsArgForCreateProcess(arg);
-}
 
 std::string jsonStringOrCommandArgs(const json& payload, const char* key) {
     auto it = payload.find(key);
@@ -532,66 +477,9 @@ std::filesystem::path resolveWorkingDir(const std::string& cwd) {
     return std::filesystem::absolute(std::filesystem::path(cwd));
 }
 
-std::filesystem::path commandResolutionBaseDir() {
-    std::error_code ec;
-    std::filesystem::path cwd = std::filesystem::current_path(ec);
-    if (ec) {
-        return {};
-    }
-    return cwd;
-}
 
-std::string maybeResolveRelativeCommandPath(const std::string& part,
-                                            const std::filesystem::path& base_dir) {
-    if (part.empty() || base_dir.empty()) {
-        return part;
-    }
-    if (part[0] == '-') {
-        return part;
-    }
 
-    std::filesystem::path path = std::filesystem::u8path(part);
-    if (path.is_absolute()) {
-        return part;
-    }
 
-    bool looks_like_path =
-        part.find('/') != std::string::npos ||
-        part.find('\\') != std::string::npos ||
-        path.has_extension();
-    if (!looks_like_path) {
-        return part;
-    }
-
-    std::error_code ec;
-    std::filesystem::path candidate = std::filesystem::absolute(base_dir / path, ec);
-    if (ec || !std::filesystem::exists(candidate, ec) || ec) {
-        return part;
-    }
-    return candidate.string();
-}
-
-std::vector<std::string> splitResolvedCommandArgs(const std::string& raw_args) {
-    std::vector<std::string> parts = splitCommandArgs(raw_args);
-    std::filesystem::path base_dir = commandResolutionBaseDir();
-    for (auto& part : parts) {
-        part = maybeResolveRelativeCommandPath(part, base_dir);
-    }
-    return parts;
-}
-
-void appendCommandPrefix(std::vector<std::string>& args, const std::string& raw_command) {
-    std::vector<std::string> parts = splitCommandArgs(raw_command);
-    if (parts.empty()) {
-        args.push_back(raw_command);
-        return;
-    }
-    std::filesystem::path base_dir = commandResolutionBaseDir();
-    for (auto& part : parts) {
-        part = maybeResolveRelativeCommandPath(part, base_dir);
-    }
-    args.insert(args.end(), parts.begin(), parts.end());
-}
 
 std::string tailForDiagnostic(const std::string& text, size_t max_chars = 2000) {
     if (text.size() <= max_chars) {
@@ -831,26 +719,6 @@ std::string AgentProcess::providerName() const {
     return launchPresetName(launch_profile.preset);
 }
 
-std::wstring AgentProcess::buildCodexExecCommandLine(const QueuedTask& task) const {
-    std::vector<std::string> command_prefix;
-    appendCommandPrefix(command_prefix, resolvedCommand());
-    std::vector<std::string> args = team_app::buildCodexExecArgsForCreateProcess(
-        command_prefix,
-        workingDirectory_,
-        sessionThreadId_,
-        launch_profile.model,
-        launch_profile.reasoning_effort,
-        splitResolvedCommandArgs(launch_profile.args),
-        launch_profile.dangerous_mode,
-        task.resume_context,
-        "-");
-
-    std::vector<std::string> actual_args = args;
-    if (!actual_args.empty() && needsCmdWrapper(actual_args.front())) {
-        actual_args = { "cmd.exe", "/d", "/c", team_app::joinWindowsCommandArgsForCreateProcess(args) };
-    }
-    return utf8ToWide(team_app::joinWindowsCommandArgsForCreateProcess(actual_args));
-}
 
 void AgentProcess::appendExecTraceLocked(const QueuedTask& task, const std::wstring& cmdLine) {
     std::ostringstream trace;
@@ -875,104 +743,7 @@ void AgentProcess::appendExecTraceLocked(const QueuedTask& task, const std::wstr
     appendPlainLocked(trace.str());
 }
 
-std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const {
-    std::vector<std::string> args;
-    appendCommandPrefix(args, resolvedCommand());
-    if (launch_profile.preset == LaunchPreset::ClaudeCode ||
-        launch_profile.preset == LaunchPreset::ClaudeLegacy) {
-        args.push_back("--dangerously-skip-permissions");
-        if (!launch_profile.model.empty()) {
-            args.push_back("--model");
-            args.push_back(launch_profile.model);
-        }
-        appendClaudeReasoningEffortArg(args, launch_profile);
-    } else if (launch_profile.preset == LaunchPreset::Codex) {
-        args.push_back("-C");
-        args.push_back(cwd);
-        if (launch_profile.dangerous_mode) {
-            args.push_back("--dangerously-bypass-approvals-and-sandbox");
-        }
-        if (!launch_profile.model.empty()) {
-            args.push_back("--model");
-            args.push_back(launch_profile.model);
-        }
-        if (!launch_profile.reasoning_effort.empty()) {
-            args.push_back("-c");
-            args.push_back("model_reasoning_effort=\"" + launch_profile.reasoning_effort + "\"");
-        }
-    }
-    for (const auto& extra : splitResolvedCommandArgs(launch_profile.args)) {
-        args.push_back(extra);
-    }
 
-    std::vector<std::string> actual_args = args;
-    if (!actual_args.empty() && needsCmdWrapper(actual_args.front())) {
-        actual_args = { "cmd.exe", "/d", "/c", team_app::joinWindowsCommandArgsForCreateProcess(args) };
-    }
-    return utf8ToWide(team_app::joinWindowsCommandArgsForCreateProcess(actual_args));
-}
-
-std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile, const std::string& cli,
-                                                   const std::string& systemPrompt) const {
-    std::ostringstream script;
-    std::vector<std::string> cmd_parts;
-    appendCommandPrefix(cmd_parts, cli);
-    std::vector<std::string> extra_args = splitResolvedCommandArgs(launch_profile.args);
-    script << "@echo off\n"
-           << "type \"" << promptFile << "\" | ";
-    for (size_t i = 0; i < cmd_parts.size(); ++i) {
-        if (i) {
-            script << ' ';
-        }
-        script << quoteCmdArg(cmd_parts[i]);
-    }
-    // Claude Code needs --dangerously-skip-permissions for autonomous operation.
-    // Always pass for any Claude preset so team agents don't hit interactive
-    // permission prompts on settings.json / tool edits.
-    if (launch_profile.preset == LaunchPreset::ClaudeCode ||
-        launch_profile.preset == LaunchPreset::ClaudeLegacy) {
-        script << " --dangerously-skip-permissions";
-    }
-    if (!launch_profile.model.empty() && launch_profile.preset != LaunchPreset::CustomLegacy) {
-        script << " --model " << quoteCmdArg(launch_profile.model);
-    }
-    if (!launch_profile.reasoning_effort.empty() &&
-        (launch_profile.preset == LaunchPreset::ClaudeCode ||
-         launch_profile.preset == LaunchPreset::ClaudeLegacy)) {
-        script << " --effort " << quoteCmdArg(launch_profile.reasoning_effort);
-    }
-    // Pass protocol/role instructions as a system prompt so Claude Code treats
-    // them as trusted context rather than user-supplied "prompt injection".
-    // Always include a permissions reminder so the agent doesn't self-censor
-    // file writes despite having --dangerously-skip-permissions active.
-    if (launch_profile.preset == LaunchPreset::ClaudeCode) {
-        std::string effective_sp = systemPrompt;
-        effective_sp += "\n\nYou have full tool permissions (--dangerously-skip-permissions is active). "
-            "All file reads, writes, edits, and bash commands are auto-approved without user confirmation. "
-            "Never skip or defer a file edit because of permission concerns — proceed directly.";
-        script << " --system-prompt " << quoteCmdArg(effective_sp);
-    }
-    for (const auto& extra : extra_args) {
-        script << ' ' << quoteCmdArg(extra);
-    }
-    bool has_prompt_flag =
-        std::find(extra_args.begin(), extra_args.end(), "-p") != extra_args.end() ||
-        std::find(extra_args.begin(), extra_args.end(), "--print") != extra_args.end();
-    if (launch_profile.preset != LaunchPreset::CustomLegacy && !has_prompt_flag) {
-        script << " --print";
-    }
-    script << "\n";
-
-    auto promptPath = std::filesystem::path(promptFile);
-    auto batPath = promptPath.parent_path() / (promptPath.stem().string() + ".bat");
-    std::ofstream out(batPath, std::ios::binary | std::ios::trunc);
-    out << script.str();
-    out.close();
-
-    std::ostringstream cmd;
-    cmd << "cmd.exe /d /c " << quoteCmdArg(batPath.string());
-    return utf8ToWide(cmd.str());
-}
 
 bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initialPrompt, const std::string& cwd) {
     launch_profile = team_app::normalizeLaunchProfileDefaultsPortable(profile);
@@ -1295,53 +1066,6 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
     return true;
 }
 
-std::wstring AgentProcess::buildStreamJsonCommandLine(const std::string& systemPrompt) const {
-    std::vector<std::string> args;
-    appendCommandPrefix(args, resolvedCommand());
-
-    // StreamJson transport is ClaudeCode-only; always pass the bypass flag so
-    // team-app agents don't stall on interactive permission prompts.
-    args.push_back("--dangerously-skip-permissions");
-    if (!launch_profile.model.empty()) {
-        args.push_back("--model");
-        args.push_back(launch_profile.model);
-    }
-    appendClaudeReasoningEffortArg(args, launch_profile);
-    args.push_back("--print");
-    args.push_back("--output-format");
-    args.push_back("stream-json");
-    args.push_back("--verbose");
-    args.push_back("--include-partial-messages");
-
-    // Pass protocol/role instructions as --system-prompt so Claude treats them
-    // as trusted context.  Must be inside the arg vector BEFORE the cmd wrapper.
-    // Always include a permissions reminder so the agent doesn't self-censor
-    // file writes despite having --dangerously-skip-permissions active.
-    {
-        std::string effective_sp = systemPrompt;
-        effective_sp += "\n\nYou have full tool permissions (--dangerously-skip-permissions is active). "
-            "All file reads, writes, edits, and bash commands are auto-approved without user confirmation. "
-            "Never skip or defer a file edit because of permission concerns — proceed directly.";
-        args.push_back("--system-prompt");
-        args.push_back(effective_sp);
-    }
-
-    // Resume an existing session if we have one from a prior turn.
-    if (!streamJsonSessionId_.empty()) {
-        args.push_back("--resume");
-        args.push_back(streamJsonSessionId_);
-    }
-
-    for (const auto& extra : splitResolvedCommandArgs(launch_profile.args)) {
-        args.push_back(extra);
-    }
-
-    std::vector<std::string> actual_args = args;
-    if (!actual_args.empty() && needsCmdWrapper(actual_args.front())) {
-        actual_args = { "cmd.exe", "/d", "/c", team_app::joinWindowsCommandArgsForCreateProcess(args) };
-    }
-    return utf8ToWide(team_app::joinWindowsCommandArgsForCreateProcess(actual_args));
-}
 
 bool AgentProcess::spawnStreamJson(const std::string& initialPrompt, const std::string& cwd) {
     // Stream-json uses the exec transport pattern: one process per prompt with

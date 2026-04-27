@@ -88,6 +88,7 @@ set(team_app_windows_sources
     document_model.cpp
     document_view.cpp
     agent_process.cpp
+    agent_process_command_lines.cpp
     runtime_host_win.cpp
     terminal_control.cpp
 )
@@ -123,6 +124,7 @@ set(team_app_console_runtime_sources)
 if(WIN32)
     list(APPEND team_app_console_runtime_sources
         agent_process.cpp
+        agent_process_command_lines.cpp
         runtime_host_win.cpp
     )
 elseif(APPLE)
