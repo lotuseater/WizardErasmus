@@ -6,8 +6,15 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 import claude_cli_wrapper as wrapper
 import claude_route_hints as route_hints
+
+
+@pytest.fixture(autouse=True)
+def isolated_self_loop_markers(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_LOOP_SELF_HOSTED_HOME", str(tmp_path / "loop-markers"))
 
 
 def test_apply_profile_compact_adds_prompt_cache_flag():
@@ -286,6 +293,61 @@ def test_diagnose_sessions_includes_managed_terminals(monkeypatch, tmp_path):
 
     assert "managed_terminals" in payload
     assert payload["managed_terminals"]
+
+
+def test_loop_modifier_dispatches_to_idle_watch_loop(monkeypatch):
+    captured: dict = {}
+
+    def fake_run_loop(loop_args, *, child_args, command_name=None, **_kwargs):
+        captured["loop_args"] = list(loop_args)
+        captured["child_args"] = list(child_args)
+        captured["command_name"] = command_name
+        return 0
+
+    monkeypatch.setattr(wrapper, "_run_wrapper_loop", fake_run_loop)
+    monkeypatch.setattr(wrapper, "resolve_real_claude_executable", lambda: pytest.fail("loop must not resolve real Claude"))
+
+    rc = wrapper.main(["resume", "loop", "--period", "60"])
+
+    assert rc == 0
+    assert "--period" in captured["loop_args"] and "60" in captured["loop_args"]
+    assert "--provider" in captured["loop_args"]
+    assert captured["loop_args"][captured["loop_args"].index("--provider") + 1] == "claude"
+    assert "--no-bootstrap" in captured["loop_args"]
+    assert captured["child_args"] == ["resume"]
+    assert captured["command_name"] == "claude"
+
+
+def test_loop_modifier_refuses_self_hosted_env(monkeypatch, capsys):
+    monkeypatch.setenv("WIZARD_LOOP_SELF_HOSTED", "1")
+
+    def fake_run_loop(*_args, **_kwargs):
+        raise AssertionError("run loop must not be called when self-hosted")
+
+    monkeypatch.setattr(wrapper, "_run_wrapper_loop", fake_run_loop)
+
+    rc = wrapper.main(["loop", "--mode", "dummy"])
+
+    assert rc == 2
+    assert "infinite relaunch" in capsys.readouterr().err
+
+
+def test_loop_modifier_ignores_unrelated_self_hosted_marker(monkeypatch):
+    from ai_wrappers import self_loop_attach
+
+    captured: dict = {}
+
+    def fake_run_loop(loop_args, *, child_args, command_name=None, **_kwargs):
+        captured["loop_args"] = list(loop_args)
+        return 0
+
+    self_loop_attach.write_marker("other-live-session", target_hwnd=1)
+    monkeypatch.setattr(wrapper, "_run_wrapper_loop", fake_run_loop)
+
+    rc = wrapper.main(["loop", "--mode", "dummy"])
+
+    assert rc == 0
+    assert "--provider" in captured["loop_args"]
 
 
 # --- V2 routing behavior (WIZARD_CLAUDE_ROUTE_V2=1) -------------------------

@@ -14,9 +14,16 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COPY_PATH = Path(__file__).with_name("claude_cli_wrapper_copy.py")
 SRC_MCP = REPO_ROOT / "src" / "mcp"
+
+
+@pytest.fixture(autouse=True)
+def isolated_self_loop_markers(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_LOOP_SELF_HOSTED_HOME", str(tmp_path / "loop-markers"))
 
 
 def _load_copy():
@@ -176,6 +183,24 @@ def test_loop_preserves_user_provider_override(monkeypatch):
     assert rc == 0
     assert captured["loop_args"].count("--provider") == 1
     assert captured["loop_args"][captured["loop_args"].index("--provider") + 1] == "codex"
+
+
+def test_loop_ignores_unrelated_self_hosted_markers(monkeypatch):
+    mod = _load_copy()
+    captured: dict = {}
+
+    def fake_run_loop(loop_args, *, child_args, env=None, command_name=None, **_kw):
+        captured["loop_args"] = list(loop_args)
+        return 0
+
+    from ai_wrappers import self_loop_attach
+
+    self_loop_attach.write_marker("other-live-session", target_hwnd=1)
+    monkeypatch.setattr(mod, "_run_wrapper_loop", fake_run_loop)
+    rc = mod.main(["loop", "--mode", "dummy"])
+
+    assert rc == 0
+    assert "--provider" in captured["loop_args"]
 
 
 def test_loop_modifier_refused_when_self_hosted_env_set(monkeypatch, capsys):

@@ -14,6 +14,21 @@ Supported forms:
 - explicit attach/help flows like `codex loop --window ...` or
   `codex loop --hwnd ...`
 
+Claude uses the same modifier shape through the local Claude wrapper:
+
+- `claude loop` starts a fresh Claude session under the loop.
+- `claude resume loop` opens Claude's resume picker under the loop.
+- `claude resume <session-id> loop` resumes one explicit Claude session under
+  the loop.
+- `claude resume <session-id> loop --period 60` is useful for short manual
+  verification; omit `--period` for the production default.
+
+The reusable handoff CLI can launch the same visible loop tab:
+
+```powershell
+python scripts\session_handoff.py resume-loop --provider claude --session-id <session-id> --visible-terminal
+```
+
 Bare `codex loop` launches a fresh PowerShell Codex session in a new console
 window with a deterministic title, resolves that window through DAB, then
 attaches the idle-watch loop to the real live Codex TUI.
@@ -145,14 +160,14 @@ terminal surface changed.
 For automatic loop/bootstrap actions, the wrapper now stays background-only:
 if the background attempt does not change the terminal, it records the failed
 no-focus delivery instead of grabbing foreground focus. Focused fallback is
-still available through explicit managed-terminal helper calls, but the loop
-itself no longer steals focus by default.
+not available to the loop; use managed-terminal console delivery by session id
+or target PID for reliable Windows Terminal input.
 
 Managed terminal status now records the last observed text source (`uia` or
 `ocr`), the last delivery mode (`background_success`,
-`background_failed_no_focus`, or `background_failed_fallback_focus`), and the
-latest checkpoint metadata. Live canaries should be judged from that session
-state plus captured screenshots, not from process exit alone.
+`background_failed_no_focus`, or `console_success`), and the latest checkpoint
+metadata. Live canaries should be judged from that session state plus captured
+screenshots, not from process exit alone.
 
 ## Visible validation recipe
 

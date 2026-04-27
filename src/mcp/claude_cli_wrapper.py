@@ -21,6 +21,13 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from ai_wrappers import managed_terminal
+from ai_wrappers.idle_watch_loop import (
+    run_wrapper_loop as _run_wrapper_loop,
+    split_loop_modifier_args,
+)
+from ai_wrappers.self_loop_attach import (
+    is_loop_self_hosted as _is_loop_self_hosted,
+)
 from claude_route_hints import hint_is_valid, load_latest_route_hint
 from claude_chain_packets import load_latest_chain_packet
 from skill_route_hints import build_skill_hint, load_latest_skill_hint, save_skill_hint, skill_hint_valid
@@ -56,6 +63,19 @@ ORCHESTRATOR_PATTERNS = (
     re.compile(r"\bsub-?workers?\s+you\s+(?:spawn|launch|create)", re.IGNORECASE),
 )
 CLAUDE_COMMANDS = {"config", "doctor", "mcp", "install", "update", "auth", "help", "agents"}
+
+
+def _ensure_claude_loop_defaults(loop_args: list[str]) -> list[str]:
+    """Inject Claude-flavoured loop defaults unless the user overrides them."""
+    out = list(loop_args)
+    if "--provider" not in out:
+        out.extend(["--provider", "claude"])
+    if "--with-bootstrap" in out:
+        out.remove("--with-bootstrap")
+        return out
+    if "--no-bootstrap" not in out:
+        out.append("--no-bootstrap")
+    return out
 
 
 def _v2_enabled() -> bool:
@@ -561,6 +581,35 @@ def _handle_diag(args: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
+    loop_present, loop_args, child_args = split_loop_modifier_args(raw_args)
+    if loop_present:
+        env_self_hosted = os.environ.get("WIZARD_LOOP_SELF_HOSTED", "").strip() in {"1", "true", "yes", "on"}
+        current_session_id = (
+            os.environ.get("CLAUDE_SESSION_ID")
+            or os.environ.get("SESSION_ID")
+            or os.environ.get("WIZARD_MANAGED_TERMINAL_SESSION_ID")
+            or ""
+        )
+        marker_self_hosted = bool(current_session_id) and _is_loop_self_hosted(current_session_id)
+        if env_self_hosted or marker_self_hosted:
+            reason = (
+                "WIZARD_LOOP_SELF_HOSTED=1" if env_self_hosted
+                else f"marker file for session {current_session_id!r}"
+            )
+            print(
+                f"[claude_cli_wrapper] refusing 'loop' modifier: {reason}. "
+                "Recursive loop attachment would create infinite relaunch. "
+                "Run 'python -m ai_wrappers.self_loop_attach --list' to inspect "
+                "active self-hosted markers.",
+                file=sys.stderr,
+            )
+            return 2
+        loop_args = _ensure_claude_loop_defaults(loop_args)
+        return _run_wrapper_loop(
+            loop_args,
+            child_args=child_args,
+            command_name="claude",
+        )
     profile, forwarded = _parse_args(raw_args)
     diag_status = _handle_diag(forwarded)
     if diag_status >= 0:

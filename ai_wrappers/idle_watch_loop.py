@@ -1284,11 +1284,25 @@ def _build_pwsh_launch_script(
             f"$env:WIZARD_MANAGED_TERMINAL_PROVIDER = {_powershell_single_quote(provider)}"
         )
     bootstrap.append(invoke)
+    bootstrap.append("exit 0")
     return "; ".join(bootstrap)
 
 
-def _default_window_title() -> str:
-    return f"{DEFAULT_LAUNCH_TITLE_PREFIX} {os.getpid()}-{int(time.time() * 1000)}"
+def _loop_title_prefix(provider: str = "codex") -> str:
+    return "Claude Loop" if str(provider).casefold() == "claude" else DEFAULT_LAUNCH_TITLE_PREFIX
+
+
+def _default_window_title(provider: str = "codex") -> str:
+    return f"{_loop_title_prefix(provider)} {os.getpid()}-{int(time.time() * 1000)}"
+
+
+def _provider_from_loop_args(loop_args: Sequence[str], command_name: str) -> str:
+    for index, arg in enumerate(loop_args):
+        if arg == "--provider" and index + 1 < len(loop_args):
+            return str(loop_args[index + 1]).casefold()
+    if Path(str(command_name)).name.casefold().startswith("claude"):
+        return "claude"
+    return "codex"
 
 
 def _permissions_bootstrap_detector(snapshot: str) -> Optional[MenuDecision]:
@@ -1305,37 +1319,55 @@ def _launch_pwsh_for_loop(
     *,
     env: Optional[dict[str, str]] = None,
     command_name: str = DEFAULT_LAUNCH_COMMAND,
+    provider: str = "codex",
     title: Optional[str] = None,
+    visible_terminal: bool = False,
     popen_factory: Optional[Callable[..., subprocess.Popen]] = None,
 ) -> dict[str, object]:
-    launch_title = title or _default_window_title()
+    provider = str(provider or "codex").casefold()
+    launch_title = title or _default_window_title(provider)
     session = managed_terminal.create_session(
-        provider="codex",
+        provider=provider,
         command_name=command_name,
         child_args=list(child_args),
         cwd=os.getcwd(),
         window_title=launch_title,
         transport="dab-background-first",
-        capabilities=["read_text", "write_input", "send_keys", "semantic_codex"],
-        semantic_adapter="codex",
+        capabilities=["read_text", "write_input", "send_keys", f"semantic_{provider}"],
+        semantic_adapter=provider,
     )
     launch_script = _build_pwsh_launch_script(
         command_name,
         child_args,
         launch_title,
         session_id=str(session["session_id"]),
-        provider="codex",
+        provider=provider,
     )
     launcher = popen_factory or subprocess.Popen
     popen_kwargs = {"env": env}
-    if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-    command = ["pwsh", "-NoLogo", "-Command", launch_script]
-    if os.name == "nt":
-        conhost = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "system32" / "conhost.exe"
-        if conhost.is_file():
-            command = [str(conhost), *command]
-            popen_kwargs.pop("creationflags", None)
+    if os.name == "nt" and visible_terminal:
+        command = [
+            "wt.exe",
+            "-w",
+            "WizardLoopSessions",
+            "new-tab",
+            "--title",
+            launch_title,
+            "-d",
+            os.getcwd(),
+            "powershell.exe",
+            "-Command",
+            launch_script,
+        ]
+    else:
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+        command = ["pwsh", "-NoLogo", "-Command", launch_script]
+        if os.name == "nt":
+            conhost = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "system32" / "conhost.exe"
+            if conhost.is_file():
+                command = [str(conhost), *command]
+                popen_kwargs.pop("creationflags", None)
     proc = launcher(command, **popen_kwargs)
     updated = managed_terminal.update_session(
         str(session["session_id"]),
@@ -1573,11 +1605,14 @@ def run_wrapper_loop(
 
     ensure_project_trust(os.getcwd())
     normalized_child_args = _child_args_with_loop_defaults(normalized_child_args)
+    provider = _provider_from_loop_args(normalized_loop_args, command_name)
 
     session = _launch_pwsh_for_loop(
         normalized_child_args,
         env=env,
         command_name=command_name,
+        provider=provider,
+        visible_terminal=provider == "claude",
         popen_factory=popen_factory,
     )
     title = str(session["window_title"])

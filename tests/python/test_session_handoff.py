@@ -260,6 +260,14 @@ def test_build_resume_loop_command_uses_wrapper_default_period():
     assert command == ["codex", "resume", "019d-test", "loop"]
 
 
+def test_build_claude_resume_loop_command_preserves_loop_options():
+    candidate = session_handoff.SessionCandidate(provider="claude", score=1, session_id="claude-old", cwd=r"C:\Repo")
+
+    command = session_handoff.build_resume_command(candidate, loop=True, period=60, max_seconds=3600)
+
+    assert command == ["claude", "resume", "claude-old", "loop", "--period", "60", "--max-seconds", "3600"]
+
+
 def test_build_attach_loop_command_targets_existing_console_without_focus():
     command = session_handoff.build_attach_loop_command(
         session_id="claude-tab",
@@ -333,7 +341,7 @@ def test_windows_terminal_launch_command_preserves_argv_boundaries():
     )
 
     assert command[:6] == ["wt.exe", "-w", session_handoff.DEFAULT_VISIBLE_TERMINAL_WINDOW, "new-tab", "-d", r"C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus"]
-    assert command[6:] == ["powershell.exe", "-Command", "codex resume 019d-test loop"]
+    assert command[6:] == ["powershell.exe", "-Command", "& codex resume 019d-test loop; exit 0"]
 
 
 def test_windows_terminal_launch_command_can_keep_non_loop_tabs_open():

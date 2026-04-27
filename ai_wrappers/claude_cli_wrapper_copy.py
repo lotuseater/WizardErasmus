@@ -27,7 +27,6 @@ from ai_wrappers.idle_watch_loop import (
 )
 from ai_wrappers.self_loop_attach import (
     is_loop_self_hosted as _is_loop_self_hosted,
-    list_active_self_hosted_sessions as _list_active_self_hosted_sessions,
 )
 from claude_route_hints import hint_is_valid, load_latest_route_hint
 from claude_chain_packets import load_latest_chain_packet
@@ -573,12 +572,10 @@ def main(argv: list[str] | None = None) -> int:
             or ""
         )
         marker_self_hosted = bool(current_session_id) and _is_loop_self_hosted(current_session_id)
-        global_marker_active = not marker_self_hosted and bool(_list_active_self_hosted_sessions())
-        if env_self_hosted or marker_self_hosted or global_marker_active:
+        if env_self_hosted or marker_self_hosted:
             reason = (
                 "WIZARD_LOOP_SELF_HOSTED=1" if env_self_hosted
-                else (f"marker file for session {current_session_id!r}" if marker_self_hosted
-                      else "global self-hosted marker is active")
+                else f"marker file for session {current_session_id!r}"
             )
             print(
                 f"[claude_cli_wrapper_copy] refusing 'loop' modifier: {reason}. "

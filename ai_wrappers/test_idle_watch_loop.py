@@ -1350,6 +1350,7 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
     assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume', 'sess-explicit')" in launched["cmd"][-1]
     assert DEFAULT_LAUNCH_TITLE_PREFIX in launched["cmd"][-1]
     assert "$env:WIZARD_MANAGED_TERMINAL_SESSION_ID = 'sess-1'" in launched["cmd"][-1]
+    assert launched["cmd"][-1].endswith("; exit 0")
     assert launched["env"]["WIZARD_LOOP_TEST"] == "1"
     assert isinstance(launched["creationflags"], int)
     assert captured["trust_paths"] == [str(Path.cwd())]
@@ -1367,6 +1368,82 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
     )
     assert created_sessions[0]["provider"] == "codex"
     assert ("sess-1", {"hwnd": 4242, "window_title": created_sessions[0]["window_title"], "state": "attached"}) in captured["session_updates"]
+
+
+def test_run_wrapper_loop_registers_claude_provider(monkeypatch):
+    launched = {}
+    captured: dict = {}
+    created_sessions: list[dict] = []
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            launched["cmd"] = list(cmd)
+            self.pid = 222
+
+    def fake_run_cli(argv):
+        captured["argv"] = list(argv)
+        return 0
+
+    def fake_create_session(**kwargs):
+        created_sessions.append(dict(kwargs))
+        return {"session_id": "claude-loop-1", "window_title": kwargs["window_title"]}
+
+    monkeypatch.setattr(iwl, "run_cli", fake_run_cli)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(iwl.managed_terminal, "create_session", fake_create_session)
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", lambda session_id, **updates: {"session_id": session_id, **updates})
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "Claude ready", lambda _t: None, lambda _k: None))
+
+    rc = run_wrapper_loop(
+        ["--provider", "claude", "--no-bootstrap"],
+        child_args=["resume", "old-claude-session"],
+        command_name="claude",
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 4243},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+
+    assert rc == 0
+    assert created_sessions[0]["provider"] == "claude"
+    assert created_sessions[0]["semantic_adapter"] == "claude"
+    assert created_sessions[0]["window_title"].startswith("Claude Loop ")
+    assert "$env:WIZARD_MANAGED_TERMINAL_PROVIDER = 'claude'" in launched["cmd"][-1]
+    assert captured["argv"][-4:] == ["--hwnd", "4243", "--session-id", "claude-loop-1"]
+
+
+def test_run_wrapper_loop_launches_claude_in_visible_terminal(monkeypatch):
+    launched = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            launched["cmd"] = list(cmd)
+            self.pid = 333
+
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(iwl.managed_terminal, "create_session", lambda **kw: {"session_id": "claude-loop-2", "window_title": kw["window_title"]})
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", lambda session_id, **updates: {"session_id": session_id, **updates})
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "Claude ready", lambda _t: None, lambda _k: None))
+
+    rc = run_wrapper_loop(
+        ["--provider", "claude", "--no-bootstrap"],
+        child_args=[],
+        command_name="claude",
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 4244},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+
+    assert rc == 0
+    assert launched["cmd"][:3] == ["wt.exe", "-w", "WizardLoopSessions"]
+    assert "new-tab" in launched["cmd"]
+    assert "--title" in launched["cmd"]
+    assert any(str(part).startswith("Claude Loop ") for part in launched["cmd"])
+    assert "powershell.exe" in launched["cmd"]
 
 
 def test_run_wrapper_loop_skips_bootstrap_when_no_bootstrap_flag_present(monkeypatch):

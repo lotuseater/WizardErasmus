@@ -682,6 +682,10 @@ def build_resume_command(
                 command.append(candidate.session_id)
             if loop:
                 command.append("loop")
+                if period is not None:
+                    command.extend(["--period", _format_number(period)])
+                if max_seconds:
+                    command.extend(["--max-seconds", _format_number(max_seconds)])
             return command
         raise ValueError(f"Unsupported provider for resume: {candidate.provider}")
     target = candidate.session_id
@@ -708,6 +712,8 @@ def _windows_terminal_command(
     keep_open: bool = True,
 ) -> list[str]:
     command_text = subprocess.list2cmdline(list(command))
+    if not keep_open:
+        command_text = f"& {command_text}; exit 0"
     shell_args = ["powershell.exe"]
     if keep_open:
         shell_args.append("-NoExit")
