@@ -4340,37 +4340,10 @@ int AppWindow::comboIndexForTeamRunMode(TeamRunMode mode) {
 
 // в”Ђв”Ђ WorkflowDelegate implementation в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ
 
-void AppWindow::onChatLine(team_app::ChatLineRole role,
-                           const std::string& sender_utf8,
-                           const std::string& text_utf8,
-                           bool plan_related) {
-    COLORREF color = kDimText;
-    switch (role) {
-    case team_app::ChatLineRole::System:  color = kTextColor;    break;
-    case team_app::ChatLineRole::Erasmus: color = kErasmusColor; break;
-    case team_app::ChatLineRole::Fenrus:  color = kFenrusColor;  break;
-    case team_app::ChatLineRole::Erana:   color = kEranaColor;   break;
-    case team_app::ChatLineRole::Worker:  color = kWorkerColor;  break;
-    case team_app::ChatLineRole::Error:   color = kErrorColor;   break;
-    case team_app::ChatLineRole::User:    color = kTextColor;    break;
-    case team_app::ChatLineRole::Dim:     color = kDimText;      break;
-    }
-    addChatLine(toWide(sender_utf8), toWide(text_utf8), color, plan_related);
-}
-
-void AppWindow::onRunLogEvent(const std::string& event, const std::string& detail) {
-    appendRunLogEvent(event, detail);
-}
-
 bool AppWindow::agentHasTagActiveOrQueued(const std::string& agent_id,
                                           const std::string& tag) const {
     AgentProcess* proc = latestProcessForAgent(agent_id);
     return proc && proc->hasTagActiveOrQueued(tag);
-}
-
-void AppWindow::onStateAuditIssue(const std::string& title,
-                                  const std::string& detail) {
-    appendStateAuditIssueMarkdown(run_artifact_dir_, title, detail);
 }
 
 // в”Ђв”Ђ Step 5e delegate overrides в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ
@@ -4572,22 +4545,6 @@ std::string AppWindow::lastRuntimeDispatchFailureDetail(const std::string& agent
         return it->second;
     }
     return {};
-}
-
-void AppWindow::onAgentStatusChanged(const std::string& agent_id,
-                                     const std::string& new_status) {
-    // Sidebar portrait refresh for leaders
-    if ((agent_id == "erasmus" || agent_id == "fenrus") && sidebar_art_) {
-        InvalidateRect(sidebar_art_, nullptr, FALSE);
-    }
-    // Update tree view text
-    const TreeAgent* agent = findTreeAgent(wf_->tree_agents, agent_id);
-    if (agent) {
-        std::wstring tree_text = agent->label + L" [" + toWide(new_status) + L"]";
-        if (!updateTreeItemText(tree_view_, agent_id, tree_text)) {
-            refreshTree();
-        }
-    }
 }
 
 std::string AppWindow::summaryTextUtf8() const {
