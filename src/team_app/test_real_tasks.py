@@ -312,6 +312,25 @@ def run_task(
 PROJECT_ROOT = str(ROOT)
 
 SIMPLE_TASKS = {
+    # Memo §17 acceptance smoke pair (TEAM_APP_MEMO.md). HI verifies the GUI
+    # survives a tiny prompt; MWFW verifies the full plan->review->execute
+    # chain produces three distinct artifact files. These run on real
+    # launchers and so are subject to quota — main() will swap in a fallback
+    # launcher when the configured one is rate-limited.
+    "HI": "Hi",
+    "MWFW": (
+        "Three workers. Each worker writes one file, with these names and "
+        "contents:\n"
+        "  - Worker 1: write 'worker_1_output.txt' containing exactly the "
+        "single line 'Worker 1 done'.\n"
+        "  - Worker 2: write 'worker_2_output.txt' containing exactly the "
+        "single line 'Worker 2 done'.\n"
+        "  - Worker 3: write 'worker_3_output.txt' containing exactly the "
+        "single line 'Worker 3 done'.\n"
+        "All three files must end up in the project working directory. "
+        "After the workers finish, Erasmus synthesizes a one-line summary "
+        "naming the three files; Fenrus reviews the synthesis."
+    ),
     "S1": (
         f"In the file {PROJECT_ROOT}/src/team_app/team_types.h, the toUtf8() function "
         "replaces non-ASCII chars with '?'. Change it to use the UTF-8 encoding of "
@@ -377,12 +396,54 @@ FULL_TASKS = {
 }
 
 
+CAPACITY_FAILURE_MARKERS = (
+    "rate limit",
+    "rate-limit",
+    "quota exceeded",
+    "usage limit",
+    "out of credits",
+    "out of tokens",
+    "insufficient quota",
+    "429",
+    "throttled",
+    "capacity",
+    "anthropic api error",
+)
+
+LAUNCHER_FALLBACK_CHAIN = ["claude_code", "codex"]
+
+
+def _looks_like_capacity_failure(result: dict) -> bool:
+    """Inspect collected run data for provider capacity / quota signals so
+    we can swap launchers instead of treating an exhausted account as a
+    real workflow regression."""
+    haystack = []
+    chat_analysis = result.get("chat_analysis") or {}
+    haystack.append(json.dumps(chat_analysis, default=str))
+    if result.get("summary_excerpt"):
+        haystack.append(str(result["summary_excerpt"]))
+    if result.get("error"):
+        haystack.append(str(result["error"]))
+    text = "\n".join(haystack).lower()
+    return any(marker in text for marker in CAPACITY_FAILURE_MARKERS)
+
+
+def _next_fallback_launcher(current: str, used: set[str]) -> str | None:
+    """Return the next launcher to try after `current` ran out of quota,
+    skipping any launcher already attempted in the current task lane."""
+    for candidate in LAUNCHER_FALLBACK_CHAIN:
+        if candidate == current or candidate in used:
+            continue
+        return candidate
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Real-backend Team App task evaluation")
     parser.add_argument("--tasks", nargs="+",
                         help="Specific task IDs to run (e.g., S1 S2 F1)")
-    parser.add_argument("--launcher", choices=["claude_code", "codex"], default="claude_code",
-                        help="Launcher backend to use")
+    parser.add_argument("--launcher", choices=["claude_code", "codex", "auto"], default="claude_code",
+                        help="Launcher backend to use; 'auto' walks LAUNCHER_FALLBACK_CHAIN until quota allows")
     parser.add_argument("--timeout", type=float, default=REAL_TOTAL_TIMEOUT,
                         help="Total timeout per task in seconds")
     args = parser.parse_args()
@@ -403,13 +464,30 @@ def main() -> int:
             print(f"Unknown task: {tid}, skipping")
             continue
         mode, prompt = all_tasks[tid]
-        result = run_task(
-            task_id=tid,
-            prompt=prompt,
-            team_mode=mode,
-            launcher=args.launcher,
-            timeout=args.timeout,
-        )
+        # Iterate the launcher fallback chain. With --launcher auto we begin
+        # at the head of the chain; with an explicit launcher we still fall
+        # through to the next when the first one trips a quota / rate-limit
+        # signal so a single rate-limited account does not red the whole
+        # evaluation run.
+        used: set[str] = set()
+        launcher = LAUNCHER_FALLBACK_CHAIN[0] if args.launcher == "auto" else args.launcher
+        while True:
+            used.add(launcher)
+            result = run_task(
+                task_id=tid,
+                prompt=prompt,
+                team_mode=mode,
+                launcher=launcher,
+                timeout=args.timeout,
+            )
+            if not _looks_like_capacity_failure(result):
+                break
+            fallback = _next_fallback_launcher(launcher, used)
+            if not fallback:
+                print(f"  [{tid}] capacity failure on {launcher} and no fallback launcher available")
+                break
+            print(f"  [{tid}] capacity failure on {launcher}; switching to {fallback}")
+            launcher = fallback
         results.append(result)
 
         # Save incremental results
