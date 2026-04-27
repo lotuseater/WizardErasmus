@@ -485,6 +485,11 @@ int ConsoleShell::run(int argc, char** argv) {
     automation_controller_.init(automationState(), *wf_, 0);
 
     auto shutdown_runtime = [this]() {
+        // Emit run_end before tearing down automation so the event lands in
+        // the same run-log file the GUI snapshot exposes via restore_refs.
+        // Mirrors AppWindow::beginShutdown which emits run_end at the same
+        // point in its lifecycle.
+        onRunLogEvent("run_end", "");
         persistRestorableSessionState(true);
         stopBackgroundPoller();
         automation_controller_.shutdown(automationState(), *wf_);
@@ -2715,6 +2720,10 @@ bool ConsoleShell::invokeAutomationAction(const std::string& action,
                                           std::string& error) {
     const std::string key = toLowerCopy(trimCopy(action));
     if (key == "close_app") {
+        // Mirror the GUI WM_CLOSE -> beginShutdown sequence so an automation-
+        // initiated close is visible in the run log. The matching run_end is
+        // appended by shutdown_runtime() in run().
+        onRunLogEvent("wm_close", "");
         running_ = false;
         return true;
     }
