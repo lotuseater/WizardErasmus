@@ -90,6 +90,8 @@ set(team_app_windows_sources
     document_view.cpp
     agent_process.cpp
     agent_process_command_lines.cpp
+    agent_process_internal.cpp
+    agent_process_stream_json.cpp
     runtime_host_win.cpp
     terminal_control.cpp
 )
@@ -118,6 +120,7 @@ set(team_app_macos_support_files
 set(team_app_console_sources
     validation_helpers.cpp
     console_shell.cpp
+    console_shell_internal.cpp
     console_shell_snapshots.cpp
     main_console.cpp
 )
@@ -127,6 +130,8 @@ if(WIN32)
     list(APPEND team_app_console_runtime_sources
         agent_process.cpp
         agent_process_command_lines.cpp
+        agent_process_internal.cpp
+        agent_process_stream_json.cpp
         runtime_host_win.cpp
     )
 elseif(APPLE)
