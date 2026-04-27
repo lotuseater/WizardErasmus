@@ -686,11 +686,19 @@ void AppWindow::syncConsoleStartupProfileFromUi() {
     console_profile_sync_pending_ = true;
     console_profile_sync_needed_on_connect_ = false;
     console_last_profile_sync_retry_tick_ = static_cast<unsigned long long>(GetTickCount64());
-    if (!sendCommandToConsoleRuntime(command, 5000, response, error) ||
+    // 30s instead of 5s: the post-trust handshake spawns a console runtime
+    // that may still be initializing its automation poller when the GUI
+    // pushes the startup profile, and a 5s budget is too tight for the
+    // common case (TestMultiWorkerFileWriteWorkflow flake repro).
+    if (!sendCommandToConsoleRuntime(command, 30000, response, error) ||
         response.value("status", std::string{}) != "ok") {
+        // Treat target-instance timeouts as transient too — the runtime is
+        // alive (we just spawned it) but its automation loop has not yet
+        // drained the command file. Defer to the on-connect retry hook.
         const bool transient_write_failure =
             error == "failed to write temp command file" ||
-            error == "console runtime is not connected";
+            error == "console runtime is not connected" ||
+            error == "timed out waiting for target instance response";
         if (transient_write_failure) {
             console_profile_sync_needed_on_connect_ = true;
             return;

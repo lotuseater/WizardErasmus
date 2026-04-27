@@ -2650,11 +2650,14 @@ class TestSimpleHiPromptDoesNotCrash(TimeoutTestCase):
 
 
 @unittest.skip(
-    "Multi-worker file-write smoke against the fake backend is blocked by a "
-    "post-trust console-runtime startup-profile timeout (\"Failed to update "
-    "console runtime startup profile. timed out waiting for target instance "
-    "response\"). Real-backend coverage lives in test_real_tasks.py; revisit "
-    "here once the trust->profile-update handoff is debounced.")
+    "Multi-worker file-write smoke against the fake backend stalls because "
+    "the console runtime disconnects after the post-trust startup-profile "
+    "sync (snapshot shows console_runtime_connected=False, "
+    "console_last_inspect_error='console inspect request exceeded stale "
+    "watchdog'). The 30s startup-profile timeout fix in commit "
+    "console_runtime.cpp removes the explicit timeout error, but the "
+    "underlying console-runtime stale-watchdog needs a separate fix. "
+    "Real-backend coverage lives in test_real_tasks.py.")
 class TestMultiWorkerFileWriteWorkflow(TimeoutTestCase):
     """Memo §17 acceptance: a real multi-worker file-write task must drive
     the full plan -> review -> execution -> synthesis -> validation chain
