@@ -10,6 +10,7 @@ emits one JSON object per call (see ``src/mcp/wizard_mcp_server.py:run_dab``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -31,6 +32,36 @@ _DEFAULT_DAB_SCRIPT = os.path.normpath(
         "dab.py",
     )
 )
+
+
+def _text_fingerprint(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _text_tracking_updates(session: dict, text: str, source: str, **extra: object) -> dict[str, object]:
+    now = time.time()
+    preview = text[-400:]
+    fingerprint = _text_fingerprint(text)
+    previous_hash = str(session.get("last_text_hash") or "")
+    previous_preview = str(session.get("last_text_preview") or "")
+    if previous_hash:
+        changed = previous_hash != fingerprint
+    elif previous_preview:
+        changed = previous_preview != preview
+    else:
+        changed = True
+    changed_at = (
+        now
+        if changed
+        else float(session.get("last_text_changed_at") or session.get("updated_at") or session.get("created_at") or now)
+    )
+    return {
+        "last_text_source": source,
+        "last_text_hash": fingerprint,
+        "last_text_preview": preview,
+        "last_text_changed_at": changed_at,
+        **extra,
+    }
 
 
 def _dab_script() -> str:
@@ -521,8 +552,12 @@ def terminal_read_text(
         text, console_pid = console_text
         managed_terminal.update_session(
             str(session["session_id"]),
-            last_text_source="console",
-            last_console_read_pid=console_pid,
+            **_text_tracking_updates(
+                session,
+                text,
+                "console",
+                last_console_read_pid=console_pid,
+            ),
         )
         return {
             "status": "ok",
@@ -540,7 +575,7 @@ def terminal_read_text(
         text = str(result.get("text") or json.dumps(result.get("lines") or [], ensure_ascii=False))
     managed_terminal.update_session(
         str(session["session_id"]),
-        last_text_source=source,
+        **_text_tracking_updates(session, text, source),
     )
     return {"status": "ok", "session": managed_terminal.load_session(str(session["session_id"])) or session, "text": text, "source": source}
 

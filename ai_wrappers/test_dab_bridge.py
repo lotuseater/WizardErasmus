@@ -225,6 +225,32 @@ def test_terminal_read_text_prefers_console_buffer_for_managed_session(monkeypat
     assert "hit your limit" in result["text"]
     refreshed = managed_terminal.load_session(str(session["session_id"]))
     assert refreshed["last_text_source"] == "console"
+    assert refreshed["last_text_hash"]
+    assert refreshed["last_text_changed_at"]
+
+
+def test_terminal_read_text_keeps_changed_at_when_text_same(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Console",
+        transport="dab-background-first",
+        capabilities=["read_text"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
+    monkeypatch.setattr(dab_bridge, "dab_console_read", lambda pid: {"status": "ok", "text": "same text"})
+
+    first = dab_bridge.terminal_read_text(session_id=str(session["session_id"]))
+    first_session = first["session"]
+    changed_at = first_session["last_text_changed_at"]
+    monkeypatch.setattr(dab_bridge.time, "time", lambda: changed_at + 120.0)
+    second = dab_bridge.terminal_read_text(session_id=str(session["session_id"]))
+
+    assert second["status"] == "ok"
+    assert second["session"]["last_text_changed_at"] == changed_at
 
 
 def test_console_injection_waits_for_slow_terminal_refresh(monkeypatch, tmp_path):

@@ -614,6 +614,7 @@ class IdleWatchLoop:
     prompt_idle_timeout: float = DEFAULT_PROMPT_IDLE_TIMEOUT
     rate_limit_retry_margin: float = DEFAULT_RATE_LIMIT_RETRY_MARGIN
     rate_limit_fallback_period: float = DEFAULT_RATE_LIMIT_FALLBACK_PERIOD
+    initial_silence_age: float = 0.0
     provider: str = "codex"  # which classifier to use ("codex" | "claude")
     status_fn: Optional[Callable[[str], None]] = None
     baseline: Optional[str] = None
@@ -835,15 +836,23 @@ class IdleWatchLoop:
 
     def tick(self) -> str:
         """Run one sleep→observe→decide cycle and return the event kind."""
+        first_observation = self.baseline is None
         if self.baseline is None:
             self.baseline = self.observer()
             self._refresh_menu_tracking(self.baseline)
-            self.silence_start = self.clock()
+            self.silence_start = self.clock() - max(0.0, float(self.initial_silence_age or 0.0))
             self._record("baseline")
 
-        self.sleep_fn(self.effective_poll_period())
-
-        current = self.observer()
+        initial_check_age = max(0.0, float(self.initial_silence_age or 0.0))
+        initial_check_threshold = min(
+            self.effective_poll_period(),
+            max(0.0, float(self.prompt_idle_timeout or 0.0)),
+        )
+        if first_observation and initial_check_age >= initial_check_threshold:
+            current = self.baseline
+        else:
+            self.sleep_fn(self.effective_poll_period())
+            current = self.observer()
         terminal_state = classify_terminal_state(current, self.menu_detector, self.provider)
         if terminal_state == "rate_limited":
             self._recover_rate_limit(current)
@@ -1993,6 +2002,20 @@ def describe_loop_target(
     return ", ".join(parts)
 
 
+def managed_session_initial_silence_age(session_id: Optional[str], *, now: Optional[float] = None) -> float:
+    if not session_id:
+        return 0.0
+    session = managed_terminal.load_session(str(session_id))
+    if not session:
+        return 0.0
+    stamp = session.get("last_text_changed_at") or session.get("updated_at") or session.get("created_at")
+    try:
+        changed_at = float(stamp)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, float(time.time() if now is None else now) - changed_at)
+
+
 def maybe_send_initial_nudge(
     observer: Callable[[], str],
     injector: Callable[[str], None],
@@ -2079,6 +2102,7 @@ def run_cli(argv: Sequence[str]) -> int:
             period=period,
         )
     )
+    initial_silence_age = managed_session_initial_silence_age(args.session_id)
     if args.initial_nudge:
         maybe_send_initial_nudge(
             observer,
@@ -2092,6 +2116,8 @@ def run_cli(argv: Sequence[str]) -> int:
             menu_detector=menu_detector,
             status_fn=emit_loop_status,
         )
+    if initial_silence_age >= period:
+        emit_loop_status(f"Target already idle for {initial_silence_age:.0f}s; check immediately")
     loop = IdleWatchLoop(
         observer=observer,
         injector=injector,
@@ -2107,6 +2133,7 @@ def run_cli(argv: Sequence[str]) -> int:
         prompt_idle_timeout=args.prompt_idle_timeout,
         rate_limit_retry_margin=args.rate_limit_retry_margin,
         rate_limit_fallback_period=args.rate_limit_fallback_period,
+        initial_silence_age=initial_silence_age,
         provider=args.provider,
         status_fn=emit_loop_status,
     )

@@ -46,6 +46,7 @@ from ai_wrappers.idle_watch_loop import (
     ensure_project_trust,
     loop_wants_direct_cli,
     menu_snapshot_signature,
+    managed_session_initial_silence_age,
     maybe_send_initial_nudge,
     parse_rate_limit_retry_delay,
     resolve_period,
@@ -218,6 +219,7 @@ def _make_loop(
     provider: str = "codex",
     press_keys=None,
     rate_limit_retry_margin: float = 30.0,
+    initial_silence_age: float = 0.0,
     status_fn=None,
 ):
     clock = FakeClock()
@@ -239,6 +241,7 @@ def _make_loop(
         prompt_clear_keys=prompt_clear_keys,
         prompt_idle_timeout=prompt_idle_timeout,
         rate_limit_retry_margin=rate_limit_retry_margin,
+        initial_silence_age=initial_silence_age,
         press_keys=press_keys,
         provider=provider,
         clock=clock.monotonic,
@@ -339,6 +342,38 @@ def test_silent_session_injects_every_tick():
     loop.run(max_ticks=4)
     assert loop.nudge_count == 4
     assert [text for _, text in injections] == [DEFAULT_NUDGE] * 4
+
+
+def test_initial_silence_age_skips_first_sleep_and_nudges():
+    prompt = "Done.\n\n› go on\n"
+    loop, clock, injections = _make_loop(
+        snapshots=[prompt] * 20,
+        period=300.0,
+        prompt_idle_timeout=60.0,
+        initial_silence_age=120.0,
+    )
+
+    loop.run(max_ticks=1)
+
+    assert clock.sleep_calls == []
+    assert [text for _, text in injections] == ["{ENTER}"]
+    assert loop.last_event == "prompt_idle_injected"
+
+
+def test_managed_session_initial_silence_age_uses_text_change_stamp(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop",
+        transport="dab-background-first",
+        capabilities=["read_text"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), last_text_changed_at=1000.0)
+
+    assert managed_session_initial_silence_age(str(session["session_id"]), now=1125.0) == 125.0
 
 
 def test_period_can_be_the_production_default():
