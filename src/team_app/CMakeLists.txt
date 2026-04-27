@@ -67,6 +67,7 @@ set(team_app_windows_sources
     app_window_console_sync.cpp
     app_window_console_apply.cpp
     app_window_deferred_refresh.cpp
+    app_window_rebuild.cpp
     app_window_resume.cpp
     app_window_session.cpp
     app_window_snapshot.cpp
