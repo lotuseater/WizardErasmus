@@ -9,6 +9,7 @@ class TestTerminalSessionHandoff:
         assert "terminal_session_handoff" in names
         assert "terminal_session_monitor" in names
         assert "terminal_session_close_original" in names
+        assert "terminal_session_inventory" in names
         assert "terminal_session_snapshot" in names
         assert "terminal_session_close_tab" in names
 
@@ -33,6 +34,16 @@ class TestTerminalSessionHandoff:
         assert "Wizard_Erasmus" in command
         assert "--no-windows" in command
         assert "--json" in command
+
+    @patch("wizard_mcp_server.subprocess.run")
+    def test_inventory_invokes_shared_script(self, mock_run):
+        mock_run.return_value = mock_text_json_result({"status": "ok", "windows": []})
+
+        result = mcp.terminal_session_inventory({"include_text": True})
+
+        assert result["status"] == "ok"
+        command = mock_run.call_args.args[0]
+        assert command[2:] == ["inventory", "--include-text", "--json"]
 
     @patch("wizard_mcp_server.subprocess.run")
     def test_handoff_dry_run_defaults_to_first(self, mock_run):

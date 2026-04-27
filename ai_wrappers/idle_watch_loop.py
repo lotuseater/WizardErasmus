@@ -1075,9 +1075,22 @@ def _child_has_any_cli_option(args: Sequence[str], *names: str) -> bool:
     return False
 
 
+def _normalize_claude_child_args(child_args: Sequence[str]) -> list[str]:
+    normalized = list(child_args)
+    for index, item in enumerate(normalized):
+        if item == "resume":
+            normalized[index] = "--resume"
+            break
+        if item == "continue":
+            normalized[index] = "--continue"
+            break
+    return normalized
+
+
 def _child_args_with_loop_defaults(child_args: Sequence[str], *, provider: str = "codex") -> list[str]:
     normalized = list(child_args)
     if str(provider).casefold() == "claude":
+        normalized = _normalize_claude_child_args(normalized)
         if not _child_has_any_cli_option(
             normalized,
             "--dangerously-skip-permissions",

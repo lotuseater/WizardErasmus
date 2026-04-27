@@ -17,6 +17,8 @@ python scripts\session_handoff.py <subcommand> [selectors] [options]
 
 Subcommands are independently useful:
 
+- `inventory`: fast current terminal overview; use this first for live terminal
+  navigation.
 - `discover`: find ranked candidates only.
 - `inspect`: inspect one selected candidate.
 - `resume`: build or launch a normal resume.
@@ -32,9 +34,18 @@ Prefer the narrowest reliable selector:
 ```powershell
 python scripts\session_handoff.py discover --provider codex --match-text "unique text" --json
 python scripts\session_handoff.py discover --provider codex --project SlavaTask --title SlavaTask --json
+python scripts\session_handoff.py inventory --json
+python scripts\session_handoff.py inventory --include-text --json
 python scripts\session_handoff.py resume-loop --session-id <id> --period 60 --dry-run --json
 python scripts\session_handoff.py resume-loop --session-id <id> --visible-terminal
 ```
+
+Use `inventory` before `snapshot`, `discover`, or manual DAB calls when the
+task is to understand currently visible PowerShell/Windows Terminal state. The
+default output is metadata-only and fast: windows, titles, hwnds, managed
+session ids, target/sidecar PIDs, update times, and relevant processes. Add
+`--include-text` only when terminal text is needed, because text extraction can
+be slower.
 
 Use `--first` only after checking candidate ranking or when the selector is exact.
 Use `--no-windows` when live DAB window discovery is unnecessary.
@@ -60,6 +71,7 @@ Use `--visible-terminal` when the replacement must be visible to the user.
 When Wizard MCP is available, prefer:
 
 - `terminal_session_discover`
+- `terminal_session_inventory`
 - `terminal_session_handoff`
 - `terminal_session_monitor`
 - `terminal_session_close_original`

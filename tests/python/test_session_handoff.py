@@ -472,6 +472,45 @@ def test_cli_discover_json_without_windows(tmp_path, monkeypatch, capsys):
     assert payload["candidates"][0]["session_id"] == "aaa"
 
 
+def test_terminal_inventory_joins_windows_managed_and_processes(monkeypatch, tmp_path):
+    codex_home = tmp_path / ".codex"
+    _write_managed(
+        codex_home,
+        session_id="codex-managed-1",
+        provider="codex",
+        cwd=r"C:\Repo",
+        title="Codex Loop X",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    def fake_run(cmd, timeout=10):
+        text = " ".join(str(part) for part in cmd)
+        if "dab.py" in text:
+            return {
+                "status": "ok",
+                "windows": [{"hwnd": 123, "title": "Codex Loop X", "rect": {"left": 1}}],
+            }
+        return [
+            {
+                "ProcessId": 456,
+                "ParentProcessId": 1,
+                "Name": "pwsh.exe",
+                "CommandLine": "pwsh codex",
+                "CreationDate": "now",
+            }
+        ]
+
+    monkeypatch.setattr(session_handoff, "_run_json_command", fake_run)
+
+    payload = session_handoff.terminal_inventory()
+
+    assert payload["status"] == "ok"
+    assert payload["windows"][0]["hwnd"] == 123
+    assert payload["windows"][0]["process_live"] is True
+    assert payload["managed_sessions"][0]["managed_session_id"] == "codex-managed-1"
+    assert payload["managed_sessions"][0]["process_live"] is True
+
+
 def test_cli_resume_loop_dry_run_selects_first(tmp_path, monkeypatch, capsys):
     codex_home = tmp_path / ".codex"
     _write_codex_session(codex_home, session_id="aaa", cwd=r"C:\Repo", user="Task A")

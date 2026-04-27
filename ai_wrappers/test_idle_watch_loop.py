@@ -1417,7 +1417,7 @@ def test_run_wrapper_loop_registers_claude_provider(monkeypatch):
     assert created_sessions[0]["window_title"].startswith("Claude Loop ")
     script = _decoded_encoded_command(launched["cmd"])
     assert "$env:WIZARD_MANAGED_TERMINAL_PROVIDER = 'claude'" in script
-    assert "& claude @('--dangerously-skip-permissions', 'resume', 'old-claude-session')" in script
+    assert "& claude @('--dangerously-skip-permissions', '--resume', 'old-claude-session')" in script
     assert "--ask-for-approval" not in script
     assert "--sandbox" not in script
     assert captured["argv"][-4:] == ["--hwnd", "4243", "--session-id", "claude-loop-1"]
@@ -1481,8 +1481,39 @@ def test_run_wrapper_loop_preserves_claude_permission_override(monkeypatch):
     assert rc == 0
     script = _decoded_encoded_command(launched["cmd"])
     assert "--permission-mode', 'acceptEdits" in script
+    assert "'--resume', 'old-claude-session'" in script
     assert "--dangerously-skip-permissions" not in script
     assert "--ask-for-approval" not in script
+
+
+def test_run_wrapper_loop_claude_loop_resume_opens_resume_picker(monkeypatch):
+    launched = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            launched["cmd"] = list(cmd)
+            self.pid = 335
+
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl.managed_terminal, "create_session", lambda **kw: {"session_id": "claude-loop-4", "window_title": kw["window_title"]})
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", lambda session_id, **updates: {"session_id": session_id, **updates})
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "Claude ready", lambda _t: None, lambda _k: None))
+
+    rc = run_wrapper_loop(
+        ["--provider", "claude", "--no-bootstrap"],
+        child_args=["resume"],
+        command_name="claude",
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 4246},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+
+    assert rc == 0
+    script = _decoded_encoded_command(launched["cmd"])
+    assert "& claude @('--dangerously-skip-permissions', '--resume')" in script
+    assert "'resume'" not in script
 
 
 def test_run_wrapper_loop_skips_bootstrap_when_no_bootstrap_flag_present(monkeypatch):

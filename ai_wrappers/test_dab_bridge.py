@@ -130,6 +130,39 @@ def test_build_dab_injector_prefers_console_input_for_managed_session(monkeypatc
     assert calls == [("console_text", "/permissions"), ("console_text", "\r"), ("console_keys", "{ENTER}")]
 
 
+def test_build_dab_injector_prefers_last_console_read_pid(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="claude",
+        command_name="claude",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Claude Neighbor Tab",
+        transport="self-loop-attach",
+        capabilities=["write_input"],
+    )
+    managed_terminal.update_session(
+        str(session["session_id"]),
+        hwnd=99,
+        process_pid=4242,
+        last_console_read_pid=5001,
+    )
+    calls: list[tuple[int, str, str]] = []
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_console_text", lambda pid, text: calls.append((pid, "console_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: calls.append((pid, "console_keys", keys)) or {"status": "ok"})
+
+    injector = dab_bridge.build_dab_injector(99, observer=lambda: "before", session_id=str(session["session_id"]))
+    injector("go on")
+
+    assert calls == [
+        (5001, "console_text", "go on"),
+        (5001, "console_text", "\r"),
+        (5001, "console_keys", "{ENTER}"),
+    ]
+
+
 def test_terminal_read_text_prefers_console_buffer_for_managed_session(monkeypatch, tmp_path):
     monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
     session = managed_terminal.create_session(

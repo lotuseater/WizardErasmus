@@ -96,6 +96,34 @@ def _shorten(text: str, limit: int = 500) -> str:
     return text[-limit:]
 
 
+def _float_or_zero(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _managed_sidecar_pid(managed_session_id: str) -> int | None:
+    match = re.match(r"^[^-]+-(\d+)-", managed_session_id or "")
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def _process_matches_managed(row: dict[str, Any] | None, managed_session_id: str) -> bool:
+    if not row:
+        return False
+    command_line = str(row.get("CommandLine") or "")
+    if managed_session_id and managed_session_id in command_line:
+        return True
+    if managed_session_id and managed_session_id.startswith("claude-"):
+        return "self_loop_attach" in command_line and "target-provider claude" in command_line
+    return False
+
+
 def _title_is_noise(title: str) -> bool:
     stripped = (title or "").strip()
     if not stripped:
@@ -372,7 +400,7 @@ def _discover_managed(root: Path | None = None) -> list[SessionCandidate]:
     return rows
 
 
-def _run_json_command(args: Sequence[str], *, timeout: float = 10.0) -> dict[str, Any]:
+def _run_json_command(args: Sequence[str], *, timeout: float = 10.0) -> Any:
     try:
         proc = subprocess.run(
             list(args),
@@ -391,7 +419,8 @@ def _run_json_command(args: Sequence[str], *, timeout: float = 10.0) -> dict[str
         data = json.loads(proc.stdout or "{}")
     except Exception:
         data = {"status": "error", "stdout": proc.stdout, "stderr": proc.stderr}
-    data.setdefault("returncode", proc.returncode)
+    if isinstance(data, dict):
+        data.setdefault("returncode", proc.returncode)
     return data
 
 
@@ -423,11 +452,13 @@ def _window_exists(hwnd: int) -> bool:
 
 
 def _managed_by_hwnd() -> dict[int, dict[str, Any]]:
-    rows: dict[int, dict[str, Any]] = {}
+    rows: dict[int, SessionCandidate] = {}
     for item in _discover_managed():
         if item.hwnd is not None:
-            rows[int(item.hwnd)] = asdict(item)
-    return rows
+            current = rows.get(int(item.hwnd))
+            if current is None or _float_or_zero(item.updated_at) >= _float_or_zero(current.updated_at):
+                rows[int(item.hwnd)] = item
+    return {hwnd: asdict(item) for hwnd, item in rows.items()}
 
 
 def terminal_snapshot(*, hwnds: Sequence[int] = (), include_text: bool = False) -> dict[str, Any]:
@@ -456,6 +487,138 @@ def terminal_snapshot(*, hwnds: Sequence[int] = (), include_text: bool = False) 
             row["text_preview"] = _shorten(text, 2000)
         rows.append(row)
     return {"status": "ok", "windows": rows}
+
+
+def _process_index() -> dict[int, dict[str, Any]]:
+    if os.name != "nt":
+        return {}
+    result = _run_json_command(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-Command",
+            (
+                "Get-CimInstance Win32_Process | "
+                "Where-Object { $_.Name -match '^(WindowsTerminal|wt|powershell|pwsh|cmd|conhost|python|py|claude|codex|codex-real)\\.exe$' "
+                "-or $_.CommandLine -match 'WIZARD_MANAGED_TERMINAL|self_loop_attach|codex_wrapper|claude_cli_wrapper|codex-real' } | "
+                "Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate | ConvertTo-Json -Depth 3"
+            ),
+        ],
+        timeout=8,
+    )
+    payload = result if isinstance(result, list) else result.get("items") or result.get("value") or result
+    if isinstance(payload, dict) and payload.get("ProcessId"):
+        payload = [payload]
+    rows: dict[int, dict[str, Any]] = {}
+    if isinstance(payload, list):
+        for item in payload:
+            if not isinstance(item, dict) or not item.get("ProcessId"):
+                continue
+            try:
+                rows[int(item["ProcessId"])] = item
+            except (TypeError, ValueError):
+                continue
+    return rows
+
+
+def terminal_inventory(*, include_text: bool = False) -> dict[str, Any]:
+    """Fast terminal overview for agents.
+
+    This intentionally avoids slow OCR/console reads by default. It joins one
+    DAB top-level-window pass, managed sidecar JSON, and one process snapshot.
+    """
+    started = time.time()
+    process_index = _process_index()
+    windows = terminal_snapshot(include_text=include_text).get("windows") or []
+    # session_handoff intentionally does not import ai_wrappers.managed_terminal
+    # at module import time; use the existing discovery parser for stable JSON.
+    managed_rows = _discover_managed()
+    stale_managed_count = 0
+    live_windows: list[dict[str, Any]] = []
+    relevant_pids: set[int] = set()
+    for row in windows:
+        managed = row.get("managed_session") or {}
+        pid = managed.get("process_pid")
+        proc = process_index.get(int(pid)) if pid else None
+        if pid:
+            relevant_pids.add(int(pid))
+        live_windows.append(
+            {
+                "hwnd": row.get("hwnd"),
+                "title": row.get("title"),
+                "rect": row.get("rect"),
+                "managed_session_id": managed.get("managed_session_id") or managed.get("session_id") or "",
+                "provider": managed.get("provider") or "",
+                "cwd": managed.get("cwd") or "",
+                "process_pid": pid,
+                "process_live": bool(proc),
+                "state": managed.get("state") or "",
+                "updated_at": managed.get("updated_at") or "",
+                "text_preview": row.get("text_preview", "") if include_text else "",
+            }
+        )
+    sessions: list[dict[str, Any]] = []
+    for item in managed_rows[:200]:
+        pid = item.process_pid
+        target_proc = process_index.get(int(pid)) if pid else None
+        sidecar_pid = _managed_sidecar_pid(item.managed_session_id)
+        sidecar_proc = process_index.get(sidecar_pid) if sidecar_pid else None
+        if not _process_matches_managed(sidecar_proc, item.managed_session_id):
+            sidecar_proc = None
+        represented_by_window = any(
+            row.get("managed_session_id") == item.managed_session_id
+            for row in live_windows
+        )
+        if sidecar_pid:
+            session_is_live = bool(sidecar_proc or represented_by_window)
+        else:
+            session_is_live = bool(target_proc or represented_by_window)
+        if not session_is_live:
+            stale_managed_count += 1
+            continue
+        if sidecar_pid:
+            relevant_pids.add(sidecar_pid)
+        if pid:
+            relevant_pids.add(int(pid))
+        sessions.append(
+            {
+                "managed_session_id": item.managed_session_id,
+                "provider": item.provider,
+                "session_id": item.session_id,
+                "cwd": item.cwd,
+                "title": item.title,
+                "hwnd": item.hwnd,
+                "process_pid": pid,
+                "target_process_live": bool(target_proc),
+                "sidecar_pid": sidecar_pid,
+                "sidecar_process_live": bool(sidecar_proc),
+                "process_live": session_is_live,
+                "state": item.state,
+                "updated_at": item.updated_at,
+                "source": item.source,
+            }
+        )
+    sessions.sort(key=lambda item: _float_or_zero(item.get("updated_at")), reverse=True)
+    terminal_processes = [
+        {
+            "process_pid": pid,
+            "parent_pid": row.get("ParentProcessId"),
+            "name": row.get("Name"),
+            "command_line": _shorten(str(row.get("CommandLine") or ""), 500),
+            "creation_date": str(row.get("CreationDate") or ""),
+        }
+        for pid, row in sorted(process_index.items())
+        if pid in relevant_pids
+    ]
+    return {
+        "status": "ok",
+        "elapsed_ms": int((time.time() - started) * 1000),
+        "windows": live_windows,
+        "managed_sessions": sessions,
+        "stale_managed_count": stale_managed_count,
+        "processes": terminal_processes,
+        "note": "Fast inventory avoids OCR/console reads unless include_text is requested.",
+    }
 
 
 def guarded_close_tab(
@@ -973,12 +1136,12 @@ def _excluded_current_session(args: argparse.Namespace) -> set[str]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Find, resume, loop, monitor, and close Codex/Claude terminal sessions.")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("discover", "inspect", "resume", "resume-loop", "attach-loop", "close-original", "monitor", "handoff", "snapshot", "close-tab"):
+    for name in ("discover", "inspect", "resume", "resume-loop", "attach-loop", "close-original", "monitor", "handoff", "snapshot", "inventory", "close-tab"):
         p = sub.add_parser(name)
-        if name != "snapshot":
+        if name not in {"snapshot", "inventory"}:
             _add_selectors(p)
         p.add_argument("--json", action="store_true")
-        if name == "snapshot":
+        if name in {"snapshot", "inventory"}:
             p.add_argument("--hwnd", type=int, action="append", default=[])
             p.add_argument("--include-text", action="store_true")
         if name == "close-tab":
@@ -1009,6 +1172,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "snapshot":
         _print(terminal_snapshot(hwnds=args.hwnd, include_text=args.include_text), json_mode=args.json)
+        return 0
+    if args.command == "inventory":
+        _print(terminal_inventory(include_text=args.include_text), json_mode=args.json)
         return 0
     if args.command == "close-tab":
         if args.hwnd is None:

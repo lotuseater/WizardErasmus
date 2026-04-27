@@ -621,6 +621,18 @@ def terminal_session_discover(args):
     return run_session_handoff("discover", *_session_selector_args(args), timeout=90)
 
 
+@tool("terminal_session_inventory",
+      "Return a fast one-shot inventory of terminal windows, managed loop sessions, and relevant processes. "
+      "Use this before slower terminal archaeology.",
+      {"include_text": {"type": "boolean", "description": "Include DAB text previews; slower than the default metadata-only inventory"}},
+      [])
+def terminal_session_inventory(args):
+    cli = ["inventory"]
+    if args.get("include_text"):
+        cli.append("--include-text")
+    return run_session_handoff(*cli, timeout=90)
+
+
 @tool("terminal_session_handoff",
       "Resume or loop-resume a selected Codex/Claude session. Closing originals is opt-in and conservative.",
       {"provider": {"type": "string"},

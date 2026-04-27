@@ -372,7 +372,13 @@ def build_dab_injector(
 
     def injector(text: str) -> None:
         session = managed_terminal.load_session(session_id) if session_id else None
-        console_pid = int(session.get("process_pid") or 0) if session else 0
+        console_pid = 0
+        if session:
+            console_pid = int(
+                session.get("last_console_read_pid")
+                or session.get("process_pid")
+                or 0
+            )
         delivery_mode = _inject_text_with_fallback(
             hwnd,
             text,
@@ -402,7 +408,13 @@ def build_dab_press_keys(
 
     def press(keys: str) -> None:
         session = managed_terminal.load_session(session_id) if session_id else None
-        console_pid = int(session.get("process_pid") or 0) if session else 0
+        console_pid = 0
+        if session:
+            console_pid = int(
+                session.get("last_console_read_pid")
+                or session.get("process_pid")
+                or 0
+            )
         delivery_mode = _press_keys_with_fallback(
             hwnd,
             keys,
