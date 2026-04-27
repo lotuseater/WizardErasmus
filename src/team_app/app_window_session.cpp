@@ -272,6 +272,22 @@ bool AppWindow::ensureProjectTrust(const std::string& cwd) {
             if (!wf_->pending_agent_resumes.empty()) {
                 resumePendingAgentPrompts(L"Trust", true);
             }
+            // Trust may have flipped to "trusted" on the child side without
+            // any pending_agent_resumes mirrored back to the GUI's wf_.
+            // Tell the child to drain its own paused-agent queue so Erasmus
+            // actually re-dispatches after a console-routed approval.
+            if (wf_->trust_status == "trusted") {
+                nlohmann::json resume_response;
+                std::string resume_error;
+                (void)sendCommandToConsoleRuntime(
+                    nlohmann::json{
+                        {"cmd", "ui_invoke"},
+                        {"action", "resume_pending_agents"},
+                    },
+                    5000,
+                    resume_response,
+                    resume_error);
+            }
             return true;
         }
     }

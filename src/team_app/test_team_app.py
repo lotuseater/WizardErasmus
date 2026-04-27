@@ -2650,17 +2650,15 @@ class TestSimpleHiPromptDoesNotCrash(TimeoutTestCase):
 
 
 @unittest.skip(
-    "Multi-worker file-write smoke against the fake backend stalls in the "
-    "post-trust resume path. After trust approval the snapshot is healthy "
-    "(console_runtime_connected=True, trust_status=trusted) but Erasmus "
-    "remains paused with chat 'Erasmus paused before custom-legacy could "
-    "start. custom-legacy startup is blocked until project trust is "
-    "approved.' and never re-dispatches once trust lands. This needs a "
-    "trust->resume-paused-agent wire that does not yet fire here. The 30s "
-    "startup-profile timeout (commit 4c8768c) and the stale-watchdog "
-    "guard during sync (this commit) both unblocked earlier failure modes "
-    "but the resume gap is a separate bug. Real-backend coverage lives in "
-    "test_real_tasks.py.")
+    "Multi-worker file-write smoke against the fake backend stalls because "
+    "after trust approval, the original 'paused before custom-legacy could "
+    "start' agent never re-attempts startup. Trust IPC + resume "
+    "forwarding (commit fix(team_app) post-trust resume) wires "
+    "trust->resume_pending_agents but pending_resumes stays 0 because the "
+    "blocked-by-trust path never registered the agent in pending_agent_resumes "
+    "in the first place. Needs: when custom-legacy startup is rejected for "
+    "trust reasons, queue the retry in pending_agent_resumes so trust "
+    "approval can drain it. Real-backend coverage in test_real_tasks.py.")
 class TestMultiWorkerFileWriteWorkflow(TimeoutTestCase):
     """Memo §17 acceptance: a real multi-worker file-write task must drive
     the full plan -> review -> execution -> synthesis -> validation chain
