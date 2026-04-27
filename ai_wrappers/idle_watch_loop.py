@@ -610,6 +610,7 @@ class IdleWatchLoop:
     rate_limit_retry_margin: float = DEFAULT_RATE_LIMIT_RETRY_MARGIN
     rate_limit_fallback_period: float = DEFAULT_RATE_LIMIT_FALLBACK_PERIOD
     provider: str = "codex"  # which classifier to use ("codex" | "claude")
+    status_fn: Optional[Callable[[str], None]] = None
     baseline: Optional[str] = None
     nudge_count: int = 0
     menu_answer_count: int = 0
@@ -625,6 +626,10 @@ class IdleWatchLoop:
     def _record(self, kind: str) -> None:
         self.last_event = kind
         self.history.append((self.clock(), kind))
+
+    def _status(self, message: str) -> None:
+        if self.status_fn is not None:
+            self.status_fn(message)
 
     def _refresh_menu_tracking(self, snapshot: str) -> None:
         """Start or clear the menu-pending timer based on a fresh snapshot."""
@@ -705,6 +710,10 @@ class IdleWatchLoop:
 
     def _apply_menu_decision(self, decision: MenuDecision, snapshot: Optional[str] = None) -> None:
         current_snapshot = snapshot or (self.baseline or "")
+        self._status(
+            f"Answer question: {decision.kind}"
+            + (f" -> {decision.answer_label}" if decision.answer_label else "")
+        )
         if decision.kind == "plan":
             down_presses = 0            # "Yes" is already highlighted
             override = None
@@ -723,6 +732,7 @@ class IdleWatchLoop:
             if latest_snapshot:
                 self.baseline = latest_snapshot
             self.sleep_fn(self.menu_type_gap)
+            self._status(f"Type override text: {override!r}")
             self.injector(override)
         self.menu_answer_count += 1
         self.menu_first_seen = None
@@ -731,6 +741,7 @@ class IdleWatchLoop:
     def _recover_stuck_plan_mode(self, snapshot: str) -> None:
         latest_snapshot = snapshot
         if self.plan_mode_exit_keys:
+            self._status("Switch out of Plan mode")
             for _ in range(3):
                 self._send_keys(self.plan_mode_exit_keys)
                 latest_snapshot = self._wait_for_snapshot_change(latest_snapshot)
@@ -747,14 +758,17 @@ class IdleWatchLoop:
             self.sleep_fn(self.menu_type_gap)
         prompt_text = active_prompt_text(latest_snapshot)
         if prompt_text and not _is_loop_owned_prompt_text(prompt_text, self.nudge) and self.prompt_clear_keys:
+            self._status("Clear stale prompt text")
             self._send_keys(self.prompt_clear_keys)
             if self.menu_type_gap:
                 self.sleep_fn(self.menu_type_gap)
         elif prompt_text and _is_loop_owned_prompt_text(prompt_text, self.nudge):
+            self._status(f"Type {self.nudge!r} by submitting queued prompt")
             self._send_keys("{ENTER}")
             self.nudge_count += 1
             self.plan_mode_first_seen = None
             return
+        self._status(f"Type {self.nudge!r}")
         self.injector(self.nudge)
         self.nudge_count += 1
         self.plan_mode_first_seen = None
@@ -765,7 +779,9 @@ class IdleWatchLoop:
             default_delay=self.rate_limit_fallback_period,
             margin=self.rate_limit_retry_margin,
         )
+        self._status(f"Rate limit visible; sleep {delay:.0f}s before retry")
         self.sleep_fn(delay)
+        self._status(f"Type {self.nudge!r}")
         self.injector(self.nudge)
         self.nudge_count += 1
 
@@ -791,19 +807,24 @@ class IdleWatchLoop:
     def _inject_nudge(self) -> None:
         prompt_text = active_prompt_text(self.observer())
         if prompt_text and _is_loop_owned_prompt_text(prompt_text, self.nudge):
+            self._status(f"Type {self.nudge!r} by submitting queued prompt")
             self._send_keys("{ENTER}")
             self.nudge_count += 1
             return
         if prompt_text and self.prompt_clear_keys:
+            self._status("Clear stale prompt text")
             self._send_keys(self.prompt_clear_keys)
         if self.plan_mode_enter_keys:
+            self._status("Switch mode before continuing")
             self._send_keys(self.plan_mode_enter_keys)
             if self.menu_type_gap:
                 self.sleep_fn(self.menu_type_gap)
         if self.plan_mode_prefix:
+            self._status(f"Type plan command: {self.plan_mode_prefix!r}")
             self.injector(self.plan_mode_prefix)
             if self.menu_type_gap:
                 self.sleep_fn(self.menu_type_gap)
+        self._status(f"Type {self.nudge!r}")
         self.injector(self.nudge)
         self.nudge_count += 1
 
@@ -1795,6 +1816,31 @@ def _resolve_window(window_regex: str, *, session_id: Optional[str] = None) -> i
     return int(hwnd)
 
 
+def emit_loop_status(message: str) -> None:
+    timestamp = time.strftime("%H:%M:%S")
+    print(f"[loop {timestamp}] {message}", flush=True)
+
+
+def describe_loop_target(
+    *,
+    provider: str,
+    session_id: Optional[str] = None,
+    hwnd: Optional[int] = None,
+    window: Optional[str] = None,
+    period: Optional[float] = None,
+) -> str:
+    parts = [f"provider={provider}"]
+    if session_id:
+        parts.append(f"session={session_id}")
+    if hwnd is not None:
+        parts.append(f"hwnd={hwnd}")
+    if window:
+        parts.append(f"window={window!r}")
+    if period is not None:
+        parts.append(f"period={period:g}s")
+    return ", ".join(parts)
+
+
 def maybe_send_initial_nudge(
     observer: Callable[[], str],
     injector: Callable[[str], None],
@@ -1808,27 +1854,38 @@ def maybe_send_initial_nudge(
     menu_detector: Optional[Callable[[str], Optional[MenuDecision]]] = default_menu_detector,
     sleep_fn: Callable[[float], None] = time.sleep,
     menu_type_gap: float = 0.5,
+    status_fn: Optional[Callable[[str], None]] = None,
 ) -> bool:
+    def status(message: str) -> None:
+        if status_fn is not None:
+            status_fn(message)
+
     snapshot = observer()
     if classify_terminal_state(snapshot, menu_detector, provider) != "codex":
+        status("Initial nudge skipped: target is not ready")
         return False
     prompt_text = active_prompt_text(snapshot)
     if prompt_text and _is_loop_owned_prompt_text(prompt_text, nudge):
+        status(f"Type {nudge!r} by submitting queued prompt")
         if press_keys is not None:
             press_keys("{ENTER}")
         else:
             injector("{ENTER}")
         return True
     if prompt_text and prompt_clear_keys and press_keys is not None:
+        status("Clear stale prompt text")
         press_keys(prompt_clear_keys)
     if plan_mode_enter_keys and press_keys is not None:
+        status("Switch mode before continuing")
         press_keys(plan_mode_enter_keys)
         if menu_type_gap:
             sleep_fn(menu_type_gap)
     if plan_mode_prefix:
+        status(f"Type plan command: {plan_mode_prefix!r}")
         injector(plan_mode_prefix)
         if menu_type_gap:
             sleep_fn(menu_type_gap)
+    status(f"Type {nudge!r}")
     injector(nudge)
     return True
 
@@ -1860,6 +1917,16 @@ def run_cli(argv: Sequence[str]) -> int:
     if str(args.provider).casefold() == "claude" and not args.no_plan_mode_switch:
         plan_prefix = ""
     menu_detector = None if args.no_menu_detect else default_menu_detector
+    emit_loop_status(
+        "Managing "
+        + describe_loop_target(
+            provider=args.provider,
+            session_id=args.session_id,
+            hwnd=args.hwnd,
+            window=args.window,
+            period=period,
+        )
+    )
     if args.initial_nudge:
         maybe_send_initial_nudge(
             observer,
@@ -1871,6 +1938,7 @@ def run_cli(argv: Sequence[str]) -> int:
             prompt_clear_keys=args.prompt_clear_keys,
             provider=args.provider,
             menu_detector=menu_detector,
+            status_fn=emit_loop_status,
         )
     loop = IdleWatchLoop(
         observer=observer,
@@ -1888,6 +1956,7 @@ def run_cli(argv: Sequence[str]) -> int:
         rate_limit_retry_margin=args.rate_limit_retry_margin,
         rate_limit_fallback_period=args.rate_limit_fallback_period,
         provider=args.provider,
+        status_fn=emit_loop_status,
     )
     loop.run(max_ticks=args.max_ticks, max_seconds=args.max_seconds)
     return 0

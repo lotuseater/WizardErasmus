@@ -37,7 +37,9 @@ from ai_wrappers.idle_watch_loop import (
     DEFAULT_RATE_LIMIT_FALLBACK_PERIOD,
     IdleWatchLoop,
     classify_terminal_state,
+    describe_loop_target,
     default_menu_detector,
+    emit_loop_status,
     maybe_send_initial_nudge,
     resolve_period,
     run_cli as _run_loop_cli,
@@ -293,6 +295,15 @@ def attach(
             elif item == "--rate-limit-fallback-period" and index + 1 < len(extra):
                 rate_limit_fallback_period = float(extra[index + 1])
         period = resolve_period(period)
+        emit_loop_status(
+            "Managing attached "
+            + describe_loop_target(
+                provider=target_provider,
+                session_id=loop_session_id,
+                hwnd=target_hwnd,
+                period=period,
+            )
+        )
         maybe_send_initial_nudge(
             observer,
             injector,
@@ -303,6 +314,7 @@ def attach(
             provider=target_provider,
             menu_detector=default_menu_detector,
             sleep_fn=time.sleep,
+            status_fn=emit_loop_status,
         )
         loop = IdleWatchLoop(
             observer=observer,
@@ -319,6 +331,7 @@ def attach(
             rate_limit_fallback_period=rate_limit_fallback_period,
             provider=target_provider,
             sleep_fn=time.sleep,
+            status_fn=emit_loop_status,
         )
         try:
             return_code = 0

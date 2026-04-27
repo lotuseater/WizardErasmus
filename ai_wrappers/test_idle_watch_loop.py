@@ -205,6 +205,7 @@ def _make_loop(
     provider: str = "codex",
     press_keys=None,
     rate_limit_retry_margin: float = 30.0,
+    status_fn=None,
 ):
     clock = FakeClock()
     injections: list[tuple[float, str]] = []
@@ -229,6 +230,7 @@ def _make_loop(
         provider=provider,
         clock=clock.monotonic,
         sleep_fn=clock.sleep,
+        status_fn=status_fn,
     )
     return loop, clock, injections
 
@@ -982,12 +984,14 @@ def test_claude_rate_limit_sleeps_until_reset_then_retries():
 
 
 def test_codex_rate_limit_sleeps_until_reset_then_retries():
+    statuses: list[str] = []
     loop, clock, injections = _make_loop(
         snapshots=["You've hit your weekly limit"] * 10,
         period=300.0,
         menu_detector=default_menu_detector,
         provider="codex",
         rate_limit_retry_margin=0.0,
+        status_fn=statuses.append,
     )
 
     loop.run(max_ticks=1)
@@ -995,6 +999,7 @@ def test_codex_rate_limit_sleeps_until_reset_then_retries():
     assert clock.sleep_calls == [15.0, 1800.0]
     assert [text for _, text in injections] == [DEFAULT_NUDGE]
     assert loop.last_event == "rate_limit_wait"
+    assert statuses == ["Rate limit visible; sleep 1800s before retry", "Type 'go on'"]
 
 
 def test_codex_usage_panel_only_waits_when_limit_is_exhausted():
