@@ -2712,49 +2712,6 @@ void AppWindow::dispatchInitialErasmusPlanIfReady(bool force) {
 
 // maybeRunOversight, applySupervisorDirectives вЂ” moved to TeamWorkflowController (Step 5f).
 
-bool AppWindow::applyPeerLeaderNote(const std::string& leader_id, const std::string& response) {
-    std::optional<std::string> note = parsePeerLeaderNote(response);
-    if (!note || note->empty()) {
-        return false;
-    }
-
-    std::string target_id = peerLeaderId(leader_id);
-    if (target_id.empty()) {
-        return false;
-    }
-
-    std::string normalized_note = normalizeSupervisorInstruction(*note);
-    size_t transcript_size = buildAgentTranscript(target_id).size();
-    size_t last_size = 0;
-    if (auto it = wf_->leader_transcript_size_at_note.find(leader_id); it != wf_->leader_transcript_size_at_note.end()) {
-        last_size = it->second;
-    }
-
-    bool made_meaningful_progress =
-        transcript_size >= last_size + kMeaningfulSupervisorProgressBytes;
-    bool note_changed = wf_->leader_last_peer_note[leader_id] != normalized_note;
-    if (!made_meaningful_progress && !note_changed) {
-        return false;
-    }
-
-    std::string peer_prompt =
-        "Peer supervision note from " + promptIdentityForAgent(leader_id) + " inside Wizard Team App.\n\n"
-        "Do not stop your current work. Adjust your next step to account for this note if it is valid:\n" +
-        *note + "\n\n"
-        "Current phase: " + currentPhaseLabel() + "\n"
-        "Original task:\n" + wf_->current_task_utf8 +
-        "\n\nAcknowledge the note briefly, then continue the work appropriate for your current phase.";
-
-    ctrl_.routePromptToAgent(target_id, peer_prompt, false,
-        "leader-note-" + leader_id + "-to-" + target_id);
-    wf_->leader_transcript_size_at_note[leader_id] = transcript_size;
-    wf_->leader_last_peer_note[leader_id] = normalized_note;
-    addChatLine(L"System",
-        displayNameForAgentId(leader_id) + L" sent a supervision note to " + displayNameForAgentId(target_id) + L".",
-        kDimText);
-    return true;
-}
-
 void AppWindow::markTerminalSelectionManual() {
     restored_terminal_selection_lock_.clear();
     terminal_selection_source_ = TerminalSelectionSource::Manual;
@@ -3065,40 +3022,6 @@ void AppWindow::queueTerminalSelectionRefresh(bool include_runtime_resize) {
 
 void AppWindow::markSummaryDirty() {
     summary_dirty_ = true;
-}
-
-void AppWindow::applyDeferredRestoreRepair() {
-    if (!session_restore_service_ || !runtime_host_) {
-        return;
-    }
-
-    const auto restore_repair = session_restore_service_->repairRestoredRuntimeState({
-        .wf = *wf_,
-        .host = *runtime_host_,
-        .resolve_agent_id_for_session = [this](std::string_view process_id) {
-            return resolveAgentIdForProcess(std::string(process_id));
-        },
-        .leader_baseline_status = [this](const std::string& agent_id) {
-            return leaderBaselineStatus(agent_id);
-        },
-    });
-    if (!restore_repair.recovered_erasmus_plan.empty()) {
-        addChatLine(
-            L"Erasmus",
-            toWide(restore_repair.recovered_erasmus_plan),
-            kErasmusColor,
-            true);
-        addChatLine(
-            L"System",
-            L"Recovered Erasmus plan from process output (" +
-                std::to_wstring(restore_repair.recovered_erasmus_plan.size()) + L" chars).",
-            kDimText);
-    }
-    if (restore_repair.normalized_stale_sessions > 0) {
-        appendRunLogEvent(
-            "restore_normalized_stale_sessions",
-            std::to_string(restore_repair.normalized_stale_sessions));
-    }
 }
 
 void AppWindow::shutdownAutomation() {
@@ -3634,11 +3557,4 @@ void AppWindow::requestEranaCommentary(const std::string& stage_tag,
                                        const std::string& content,
                                        const std::string& extra_context) {
     maybeRequestEranaCommentary(stage_tag, subject_label, content, extra_context);
-}
-
-int AppWindow::applySupervisorDirectivesFromResponse(
-    const std::string& supervisor_id,
-    const std::string& response,
-    std::vector<std::string>* targets) {
-    return ctrl_.applySupervisorDirectives(supervisor_id, response, targets);
 }
