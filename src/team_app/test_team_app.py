@@ -2650,15 +2650,16 @@ class TestSimpleHiPromptDoesNotCrash(TimeoutTestCase):
 
 
 @unittest.skip(
-    "Multi-worker file-write smoke against the fake backend stalls because "
-    "after trust approval, the original 'paused before custom-legacy could "
-    "start' agent never re-attempts startup. Trust IPC + resume "
-    "forwarding (commit fix(team_app) post-trust resume) wires "
-    "trust->resume_pending_agents but pending_resumes stays 0 because the "
-    "blocked-by-trust path never registered the agent in pending_agent_resumes "
-    "in the first place. Needs: when custom-legacy startup is rejected for "
-    "trust reasons, queue the retry in pending_agent_resumes so trust "
-    "approval can drain it. Real-backend coverage in test_real_tasks.py.")
+    "Multi-worker file-write smoke against the fake backend now drives "
+    "Erasmus into 'paused turn is queued for resume' (so the layer-5 fix "
+    "in console_shell.cpp::ensureProjectTrust does drain the queue "
+    "correctly), but a layer-6 issue surfaces: after a transient console "
+    "disconnect/reconnect cycle the snapshot reverts to "
+    "trust_status='prompt_required' even after a successful approval, so "
+    "the resume drain finds an empty queue. Fix point: the trust state "
+    "needs to survive console runtime reconnects (likely "
+    "session_restore_service or whatever rebuilds wf_ on reconnect). "
+    "Real-backend coverage in test_real_tasks.py.")
 class TestMultiWorkerFileWriteWorkflow(TimeoutTestCase):
     """Memo §17 acceptance: a real multi-worker file-write task must drive
     the full plan -> review -> execution -> synthesis -> validation chain

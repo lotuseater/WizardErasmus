@@ -3079,6 +3079,13 @@ bool ConsoleShell::ensureProjectTrust(const std::string& cwd) {
         headless_prompts_ || automation_trust_decision_.has_value(),
         automation_trust_decision_,
         wf_->target_project_path);
+    // Trust just transitioned to "trusted" — drain any agent that was
+    // previously paused by the trust gate. Use the manual-resume path
+    // (automatic_only=false) so trust-blocked entries (which carry
+    // automatic_retry=false) actually fire instead of being filtered out.
+    if (outcome.ok && !wf_->pending_agent_resumes.empty()) {
+        requestResumePendingAgentPrompts("Trust", false);
+    }
     return outcome.ok;
 }
 
