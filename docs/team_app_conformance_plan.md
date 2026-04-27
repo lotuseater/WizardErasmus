@@ -40,9 +40,11 @@ The fake-backend MWFW smoke walks through these failure layers in order:
 2. ✓ Post-trust startup-profile push used to time out at 5s → fixed in `4c8768c`.
 3. ✓ Stale-watchdog used to flip `console_runtime_connected=false` during the sync → fixed in `d469841`.
 4. ✓ GUI→child resume-on-trust IPC used to be missing → wired in `849fdef`.
-5. ⏳ **The blocked-by-trust agent is never registered in `pending_agent_resumes` on the child.** When custom-legacy startup is rejected for trust reasons (chat: "Erasmus paused before custom-legacy could start. custom-legacy startup is blocked until project trust is approved."), the retry isn't queued anywhere, so trust approval has nothing to drain. Fix point: somewhere in the custom-legacy startup-fail path (likely `agent_process.cpp` or `app_window_session.cpp::ensureAgentSession`) — when the failure reason is trust, push the retry into `pending_agent_resumes` so a later `resume_pending_agents` actually re-attempts startup.
+5. ✓ **Trust-blocked entries were filtered out of `automatic_only` resume drains.** Fixed in `f9fe785`: `ConsoleShell::ensureProjectTrust` now calls `requestResumePendingAgentPrompts("Trust", false)` on a successful trust outcome so manual-only entries (`automatic_retry=false`, the trust-blocked default) actually fire. Erasmus visibly transitions to `paused turn is queued for resume` post-fix.
 
-Once layer 5 lands, MWFW's `@unittest.skip` can be removed and the full plan→review→execution chain should drive to completion.
+6. ⏳ **Trust state flickers across console disconnect/reconnect.** After a successful approval the snapshot reverts to `trust_status='prompt_required'` once the console runtime momentarily disconnects and reconnects, so the resume drain triggered by a later trust-approval cycle finds an empty queue (or the queue gets repopulated and never drained again). Fix point: the trust persistence path — `session_restore_service` or whatever rebuilds `wf_->trust_status` on console reconnect should preserve the prior approval rather than reverting to `prompt_required`.
+
+Once layer 6 lands, MWFW's `@unittest.skip` can be removed and the full plan→review→execution chain should drive to completion.
 
 ---
 
