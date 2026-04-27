@@ -7,22 +7,37 @@
 #include "console_shell_internal.h"
 #include "app_window.h"                   // toUtf8
 #include "app_window_instance_automation_internal.h"
-#include "automation_controller.h"        // utf8PathString
 #include "launch_profile_utils.h"         // serializeLaunchProfile
 #include "managed_terminal_semantics.h"
 #include "platform_utils.h"
 #include "team_app_core_terminal.h"       // buildManagedTerminalByAgentPayload
 #include "team_types.h"
 #include "team_types_helpers.h"           // trimCopy, normalizeWhitespace, sanitizeUtf8, ...
+#include "team_workflow_controller.h"     // ctrl_.buildApprovalState
 
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
 
 using namespace team_app_internal;
+
+namespace team_app {
+
+namespace {
+
+// Local copy of the same anonymous-namespace helper still defined in
+// console_shell.cpp; each translation unit holds its own internal-linkage
+// copy. Promote to console_shell_internal if it grows additional users.
+std::string utf8PathString(const std::filesystem::path& path) {
+    const std::u8string value = path.u8string();
+    return std::string(value.begin(), value.end());
+}
+
+} // namespace
 
 std::string ConsoleShell::buildSnapshotJson() {
     if (!host_) {
@@ -351,3 +366,5 @@ std::string ConsoleShell::buildLightweightSnapshotJson() {
     };
     return snapshot.dump();
 }
+
+} // namespace team_app

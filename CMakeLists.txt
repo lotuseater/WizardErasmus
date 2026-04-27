@@ -154,6 +154,8 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         # remain direct sources because they are not used by wizard_team_app (GUI).
         target_sources(wizard_tests PRIVATE
             src/team_app/console_shell.cpp
+            src/team_app/console_shell_internal.cpp
+            src/team_app/console_shell_snapshots.cpp
             src/team_app/validation_helpers.cpp
             tests/unit/team_app_automation_controller_test.cpp
             tests/unit/console_shell_test.cpp
@@ -190,6 +192,8 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         target_sources(wizard_tests PRIVATE
             src/team_app/agent_process.cpp
             src/team_app/agent_process_command_lines.cpp
+            src/team_app/agent_process_internal.cpp
+            src/team_app/agent_process_stream_json.cpp
             tests/unit/team_app_agent_process_test.cpp
             tests/unit/team_app_win_cmdline_test.cpp
         )

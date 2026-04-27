@@ -19,7 +19,7 @@ std::size_t visiblePrimaryWorkerCountFromTree(const nlohmann::json& tree_agents)
         }
         std::size_t count = 0;
         for (const auto& child : *children_it) {
-            if (child.is_object() && isPrimaryWorkerId(child.value("id", std::string{}))) {
+            if (child.is_object() && team_app::isPrimaryWorkerId(child.value("id", std::string{}))) {
                 ++count;
             }
         }
@@ -36,10 +36,10 @@ std::size_t visibleCompletedWorkerCountFromStatuses(const nlohmann::json& status
     }
     std::size_t count = 0;
     for (auto it = statuses.begin(); it != statuses.end(); ++it) {
-        if (!isPrimaryWorkerId(it.key()) || !it.value().is_string()) {
+        if (!team_app::isPrimaryWorkerId(it.key()) || !it.value().is_string()) {
             continue;
         }
-        const std::string status = trimCopy(it.value().get<std::string>());
+        const std::string status = team_app::trimCopy(it.value().get<std::string>());
         if (status == "done" || status == "complete") {
             ++count;
         }
@@ -49,7 +49,7 @@ std::size_t visibleCompletedWorkerCountFromStatuses(const nlohmann::json& status
 
 std::string providerNameForAgent(const std::string& agent_id, const LaunchProfile& profile) {
     (void)agent_id;
-    return launchPresetNamePortable(profile.preset);
+    return team_app::launchPresetNamePortable(profile.preset);
 }
 
 } // namespace team_app_internal
