@@ -14,6 +14,8 @@ from typing import Any, Iterable, Sequence
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 CODEX_READY_STATES = {"codex_ready", "plan_mode", "permissions_prompt", "trust_prompt"}
 CLAUDE_READY_STATES = {"claude_ready", "approval_prompt", "trust_prompt"}
 
@@ -521,6 +523,14 @@ def _process_index() -> dict[int, dict[str, Any]]:
     return rows
 
 
+def _discover_native_powershell() -> list[dict[str, Any]]:
+    try:
+        from ai_wrappers import pwsh_control
+    except Exception:
+        return []
+    return pwsh_control.discover_sessions()
+
+
 def terminal_inventory(*, include_text: bool = False) -> dict[str, Any]:
     """Fast terminal overview for agents.
 
@@ -533,13 +543,21 @@ def terminal_inventory(*, include_text: bool = False) -> dict[str, Any]:
     # session_handoff intentionally does not import ai_wrappers.managed_terminal
     # at module import time; use the existing discovery parser for stable JSON.
     managed_rows = _discover_managed()
+    native_powershell = _discover_native_powershell()
     stale_managed_count = 0
     live_windows: list[dict[str, Any]] = []
     relevant_pids: set[int] = set()
+    native_by_pid: dict[int, dict[str, Any]] = {}
+    for native in native_powershell:
+        try:
+            native_by_pid[int(native.get("pid"))] = native
+        except (TypeError, ValueError):
+            continue
     for row in windows:
         managed = row.get("managed_session") or {}
         pid = managed.get("process_pid")
         proc = process_index.get(int(pid)) if pid else None
+        native = native_by_pid.get(int(pid)) if pid else None
         if pid:
             relevant_pids.add(int(pid))
         live_windows.append(
@@ -552,6 +570,9 @@ def terminal_inventory(*, include_text: bool = False) -> dict[str, Any]:
                 "cwd": managed.get("cwd") or "",
                 "process_pid": pid,
                 "process_live": bool(proc),
+                "native_control": bool(native),
+                "native_pipe": native.get("pipe") if native else "",
+                "native_protocol": native.get("protocol") if native else None,
                 "state": managed.get("state") or "",
                 "updated_at": managed.get("updated_at") or "",
                 "text_preview": row.get("text_preview", "") if include_text else "",
@@ -599,6 +620,28 @@ def terminal_inventory(*, include_text: bool = False) -> dict[str, Any]:
             }
         )
     sessions.sort(key=lambda item: _float_or_zero(item.get("updated_at")), reverse=True)
+    native_sessions: list[dict[str, Any]] = []
+    for native in native_powershell:
+        try:
+            pid = int(native.get("pid"))
+        except (TypeError, ValueError):
+            pid = 0
+        if pid:
+            relevant_pids.add(pid)
+        native_sessions.append(
+            {
+                "provider": "powershell",
+                "process_pid": pid or None,
+                "pipe": native.get("pipe") or "",
+                "protocol": native.get("protocol"),
+                "cwd": native.get("cwd") or "",
+                "executable": native.get("executable") or "",
+                "updated_at": native.get("updated_at") or "",
+                "started_at": native.get("startedAt") or "",
+                "process_live": bool(process_index.get(pid)) if pid else False,
+                "session_path": native.get("session_path") or "",
+            }
+        )
     terminal_processes = [
         {
             "process_pid": pid,
@@ -615,9 +658,10 @@ def terminal_inventory(*, include_text: bool = False) -> dict[str, Any]:
         "elapsed_ms": int((time.time() - started) * 1000),
         "windows": live_windows,
         "managed_sessions": sessions,
+        "native_powershell_sessions": native_sessions,
         "stale_managed_count": stale_managed_count,
         "processes": terminal_processes,
-        "note": "Fast inventory avoids OCR/console reads unless include_text is requested.",
+        "note": "Fast inventory avoids OCR/console reads unless include_text is requested; native PowerShell pipes are listed when available.",
     }
 
 
@@ -684,6 +728,37 @@ def guarded_close_tab(
     else:
         payload["status"] = "ok"
     return payload
+
+
+def powershell_control(
+    *,
+    pipe: str | None = None,
+    pid: int | None = None,
+    op: str = "status",
+    text: str = "",
+    max_lines: int = 120,
+) -> dict[str, Any]:
+    try:
+        from ai_wrappers import pwsh_control
+    except Exception as exc:
+        return {"status": "error", "error": "import_failed", "message": str(exc)}
+    if not pipe and pid:
+        for session in pwsh_control.discover_sessions():
+            try:
+                if int(session.get("pid")) == int(pid):
+                    pipe = str(session.get("pipe") or "")
+                    break
+            except (TypeError, ValueError):
+                continue
+    if not pipe:
+        return {"status": "error", "error": "missing_pipe", "message": "pass --pipe or --pid for a native PowerShell session"}
+    if op == "status":
+        return pwsh_control.status(pipe)
+    if op == "read":
+        return pwsh_control.read(pipe, max_lines=max_lines)
+    if op == "write":
+        return pwsh_control.write(pipe, text, submit=True)
+    return {"status": "error", "error": "unknown_op", "op": op}
 
 
 def _discover_windows() -> list[SessionCandidate]:
@@ -1136,9 +1211,9 @@ def _excluded_current_session(args: argparse.Namespace) -> set[str]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Find, resume, loop, monitor, and close Codex/Claude terminal sessions.")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("discover", "inspect", "resume", "resume-loop", "attach-loop", "close-original", "monitor", "handoff", "snapshot", "inventory", "close-tab"):
+    for name in ("discover", "inspect", "resume", "resume-loop", "attach-loop", "close-original", "monitor", "handoff", "snapshot", "inventory", "close-tab", "pwsh-control"):
         p = sub.add_parser(name)
-        if name not in {"snapshot", "inventory"}:
+        if name not in {"snapshot", "inventory", "pwsh-control"}:
             _add_selectors(p)
         p.add_argument("--json", action="store_true")
         if name in {"snapshot", "inventory"}:
@@ -1165,6 +1240,12 @@ def build_parser() -> argparse.ArgumentParser:
         if name in {"monitor", "handoff"}:
             p.add_argument("--monitor-seconds", type=float, default=0.0)
             p.add_argument("--monitor-interval", type=float, default=60.0)
+        if name == "pwsh-control":
+            p.add_argument("--pipe", default="")
+            p.add_argument("--pid", type=int)
+            p.add_argument("--op", choices=("status", "read", "write"), default="status")
+            p.add_argument("--text", default="")
+            p.add_argument("--max-lines", type=int, default=120)
     return parser
 
 
@@ -1188,6 +1269,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         _print(payload, json_mode=args.json)
         return 0 if payload.get("status") in {"ok", "dry_run"} else 2
+    if args.command == "pwsh-control":
+        payload = powershell_control(
+            pipe=args.pipe or None,
+            pid=args.pid,
+            op=args.op,
+            text=args.text,
+            max_lines=args.max_lines,
+        )
+        _print(payload, json_mode=args.json)
+        return 0 if payload.get("status") == "ok" else 2
     if args.command == "discover":
         candidates = score_candidates(
             discover_for_selectors(args),

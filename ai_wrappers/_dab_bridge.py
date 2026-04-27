@@ -205,6 +205,13 @@ def _inject_text_with_fallback(
     allow_window_message_fallback: bool = True,
 ) -> str:
     for pid in _candidate_console_pids(console_pid):
+        pipe = _native_pwsh_pipe_for_pid(pid)
+        if not pipe:
+            continue
+        result = _native_pwsh_write(pipe, text, submit=True)
+        if _console_write_ok(result):
+            return "native_pwsh_success"
+    for pid in _candidate_console_pids(console_pid):
         text_result = dab_console_text(pid, text)
         if not _console_write_ok(text_result):
             continue
@@ -283,6 +290,13 @@ def _console_write_ok(result: Dict) -> bool:
 
 def _console_read_text(console_pid: int | None) -> tuple[str, int] | None:
     for pid in _candidate_console_pids(console_pid):
+        pipe = _native_pwsh_pipe_for_pid(pid)
+        if pipe:
+            result = _native_pwsh_read(pipe)
+            if result.get("status") == "ok":
+                text = str(result.get("text") or "").strip()
+                if text:
+                    return text, pid
         result = dab_console_read(pid)
         if result.get("status") != "ok":
             continue
@@ -354,6 +368,38 @@ def _candidate_console_pids(root_pid: int | None) -> list[int]:
             ):
                 candidates.append(child_pid)
     return candidates
+
+
+def _native_pwsh_pipe_for_pid(pid: int | None) -> str:
+    if not pid:
+        return ""
+    try:
+        from ai_wrappers import pwsh_control
+    except Exception:
+        return ""
+    for session in pwsh_control.discover_sessions():
+        try:
+            if int(session.get("pid")) == int(pid):
+                return str(session.get("pipe") or "")
+        except (TypeError, ValueError):
+            continue
+    return ""
+
+
+def _native_pwsh_write(pipe: str, text: str, *, submit: bool) -> Dict:
+    try:
+        from ai_wrappers import pwsh_control
+    except Exception as exc:
+        return {"status": "error", "error": "import_failed", "message": str(exc)}
+    return pwsh_control.write(pipe, text, submit=submit, timeout_ms=3000)
+
+
+def _native_pwsh_read(pipe: str) -> Dict:
+    try:
+        from ai_wrappers import pwsh_control
+    except Exception as exc:
+        return {"status": "error", "error": "import_failed", "message": str(exc)}
+    return pwsh_control.read(pipe, max_lines=120, timeout_ms=3000)
 
 
 def build_dab_injector(

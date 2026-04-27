@@ -511,6 +511,53 @@ def test_terminal_inventory_joins_windows_managed_and_processes(monkeypatch, tmp
     assert payload["managed_sessions"][0]["process_live"] is True
 
 
+def test_terminal_inventory_includes_native_powershell_sessions(monkeypatch, tmp_path):
+    native_root = tmp_path / "pwsh-sessions"
+    native_root.mkdir()
+    (native_root / "456.json").write_text(
+        json.dumps(
+            {
+                "provider": "powershell",
+                "pid": 456,
+                "pipe": "wizard-pwsh-456",
+                "protocol": 1,
+                "cwd": r"C:\Repo",
+                "executable": r"C:\PowerShell\pwsh.exe",
+                "startedAt": "2026-04-27T01:00:00Z",
+                "updatedAt": "2026-04-27T01:01:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("WIZARD_PWSH_SESSION_ROOT", str(native_root))
+
+    def fake_run(cmd, timeout=10):
+        text = " ".join(str(part) for part in cmd)
+        if "dab.py" in text:
+            return {
+                "status": "ok",
+                "windows": [{"hwnd": 123, "title": "Wizard PowerShell", "rect": {"left": 1}}],
+            }
+        return [
+            {
+                "ProcessId": 456,
+                "ParentProcessId": 1,
+                "Name": "pwsh.exe",
+                "CommandLine": r"C:\PowerShell\pwsh.exe",
+                "CreationDate": "now",
+            }
+        ]
+
+    monkeypatch.setattr(session_handoff, "_run_json_command", fake_run)
+
+    payload = session_handoff.terminal_inventory()
+
+    assert payload["status"] == "ok"
+    assert payload["native_powershell_sessions"][0]["pipe"] == "wizard-pwsh-456"
+    assert payload["native_powershell_sessions"][0]["process_live"] is True
+    assert payload["processes"][0]["process_pid"] == 456
+
+
 def test_cli_resume_loop_dry_run_selects_first(tmp_path, monkeypatch, capsys):
     codex_home = tmp_path / ".codex"
     _write_codex_session(codex_home, session_id="aaa", cwd=r"C:\Repo", user="Task A")
