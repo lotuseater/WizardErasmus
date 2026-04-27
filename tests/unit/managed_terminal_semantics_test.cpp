@@ -209,5 +209,47 @@ TEST(ManagedTerminalSemanticsTest, PromptLinesAndUiHintIncludeLastActionSummary)
               std::string::npos);
 }
 
+TEST(ManagedTerminalSemanticsTest, ChooseClaudeStuckNudgeFallsBackForNonClaudeProvider) {
+    WorkflowDelegate::ManagedTerminalSnapshot snapshot;
+    EXPECT_EQ(chooseClaudeStuckNudge(snapshot), "go on");
+
+    snapshot.present = true;
+    snapshot.provider = "codex";
+    snapshot.semantic_state = "plan_mode";
+    EXPECT_EQ(chooseClaudeStuckNudge(snapshot), "go on");
+
+    snapshot.provider = "";
+    EXPECT_EQ(chooseClaudeStuckNudge(snapshot), "go on");
+}
+
+TEST(ManagedTerminalSemanticsTest, ChooseClaudeStuckNudgePicksPlanModeAcceptForClaude) {
+    WorkflowDelegate::ManagedTerminalSnapshot snapshot;
+    snapshot.present = true;
+    snapshot.provider = "claude";
+    snapshot.semantic_state = "plan_mode";
+    EXPECT_EQ(chooseClaudeStuckNudge(snapshot),
+              "Yes, implement the plan as proposed.");
+}
+
+TEST(ManagedTerminalSemanticsTest, ChooseClaudeStuckNudgeUsesGenericOverrideForQuestion) {
+    WorkflowDelegate::ManagedTerminalSnapshot snapshot;
+    snapshot.present = true;
+    snapshot.provider = "claude";
+    snapshot.semantic_state = "generic_question";
+    EXPECT_EQ(chooseClaudeStuckNudge(snapshot),
+              "think on your own what is best in longer perspective and proceed");
+}
+
+TEST(ManagedTerminalSemanticsTest, ChooseClaudeStuckNudgeFallsBackOnUnknownClaudeState) {
+    WorkflowDelegate::ManagedTerminalSnapshot snapshot;
+    snapshot.present = true;
+    snapshot.provider = "claude";
+    snapshot.semantic_state = "running";
+    EXPECT_EQ(chooseClaudeStuckNudge(snapshot), "go on");
+
+    snapshot.semantic_state = "";
+    EXPECT_EQ(chooseClaudeStuckNudge(snapshot), "go on");
+}
+
 }  // namespace
 }  // namespace team_app
