@@ -12,12 +12,14 @@ production default is 300 s. There is no escalation ladder.
 from __future__ import annotations
 
 import base64
+import re
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
+import ai_wrappers.idle_watch_loop as iwl
 from ai_wrappers import managed_terminal
 from ai_wrappers.idle_watch_loop import (
     DEFAULT_MENU_TIMEOUT,
@@ -181,8 +183,13 @@ class FakeClock:
 
 
 def _decoded_encoded_command(cmd: list[str]) -> str:
-    index = cmd.index("-EncodedCommand")
-    return base64.b64decode(cmd[index + 1]).decode("utf-16le")
+    if "-EncodedCommand" in cmd:
+        index = cmd.index("-EncodedCommand")
+        return base64.b64decode(cmd[index + 1]).decode("utf-16le")
+    text = " ".join(cmd)
+    match = re.search(r"-EncodedCommand\s+([A-Za-z0-9+/=]+)", text)
+    assert match, f"no encoded command in {cmd!r}"
+    return base64.b64decode(match.group(1)).decode("utf-16le")
 
 
 def _sequence_observer(values):
@@ -267,6 +274,65 @@ def test_every_tick_sleeps_the_same_period():
     loop.run(max_ticks=5)
     assert clock.sleep_calls == [2.0, 2.0, 2.0, 2.0, 2.0]
 
+
+def test_run_prevents_windows_idle_sleep_until_exit(monkeypatch):
+    calls: list[int] = []
+    statuses: list[str] = []
+
+    class FakeKernel32:
+        @staticmethod
+        def SetThreadExecutionState(flags):
+            calls.append(flags)
+            return 1
+
+    class FakeWindll:
+        kernel32 = FakeKernel32()
+
+    monkeypatch.setattr(iwl.os, "name", "nt")
+    monkeypatch.setattr(iwl.ctypes, "windll", FakeWindll(), raising=False)
+    loop, _, _ = _make_loop(
+        snapshots=["SILENT"] * 20,
+        period=2.0,
+        status_fn=statuses.append,
+    )
+
+    assert loop.run(max_ticks=1) == 1
+    assert calls == [
+        iwl.ES_CONTINUOUS | iwl.ES_SYSTEM_REQUIRED,
+        iwl.ES_CONTINUOUS,
+    ]
+    assert statuses == ["Prevent system sleep while loop is running", "Type 'go on'"]
+
+
+def test_run_reports_sleep_guard_every_ten_minutes(monkeypatch):
+    calls: list[int] = []
+    statuses: list[str] = []
+
+    class FakeKernel32:
+        @staticmethod
+        def SetThreadExecutionState(flags):
+            calls.append(flags)
+            return 1
+
+    class FakeWindll:
+        kernel32 = FakeKernel32()
+
+    monkeypatch.setattr(iwl.os, "name", "nt")
+    monkeypatch.setattr(iwl.ctypes, "windll", FakeWindll(), raising=False)
+    loop, clock, _ = _make_loop(
+        snapshots=["SILENT"] * 20,
+        period=300.0,
+        status_fn=statuses.append,
+    )
+
+    assert loop.run(max_ticks=3) == 3
+    assert calls == [
+        iwl.ES_CONTINUOUS | iwl.ES_SYSTEM_REQUIRED,
+        iwl.ES_CONTINUOUS | iwl.ES_SYSTEM_REQUIRED,
+        iwl.ES_CONTINUOUS,
+    ]
+    assert clock.sleep_calls == [300.0, 300.0, 300.0]
+    assert statuses.count("Prevent system sleep while loop is running") == 2
 
 def test_silent_session_injects_every_tick():
     loop, _, injections = _make_loop(snapshots=["SILENT"] * 20, period=2.0)
@@ -1005,7 +1071,11 @@ def test_codex_rate_limit_sleeps_until_reset_then_retries():
     assert clock.sleep_calls == [15.0, 1800.0]
     assert [text for _, text in injections] == [DEFAULT_NUDGE]
     assert loop.last_event == "rate_limit_wait"
-    assert statuses == ["Rate limit visible; sleep 1800s before retry", "Type 'go on'"]
+    assert statuses == [
+        "Prevent system sleep while loop is running",
+        "Rate limit visible; sleep 1800s before retry",
+        "Type 'go on'",
+    ]
 
 
 def test_codex_usage_panel_only_waits_when_limit_is_exhausted():
@@ -1349,15 +1419,18 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
 
     assert rc == 0
     if launched["cmd"][0].lower().endswith("conhost.exe"):
-        assert launched["cmd"][1:3] == [r"C:\Tools\pwsh.exe", "-NoLogo"]
+        assert launched["cmd"][1:4] == ["cmd.exe", "/d", "/c"]
+        assert "set WIZARD_PWSH_CONTROL=1&&" in launched["cmd"][4]
+        assert r"C:\Tools\pwsh.exe" in launched["cmd"][4]
         assert "-NoExit" not in launched["cmd"]
     else:
-        assert launched["cmd"][:2] == [r"C:\Tools\pwsh.exe", "-NoLogo"]
+        assert launched["cmd"][:3] == [r"C:\Tools\pwsh.exe", "-NoLogo", "-EncodedCommand"]
         assert "-NoExit" not in launched["cmd"]
-    assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume', 'sess-explicit')" in launched["cmd"][-1]
-    assert DEFAULT_LAUNCH_TITLE_PREFIX in launched["cmd"][-1]
-    assert "$env:WIZARD_MANAGED_TERMINAL_SESSION_ID = 'sess-1'" in launched["cmd"][-1]
-    assert launched["cmd"][-1].endswith("; exit 0")
+    script = _decoded_encoded_command(launched["cmd"])
+    assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume', 'sess-explicit')" in script
+    assert DEFAULT_LAUNCH_TITLE_PREFIX in script
+    assert "$env:WIZARD_MANAGED_TERMINAL_SESSION_ID = 'sess-1'" in script
+    assert script.endswith("; exit 0")
     assert launched["env"]["WIZARD_LOOP_TEST"] == "1"
     assert launched["env"]["WIZARD_PWSH_CONTROL"] == "1"
     assert isinstance(launched["creationflags"], int)
@@ -1687,8 +1760,9 @@ def test_run_wrapper_loop_leaves_bare_resume_picker_even_with_active_session(mon
     rc = run_wrapper_loop([], child_args=["resume"], popen_factory=FakePopen, sleep_fn=lambda _s: None, clock=lambda: 0.0)
 
     assert rc == 0
-    assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume')" in launched["cmd"][-1]
-    assert "sess-current" not in launched["cmd"][-1]
+    script = _decoded_encoded_command(launched["cmd"])
+    assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume')" in script
+    assert "sess-current" not in script
     assert run_cli_calls["args"][-4:] == ["--hwnd", "777", "--session-id", "sess-1"]
 
 
@@ -1722,8 +1796,9 @@ def test_run_wrapper_loop_leaves_bare_resume_picker_when_no_active_session(monke
     rc = run_wrapper_loop([], child_args=["resume"], popen_factory=FakePopen, sleep_fn=lambda _s: None, clock=lambda: 0.0)
 
     assert rc == 0
-    assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume')" in launched["cmd"][-1]
-    assert "sess-current" not in launched["cmd"][-1]
+    script = _decoded_encoded_command(launched["cmd"])
+    assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume')" in script
+    assert "sess-current" not in script
     assert run_cli_calls["args"][-4:] == ["--hwnd", "777", "--session-id", "sess-1"]
 
 
@@ -1747,7 +1822,7 @@ def test_run_wrapper_loop_preserves_explicit_resume_target(monkeypatch):
     rc = run_wrapper_loop([], child_args=["resume", "old-session-123"], popen_factory=FakePopen, sleep_fn=lambda _s: None, clock=lambda: 0.0)
 
     assert rc == 0
-    assert "'resume', 'old-session-123'" in launched["cmd"][-1]
+    assert "'resume', 'old-session-123'" in _decoded_encoded_command(launched["cmd"])
 
 
 def test_run_wrapper_loop_does_not_duplicate_user_permission_args(monkeypatch):
@@ -1770,8 +1845,9 @@ def test_run_wrapper_loop_does_not_duplicate_user_permission_args(monkeypatch):
     rc = run_wrapper_loop([], child_args=["--sandbox", "workspace-write", "-a", "on-request"], popen_factory=FakePopen, sleep_fn=lambda _s: None, clock=lambda: 0.0)
 
     assert rc == 0
-    assert launched["cmd"][-1].count("--sandbox") == 1
-    assert launched["cmd"][-1].count("-a") == 1
+    script = _decoded_encoded_command(launched["cmd"])
+    assert script.count("--sandbox") == 1
+    assert script.count("-a") == 1
 
 
 def test_maybe_send_initial_nudge_sends_plan_prefix_then_nudge():

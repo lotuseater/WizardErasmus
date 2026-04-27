@@ -562,6 +562,67 @@ def test_terminal_inventory_includes_native_powershell_sessions(monkeypatch, tmp
     assert payload["processes"][0]["process_pid"] == 456
 
 
+def test_terminal_inventory_reports_native_control_from_child_pwsh(monkeypatch, tmp_path):
+    codex_home = tmp_path / ".codex"
+    _write_managed(
+        codex_home,
+        session_id="codex-managed-1",
+        provider="codex",
+        cwd=r"C:\Repo",
+        title="Codex Loop X",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    native_root = tmp_path / "pwsh-sessions"
+    native_root.mkdir()
+    (native_root / "789.json").write_text(
+        json.dumps(
+            {
+                "provider": "powershell",
+                "pid": 789,
+                "pipe": "wizard-pwsh-789",
+                "protocol": 1,
+                "cwd": r"C:\Repo",
+                "executable": r"C:\PowerShell\pwsh.exe",
+                "startedAt": "2026-04-27T01:00:00Z",
+                "updatedAt": "2026-04-27T01:01:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("WIZARD_PWSH_SESSION_ROOT", str(native_root))
+
+    def fake_run(cmd, timeout=10):
+        text = " ".join(str(part) for part in cmd)
+        if "dab.py" in text:
+            return {
+                "status": "ok",
+                "windows": [{"hwnd": 123, "title": "Codex Loop X", "rect": {"left": 1}}],
+            }
+        return [
+            {
+                "ProcessId": 456,
+                "ParentProcessId": 1,
+                "Name": "conhost.exe",
+                "CommandLine": "conhost pwsh codex",
+                "CreationDate": "now",
+            },
+            {
+                "ProcessId": 789,
+                "ParentProcessId": 456,
+                "Name": "pwsh.exe",
+                "CommandLine": r"C:\PowerShell\pwsh.exe codex",
+                "CreationDate": "now",
+            },
+        ]
+
+    monkeypatch.setattr(session_handoff, "_run_json_command", fake_run)
+
+    payload = session_handoff.terminal_inventory()
+
+    assert payload["windows"][0]["native_control"] is True
+    assert payload["windows"][0]["native_pipe"] == "wizard-pwsh-789"
+
+
 def test_cli_resume_loop_dry_run_selects_first(tmp_path, monkeypatch, capsys):
     codex_home = tmp_path / ".codex"
     _write_codex_session(codex_home, session_id="aaa", cwd=r"C:\Repo", user="Task A")

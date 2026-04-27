@@ -523,6 +523,39 @@ def _process_index() -> dict[int, dict[str, Any]]:
     return rows
 
 
+def _descendant_pids(root_pid: int, process_index: dict[int, dict[str, Any]]) -> list[int]:
+    pending = [root_pid]
+    descendants: list[int] = []
+    seen = {root_pid}
+    while pending:
+        parent = pending.pop(0)
+        for pid, row in process_index.items():
+            try:
+                parent_pid = int(row.get("ParentProcessId"))
+            except (TypeError, ValueError):
+                continue
+            if parent_pid != parent or pid in seen:
+                continue
+            seen.add(pid)
+            descendants.append(pid)
+            pending.append(pid)
+    return descendants
+
+
+def _native_for_process_tree(
+    root_pid: int | None,
+    process_index: dict[int, dict[str, Any]],
+    native_by_pid: dict[int, dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not root_pid:
+        return None
+    for pid in [root_pid, *_descendant_pids(root_pid, process_index)]:
+        native = native_by_pid.get(pid)
+        if native:
+            return native
+    return None
+
+
 def _discover_native_powershell() -> list[dict[str, Any]]:
     try:
         from ai_wrappers import pwsh_control
@@ -557,7 +590,7 @@ def terminal_inventory(*, include_text: bool = False) -> dict[str, Any]:
         managed = row.get("managed_session") or {}
         pid = managed.get("process_pid")
         proc = process_index.get(int(pid)) if pid else None
-        native = native_by_pid.get(int(pid)) if pid else None
+        native = _native_for_process_tree(int(pid), process_index, native_by_pid) if pid else None
         if pid:
             relevant_pids.add(int(pid))
         live_windows.append(

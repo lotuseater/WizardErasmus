@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import json
 import os
 import re
@@ -75,6 +76,8 @@ PLAN_FIRST_PASS_OVERRIDE: str = (
 # more than kStalledRunRecoveryIdleMs = 120 s. When the env var is set we
 # clamp the loop period below that so the watchdog never races us.
 TEAM_APP_MAX_PERIOD: float = 90.0
+ES_CONTINUOUS: int = 0x80000000
+ES_SYSTEM_REQUIRED: int = 0x00000001
 
 # Silence nudges should continue the active work. Plan mode remains available
 # through --plan-mode-prefix, but it is opt-in so loops do not trap resumed
@@ -87,6 +90,7 @@ DEFAULT_LAUNCH_TITLE_PREFIX: str = "Codex Loop"
 DEFAULT_LAUNCH_WAIT_TIMEOUT: float = 20.0
 DEFAULT_BOOTSTRAP_WAIT_TIMEOUT: float = 20.0
 DEFAULT_BOOTSTRAP_POLL_PERIOD: float = 0.5
+SLEEP_GUARD_STATUS_PERIOD: float = 600.0
 
 _LOOP_OPTION_ARITY: dict[str, int] = {
     "--period": 1,
@@ -952,21 +956,78 @@ class IdleWatchLoop:
         exceed the remaining budget (plus a 0.1 s tolerance for wall-clock
         drift), so a 5 s test budget with a 2 s period fits exactly two ticks.
         """
-        start = self.clock()
-        executed = 0
-        while True:
-            if max_ticks is not None and executed >= max_ticks:
-                return executed
-            if stop_fn is not None and stop_fn():
-                return executed
-            if max_seconds is not None:
-                elapsed = self.clock() - start
-                if elapsed >= max_seconds:
+        sleep_guard = SystemSleepGuard(clock=self.clock, status_fn=self.status_fn)
+        with sleep_guard:
+            start = self.clock()
+            executed = 0
+            while True:
+                if max_ticks is not None and executed >= max_ticks:
                     return executed
-                if elapsed + self.effective_poll_period() > max_seconds + 0.1:
+                if stop_fn is not None and stop_fn():
                     return executed
-            self.tick()
-            executed += 1
+                if max_seconds is not None:
+                    elapsed = self.clock() - start
+                    if elapsed >= max_seconds:
+                        return executed
+                    if elapsed + self.effective_poll_period() > max_seconds + 0.1:
+                        return executed
+                sleep_guard.refresh()
+                self.tick()
+                executed += 1
+
+
+class SystemSleepGuard:
+    """Prevent Windows idle system sleep while the loop is running.
+
+    This intentionally omits ES_DISPLAY_REQUIRED so the screen may still turn
+    off. Lid-close sleep is controlled by Windows power policy and is not
+    overridden by SetThreadExecutionState.
+    """
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        status_fn: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.clock = clock
+        self.status_fn = status_fn
+        self.active = False
+        self.last_status_at: Optional[float] = None
+        self.last_refresh_at: Optional[float] = None
+
+    def __enter__(self) -> "SystemSleepGuard":
+        self.refresh(force=True)
+        return self
+
+    def refresh(self, *, force: bool = False) -> None:
+        if os.name != "nt":
+            return
+        now = self.clock()
+        refresh_due = force or self.last_refresh_at is None or (now - self.last_refresh_at) >= SLEEP_GUARD_STATUS_PERIOD
+        if not refresh_due:
+            return
+        should_report = force or self.last_status_at is None or (now - self.last_status_at) >= SLEEP_GUARD_STATUS_PERIOD
+        try:
+            result = ctypes.windll.kernel32.SetThreadExecutionState(  # type: ignore[attr-defined]
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+            )
+        except Exception:
+            return
+        self.active = bool(result)
+        if self.active:
+            self.last_refresh_at = now
+        if self.active and should_report and self.status_fn is not None:
+            self.status_fn("Prevent system sleep while loop is running")
+            self.last_status_at = now
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if not self.active or os.name != "nt":
+            return
+        try:
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)  # type: ignore[attr-defined]
+        except Exception:
+            pass
 
 
 def resolve_period(cli_period: float) -> float:
@@ -1337,6 +1398,15 @@ def _default_wizard_pwsh_exe() -> str:
     return "pwsh"
 
 
+def _pwsh_command_with_control_env(pwsh_exe: str, launch_script: str) -> list[str]:
+    return [pwsh_exe, "-NoLogo", "-EncodedCommand", _powershell_encoded_command(launch_script)]
+
+
+def _cmd_env_wrapper(command: Sequence[str]) -> list[str]:
+    command_text = subprocess.list2cmdline(list(command))
+    return ["cmd.exe", "/d", "/c", f"set WIZARD_PWSH_CONTROL=1&& {command_text}"]
+
+
 def _loop_title_prefix(provider: str = "codex") -> str:
     return "Claude Loop" if str(provider).casefold() == "claude" else DEFAULT_LAUNCH_TITLE_PREFIX
 
@@ -1403,14 +1473,15 @@ def _launch_pwsh_for_loop(
     if os.name == "nt" and visible_terminal:
         if hasattr(subprocess, "CREATE_NEW_CONSOLE"):
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-        command = [pwsh_exe, "-NoLogo", "-EncodedCommand", _powershell_encoded_command(launch_script)]
+        command = _pwsh_command_with_control_env(pwsh_exe, launch_script)
     else:
         if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-        command = [pwsh_exe, "-NoLogo", "-Command", launch_script]
+        command = _pwsh_command_with_control_env(pwsh_exe, launch_script) if os.name == "nt" else [pwsh_exe, "-NoLogo", "-Command", launch_script]
         if os.name == "nt":
             conhost = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "system32" / "conhost.exe"
             if conhost.is_file():
+                command = _cmd_env_wrapper(command)
                 command = [str(conhost), *command]
                 popen_kwargs.pop("creationflags", None)
     proc = launcher(command, **popen_kwargs)
