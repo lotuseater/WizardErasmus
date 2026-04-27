@@ -343,6 +343,15 @@ void AppWindow::pollConsoleRuntime() {
             if (console_last_inspect_start_tick_ != 0 &&
                 now >= console_last_inspect_start_tick_ &&
                 now - console_last_inspect_start_tick_ >= stale_ms) {
+                // A startup-profile push monopolizes the console runtime's
+                // automation poller for several seconds (see
+                // syncConsoleStartupProfileFromUi which holds a 30s budget).
+                // Don't disconnect on stale during that window — the runtime
+                // is busy, not dead. The next tick re-evaluates after the
+                // sync completes.
+                if (console_profile_sync_pending_) {
+                    return;
+                }
                 console_inspect_inflight_ = false;
                 console_last_inspect_result_tick_ = now;
                 console_last_inspect_status_ = "stale";

@@ -2650,14 +2650,17 @@ class TestSimpleHiPromptDoesNotCrash(TimeoutTestCase):
 
 
 @unittest.skip(
-    "Multi-worker file-write smoke against the fake backend stalls because "
-    "the console runtime disconnects after the post-trust startup-profile "
-    "sync (snapshot shows console_runtime_connected=False, "
-    "console_last_inspect_error='console inspect request exceeded stale "
-    "watchdog'). The 30s startup-profile timeout fix in commit "
-    "console_runtime.cpp removes the explicit timeout error, but the "
-    "underlying console-runtime stale-watchdog needs a separate fix. "
-    "Real-backend coverage lives in test_real_tasks.py.")
+    "Multi-worker file-write smoke against the fake backend stalls in the "
+    "post-trust resume path. After trust approval the snapshot is healthy "
+    "(console_runtime_connected=True, trust_status=trusted) but Erasmus "
+    "remains paused with chat 'Erasmus paused before custom-legacy could "
+    "start. custom-legacy startup is blocked until project trust is "
+    "approved.' and never re-dispatches once trust lands. This needs a "
+    "trust->resume-paused-agent wire that does not yet fire here. The 30s "
+    "startup-profile timeout (commit 4c8768c) and the stale-watchdog "
+    "guard during sync (this commit) both unblocked earlier failure modes "
+    "but the resume gap is a separate bug. Real-backend coverage lives in "
+    "test_real_tasks.py.")
 class TestMultiWorkerFileWriteWorkflow(TimeoutTestCase):
     """Memo §17 acceptance: a real multi-worker file-write task must drive
     the full plan -> review -> execution -> synthesis -> validation chain
