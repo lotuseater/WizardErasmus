@@ -981,6 +981,35 @@ def test_claude_rate_limit_sleeps_until_reset_then_retries():
     assert loop.last_event == "rate_limit_wait"
 
 
+def test_codex_rate_limit_sleeps_until_reset_then_retries():
+    loop, clock, injections = _make_loop(
+        snapshots=["You've hit your weekly limit"] * 10,
+        period=300.0,
+        menu_detector=default_menu_detector,
+        provider="codex",
+        rate_limit_retry_margin=0.0,
+    )
+
+    loop.run(max_ticks=1)
+
+    assert clock.sleep_calls == [15.0, 1800.0]
+    assert [text for _, text in injections] == [DEFAULT_NUDGE]
+    assert loop.last_event == "rate_limit_wait"
+
+
+def test_codex_usage_panel_only_waits_when_limit_is_exhausted():
+    assert classify_terminal_state(
+        "│ Weekly limit: [████████████████████] 98% left (resets 10:02 on 16 Apr) │",
+        default_menu_detector,
+        provider="codex",
+    ) == "codex"
+    assert classify_terminal_state(
+        "│ 5h limit: [░░░░░░░░░░░░░░░░░░░░] 0% left (resets 13:12) │",
+        default_menu_detector,
+        provider="codex",
+    ) == "rate_limited"
+
+
 def test_parse_rate_limit_retry_delay_uses_reset_timezone():
     now = datetime(2026, 4, 27, 3, 40, tzinfo=ZoneInfo("Europe/Kiev"))
     delay = parse_rate_limit_retry_delay(

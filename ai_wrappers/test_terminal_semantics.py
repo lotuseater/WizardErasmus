@@ -19,6 +19,17 @@ def test_classify_codex_terminal_state_variants():
     assert classify_codex_terminal_state("Implement this plan?\n› 1. Yes, implement this plan") == "plan_prompt"
     assert classify_codex_terminal_state("Fast resume picker: 12 session(s)\n1. Old session") == "resume_picker"
     assert classify_codex_terminal_state("Permissions mode\n› 1. Ask\n  2. Auto\n  3. Full") == "permissions_prompt"
+    assert classify_codex_terminal_state("You've hit your weekly limit · resets Mon 12:00am") == "rate_limited"
+    assert classify_codex_terminal_state("Usage limit reached - resets 11:00 PM") == "rate_limited"
+    assert classify_codex_terminal_state("Error 429: Too Many Requests") == "rate_limited"
+    assert classify_codex_terminal_state("Token budget exhausted; resets in 30 minutes") == "rate_limited"
+    assert classify_codex_terminal_state(
+        "│ 5h limit: [░░░░░░░░░░░░░░░░░░░░] 0% left (resets 13:12) │"
+    ) == "rate_limited"
+    assert classify_codex_terminal_state(
+        "│ Weekly limit: [████████████████████] 98% left (resets 10:02 on 16 Apr) │"
+    ) == "codex_ready"
+    assert classify_codex_terminal_state("maximum context length exceeded") == "codex_ready"
     assert classify_codex_terminal_state("Codex session ready\nType your message") == "codex_ready"
 
 

@@ -1510,6 +1510,8 @@ def classify_terminal_state(
         return "interrupted"
     if state == "plan_mode":
         return "plan_mode"
+    if state == "rate_limited":
+        return "rate_limited"
     if state == "no_codex":
         return "no_codex"
     if menu_detector is not None and menu_detector(snapshot) is not None:

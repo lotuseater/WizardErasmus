@@ -31,6 +31,19 @@ _CODEX_INTERRUPTED_MARKER = re.compile(
     r"\bConversation interrupted\b",
     re.IGNORECASE,
 )
+_CODEX_RATE_LIMIT_MARKER = re.compile(
+    r"(?:"
+    r"hit\s+(?:your\s+)?(?:codex\s+)?(?:usage|weekly|session|token|rate)?\s*limit"
+    r"|(?:usage|weekly|session|rate)\s+limit\s+(?:reached|exceeded)"
+    r"|(?:daily|weekly|monthly|5h|5-hour|five-hour)\s+limit[^\n]*(?:0%\s+left|none\s+left|no\s+(?:usage|credits?)\s+left)"
+    r"|(?:token|credit|quota)\s+(?:budget\s+)?(?:limit\s+)?(?:reached|exceeded|exhausted)"
+    r"|(?:ran|run)\s+out\s+of\s+(?:codex\s+)?(?:usage|limits?|credits?|quota)"
+    r"|rate\s+limited|rate\s+limit(?:ed| reached| exceeded)?"
+    r"|too\s+many\s+requests|(?:api\s+)?429\b|insufficient[_\s-]?quota"
+    r"|billing\s+(?:hard\s+)?limit"
+    r")",
+    re.IGNORECASE,
+)
 _CODEX_PLAIN_POWERSHELL = re.compile(
     r"(?:^|\n)\s*(?:PS [^\n>]+>|PowerShell \d|\s*Copyright \(C\))",
     re.IGNORECASE,
@@ -82,11 +95,15 @@ def current_prompt_region(snapshot: str, *, max_lines: int = 45) -> str:
 
 
 def classify_codex_terminal_state(snapshot: str) -> str:
+    if _CODEX_RATE_LIMIT_MARKER.search(snapshot or ""):
+        return "rate_limited"
     if _CODEX_INTERRUPTED_MARKER.search(snapshot or ""):
         return "interrupted"
     text = current_prompt_region(snapshot).strip()
     if not text:
         return "no_codex"
+    if _CODEX_RATE_LIMIT_MARKER.search(text):
+        return "rate_limited"
     if _CODEX_SANDBOX_MARKER.search(text):
         return "sandbox_setup"
     if _CODEX_TRUST_MARKER.search(text):
