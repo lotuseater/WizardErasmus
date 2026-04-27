@@ -942,6 +942,18 @@ def build_resume_command(
 DEFAULT_VISIBLE_TERMINAL_WINDOW = "WizardLoopSessions"
 
 
+def _default_wizard_pwsh_launcher() -> str:
+    explicit = os.environ.get("WIZARD_PWSH_LAUNCHER", "").strip()
+    if explicit:
+        return explicit
+    userprofile = os.environ.get("USERPROFILE", "")
+    if userprofile:
+        candidate = Path(userprofile) / "bin" / "wizard-pwsh.cmd"
+        if candidate.is_file():
+            return str(candidate)
+    return "pwsh"
+
+
 def _windows_terminal_command(
     command: Sequence[str],
     cwd: str,
@@ -952,7 +964,7 @@ def _windows_terminal_command(
     command_text = subprocess.list2cmdline(list(command))
     if not keep_open:
         command_text = f"& {command_text}; exit 0"
-    shell_args = ["powershell.exe"]
+    shell_args = [_default_wizard_pwsh_launcher()]
     if keep_open:
         shell_args.append("-NoExit")
     shell_args.extend(["-Command", command_text])

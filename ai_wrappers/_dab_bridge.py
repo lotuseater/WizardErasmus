@@ -290,13 +290,6 @@ def _console_write_ok(result: Dict) -> bool:
 
 def _console_read_text(console_pid: int | None) -> tuple[str, int] | None:
     for pid in _candidate_console_pids(console_pid):
-        pipe = _native_pwsh_pipe_for_pid(pid)
-        if pipe:
-            result = _native_pwsh_read(pipe)
-            if result.get("status") == "ok":
-                text = str(result.get("text") or "").strip()
-                if text:
-                    return text, pid
         result = dab_console_read(pid)
         if result.get("status") != "ok":
             continue

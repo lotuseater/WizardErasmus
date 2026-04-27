@@ -333,7 +333,9 @@ def test_build_resume_loop_command_rejects_managed_sidecar_without_resume_target
         session_handoff.build_resume_command(candidate, loop=True)
 
 
-def test_windows_terminal_launch_command_preserves_argv_boundaries():
+def test_windows_terminal_launch_command_preserves_argv_boundaries(monkeypatch):
+    launcher = r"C:\Tools\wizard-pwsh.cmd"
+    monkeypatch.setenv("WIZARD_PWSH_LAUNCHER", launcher)
     command = session_handoff._windows_terminal_command(
         ["codex", "resume", "019d-test", "loop"],
         r"C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus",
@@ -341,13 +343,15 @@ def test_windows_terminal_launch_command_preserves_argv_boundaries():
     )
 
     assert command[:6] == ["wt.exe", "-w", session_handoff.DEFAULT_VISIBLE_TERMINAL_WINDOW, "new-tab", "-d", r"C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus"]
-    assert command[6:] == ["powershell.exe", "-Command", "& codex resume 019d-test loop; exit 0"]
+    assert command[6:] == [launcher, "-Command", "& codex resume 019d-test loop; exit 0"]
 
 
-def test_windows_terminal_launch_command_can_keep_non_loop_tabs_open():
+def test_windows_terminal_launch_command_can_keep_non_loop_tabs_open(monkeypatch):
+    launcher = r"C:\Tools\wizard-pwsh.cmd"
+    monkeypatch.setenv("WIZARD_PWSH_LAUNCHER", launcher)
     command = session_handoff._windows_terminal_command(["codex", "resume", "019d-test"], r"C:\Repo")
 
-    assert command[6:] == ["powershell.exe", "-NoExit", "-Command", "codex resume 019d-test"]
+    assert command[6:] == [launcher, "-NoExit", "-Command", "codex resume 019d-test"]
 
 
 def test_windows_terminal_launch_command_allows_named_tab_window():

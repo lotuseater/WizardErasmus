@@ -1325,6 +1325,18 @@ def _powershell_encoded_command(script: str) -> str:
     return base64.b64encode(script.encode("utf-16le")).decode("ascii")
 
 
+def _default_wizard_pwsh_exe() -> str:
+    explicit = os.environ.get("WIZARD_PWSH_EXE", "").strip()
+    if explicit:
+        return explicit
+    userprofile = os.environ.get("USERPROFILE", "")
+    if userprofile:
+        candidate = Path(userprofile) / "bin" / "pwsh.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return "pwsh"
+
+
 def _loop_title_prefix(provider: str = "codex") -> str:
     return "Claude Loop" if str(provider).casefold() == "claude" else DEFAULT_LAUNCH_TITLE_PREFIX
 
@@ -1381,15 +1393,21 @@ def _launch_pwsh_for_loop(
         provider=provider,
     )
     launcher = popen_factory or subprocess.Popen
-    popen_kwargs = {"env": env}
+    launch_env = dict(os.environ)
+    if env:
+        launch_env.update(env)
+    if os.name == "nt":
+        launch_env.setdefault("WIZARD_PWSH_CONTROL", "1")
+    popen_kwargs = {"env": launch_env}
+    pwsh_exe = _default_wizard_pwsh_exe()
     if os.name == "nt" and visible_terminal:
         if hasattr(subprocess, "CREATE_NEW_CONSOLE"):
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-        command = ["powershell.exe", "-NoLogo", "-EncodedCommand", _powershell_encoded_command(launch_script)]
+        command = [pwsh_exe, "-NoLogo", "-EncodedCommand", _powershell_encoded_command(launch_script)]
     else:
         if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-        command = ["pwsh", "-NoLogo", "-Command", launch_script]
+        command = [pwsh_exe, "-NoLogo", "-Command", launch_script]
         if os.name == "nt":
             conhost = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "system32" / "conhost.exe"
             if conhost.is_file():

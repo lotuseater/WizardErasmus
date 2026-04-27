@@ -1317,6 +1317,7 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
         return {"session_id": session_id, **updates}
 
     monkeypatch.setattr(iwl, "run_cli", fake_run_cli)
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
     monkeypatch.setattr(iwl, "bootstrap_loop_session", fake_bootstrap)
     monkeypatch.setattr(iwl, "ensure_project_trust", lambda project_path: captured.setdefault("trust_paths", []).append(project_path) or True)
     monkeypatch.setattr(iwl.managed_terminal, "create_session", fake_create_session)
@@ -1348,16 +1349,17 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
 
     assert rc == 0
     if launched["cmd"][0].lower().endswith("conhost.exe"):
-        assert launched["cmd"][1:3] == ["pwsh", "-NoLogo"]
+        assert launched["cmd"][1:3] == [r"C:\Tools\pwsh.exe", "-NoLogo"]
         assert "-NoExit" not in launched["cmd"]
     else:
-        assert launched["cmd"][:2] == ["pwsh", "-NoLogo"]
+        assert launched["cmd"][:2] == [r"C:\Tools\pwsh.exe", "-NoLogo"]
         assert "-NoExit" not in launched["cmd"]
     assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume', 'sess-explicit')" in launched["cmd"][-1]
     assert DEFAULT_LAUNCH_TITLE_PREFIX in launched["cmd"][-1]
     assert "$env:WIZARD_MANAGED_TERMINAL_SESSION_ID = 'sess-1'" in launched["cmd"][-1]
     assert launched["cmd"][-1].endswith("; exit 0")
     assert launched["env"]["WIZARD_LOOP_TEST"] == "1"
+    assert launched["env"]["WIZARD_PWSH_CONTROL"] == "1"
     assert isinstance(launched["creationflags"], int)
     assert captured["trust_paths"] == [str(Path.cwd())]
     assert captured["argv"] == [
@@ -1433,6 +1435,7 @@ def test_run_wrapper_loop_launches_claude_in_visible_terminal(monkeypatch):
             self.pid = 333
 
     monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
     monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
     monkeypatch.setattr(iwl.managed_terminal, "create_session", lambda **kw: {"session_id": "claude-loop-2", "window_title": kw["window_title"]})
     monkeypatch.setattr(iwl.managed_terminal, "update_session", lambda session_id, **updates: {"session_id": session_id, **updates})
@@ -1449,7 +1452,7 @@ def test_run_wrapper_loop_launches_claude_in_visible_terminal(monkeypatch):
     )
 
     assert rc == 0
-    assert launched["cmd"][:3] == ["powershell.exe", "-NoLogo", "-EncodedCommand"]
+    assert launched["cmd"][:3] == [r"C:\Tools\pwsh.exe", "-NoLogo", "-EncodedCommand"]
     assert "Claude Loop " in _decoded_encoded_command(launched["cmd"])
 
 
