@@ -42,6 +42,7 @@ set(team_app_core_obj_sources
     team_workflow_validation.cpp
     automation_controller.cpp
     automation_controller_internal.cpp
+    automation_controller_snapshots.cpp
     environment_service.cpp
     session_restore_service.cpp
     terminal_buffer.cpp
