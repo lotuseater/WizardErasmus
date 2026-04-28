@@ -435,6 +435,30 @@ no other host can reach it. Discovery file is in the user's home
 directory, world-unreadable on Windows by default. Prompts hit the
 local model only — nothing leaves the machine.
 
+### Leave-one-out replay with embedding-NN active
+
+Run `python scripts/ab_test_first_moves.py --replay-embed` to replay
+the corpus with embedding-NN ON, with each session's own ID excluded
+from neighbor lookup so NN can't trivially match a prompt to itself.
+
+Snapshot 2026-04-28, 1107-session corpus:
+
+| Metric | heuristic only (`--replay`) | + embedding-NN (`--replay-embed`) | Δ |
+|---|---|---|---|
+| Sessions with ≥ 1 hit | 111 (10.1%) | 128 (11.6%) | **+17 (+15%)** |
+| Predicted hits in first-10 | 140 | 161 | **+21** |
+| Recall among observed reads | 5.2% | 6.0% | +0.8pp |
+| NN-suggested paths added to bundles | — | 412 | — |
+| NN paths that actually hit observed | — | 25 | 6.1% NN-precision |
+
+Embedding-NN is a real but modest lift in the historical corpus. It
+adds ~15% more sessions with ≥ 1 hit and contributes 25 of the 161
+total hits. The NN's own precision (6.1% of NN-suggested paths
+actually hit observed reads) is comparable to the rule-based layers.
+Worth shipping for users who run the indexer + daemon; not a clear
+default-on yet — left opt-in until live telemetry justifies the
+flip.
+
 ## What's next (deferred to v2)
 - **Embedding-NN routing.** Use the user-prompt embedding to find the
   k-nearest historical session in the corpus and reuse its first-10

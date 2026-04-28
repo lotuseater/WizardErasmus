@@ -187,14 +187,19 @@ def _load_embedding_index(matrix_path: Path | None = None,
 
 def nearest_historical_sessions(query_embedding,
                                 k: int = 3,
-                                min_similarity: float = 0.55) -> list[dict]:
+                                min_similarity: float = 0.55,
+                                exclude_session_ids: set[str] | None = None) -> list[dict]:
     """Return top-k corpus entries whose first_user_text is closest to the
     given query embedding (cosine sim, since vectors are L2-normalized).
 
     Each entry: {session_id, project_root, source_agent, similarity,
                  tool_calls}. Returns [] if the embedding index is not
     available, the matrix is empty, or no candidate clears min_similarity.
+
+    `exclude_session_ids`: skip any neighbor with a matching session_id.
+    Lets a leave-one-out evaluation avoid the trivial self-match.
     """
+    excluded = exclude_session_ids or set()
     if not _load_embedding_index():
         return []
     if _EMBED_MATRIX is None or _EMBED_META is None:
@@ -208,11 +213,13 @@ def nearest_historical_sessions(query_embedding,
         if q.shape[0] != _EMBED_MATRIX.shape[1]:
             return []
         sims = _EMBED_MATRIX @ q
-        # top-k by partial sort
-        if sims.size <= k:
+        # Take a wider candidate slice so exclude_session_ids has somewhere
+        # to consume — k matches won't survive after excluding the leave-out.
+        candidate_slice = max(k * 3, k + len(excluded), 16)
+        if sims.size <= candidate_slice:
             idxs = np.argsort(-sims)
         else:
-            top = np.argpartition(-sims, k)[:k]
+            top = np.argpartition(-sims, candidate_slice)[:candidate_slice]
             idxs = top[np.argsort(-sims[top])]
     except Exception:
         return []
@@ -225,14 +232,19 @@ def nearest_historical_sessions(query_embedding,
         if int(i) >= len(entries):
             continue
         e = entries[int(i)]
+        sid = e.get("session_id")
+        if sid and sid in excluded:
+            continue
         out.append({
-            "session_id": e.get("session_id"),
+            "session_id": sid,
             "project_root": e.get("project_root"),
             "source_agent": e.get("source_agent"),
             "similarity": sim,
             "tool_calls": e.get("tool_calls") or [],
             "intent_text_head": e.get("intent_text_head") or "",
         })
+        if len(out) >= k:
+            break
     return out
 
 
@@ -310,6 +322,7 @@ def predict(
     max_moves: int = MAX_FILE_READS + MAX_SEARCH_HINTS + MAX_BASH_HINTS,
     query_embedding=None,
     embedding_k: int = 3,
+    exclude_session_ids: set[str] | None = None,
 ) -> PredictionBundle:
     """Return predicted moves for this session opening.
 
@@ -472,7 +485,10 @@ def predict(
     # scaled by cosine similarity. Filtered to existing files.
     if query_embedding is not None:
         try:
-            neighbors = nearest_historical_sessions(query_embedding, k=embedding_k)
+            neighbors = nearest_historical_sessions(
+                query_embedding, k=embedding_k,
+                exclude_session_ids=exclude_session_ids,
+            )
         except Exception:
             neighbors = []
         for nb in neighbors:

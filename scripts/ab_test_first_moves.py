@@ -293,6 +293,112 @@ def shadow_measurement(prompt: str, project_dir: Path) -> dict:
     }
 
 
+def replay_corpus_with_embedding(
+    corpus_path: Path,
+    matrix_path: Path,
+    meta_path: Path,
+) -> dict:
+    """Leave-one-out replay: for every corpus session, predict with the
+    embedding-NN layer turned ON and `exclude_session_ids={its own id}` so
+    NN can't match the session to itself. Compares hit metrics directly
+    against `replay_corpus` (heuristic-only) so we can quantify the lift.
+    """
+    sys.path.insert(0, str(REPO / "src" / "mcp"))
+    import move_predictor  # type: ignore
+
+    try:
+        import numpy as np
+    except ImportError:
+        return {"error": "numpy not available"}
+
+    if not (matrix_path.is_file() and meta_path.is_file()):
+        return {"error": f"embedding index missing — run "
+                          f"scripts/build_first_moves_embedding_index.py"}
+    matrix = np.load(matrix_path)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    entries = meta.get("entries") or []
+
+    sessions_total = 0
+    sessions_with_pred = 0
+    pred_hits = 0
+    pred_total = 0
+    obs_total = 0
+    nn_contribs = 0       # # times an NN-suggested path entered the bundle
+    nn_hits = 0           # # of those that hit observed
+    win_buckets = {"0": 0, "1": 0, "2": 0, "3+": 0}
+
+    # Index the corpus rows by session_id so we can look up a prompt's row in
+    # the embedding matrix in O(1).
+    sid_to_row = {e.get("session_id"): i for i, e in enumerate(entries)}
+
+    with corpus_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                entry = json.loads(line)
+            except Exception:
+                continue
+            sessions_total += 1
+            sid = entry.get("session_id")
+            project_root = entry.get("project_root") or ""
+            prompt = entry.get("first_user_text") or ""
+            observed_reads = {
+                str(c.get("input", {}).get("file_path", "")).casefold()
+                for c in (entry.get("tool_calls") or [])
+                if c.get("name") == "Read" and c.get("input", {}).get("file_path")
+            }
+            obs_total += len(observed_reads)
+            row = sid_to_row.get(sid)
+            if row is None or row >= matrix.shape[0]:
+                continue
+            q = matrix[row]
+            try:
+                bundle = move_predictor.predict(
+                    project_root, prompt,
+                    query_embedding=q,
+                    exclude_session_ids={sid},
+                )
+            except Exception:
+                continue
+            if not bundle.moves:
+                continue
+            sessions_with_pred += 1
+            predicted_reads_with_reason: dict[str, str] = {}
+            for m in bundle.moves:
+                if m.kind != "read":
+                    continue
+                fp = m.payload.get("file_path")
+                if not fp:
+                    continue
+                predicted_reads_with_reason[str(fp).casefold()] = m.reason
+            pred_total += len(predicted_reads_with_reason)
+            wins = 0
+            for fp_lc in predicted_reads_with_reason:
+                if fp_lc in observed_reads:
+                    wins += 1
+                    if "nearest historical" in predicted_reads_with_reason[fp_lc]:
+                        nn_hits += 1
+            for reason in predicted_reads_with_reason.values():
+                if "nearest historical" in reason:
+                    nn_contribs += 1
+            pred_hits += wins
+            win_buckets[str(wins) if wins < 3 else "3+"] += 1
+
+    return {
+        "mode": "leave-one-out with embedding-NN",
+        "sessions_total": sessions_total,
+        "sessions_with_predictions": sessions_with_pred,
+        "predicted_reads_total": pred_total,
+        "observed_reads_total": obs_total,
+        "predicted_hits_in_first10": pred_hits,
+        "hit_rate_pred": (pred_hits / pred_total) if pred_total else 0.0,
+        "recall_among_observed": (pred_hits / obs_total) if obs_total else 0.0,
+        "win_buckets_per_session": win_buckets,
+        "nn_paths_added_to_bundles": nn_contribs,
+        "nn_paths_that_hit_observed": nn_hits,
+        "nn_path_hit_rate": (nn_hits / nn_contribs) if nn_contribs else 0.0,
+    }
+
+
 def replay_corpus(corpus_path: Path) -> dict:
     """Replay mined sessions through the predictor and measure hit rate.
 
@@ -379,13 +485,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--replay", action="store_true",
                         help="replay the mined corpus through the predictor and "
                              "report hit rate. Cheap; no claude calls.")
+    parser.add_argument("--replay-embed", action="store_true",
+                        help="leave-one-out replay with embedding-NN active. "
+                             "Requires the embedding index. Compares against "
+                             "--replay so the NN lift is visible.")
     parser.add_argument("--corpus", type=Path,
                         default=REPO / "data" / "first_moves_corpus.jsonl")
+    parser.add_argument("--embed-matrix", type=Path,
+                        default=REPO / "data" / "first_moves_embeddings.npy")
+    parser.add_argument("--embed-meta", type=Path,
+                        default=REPO / "data" / "first_moves_embedding_meta.json")
     args = parser.parse_args(argv)
 
     if args.replay:
         replay_stats = replay_corpus(args.corpus)
         print(json.dumps(replay_stats, indent=2))
+        return 0
+    if args.replay_embed:
+        stats = replay_corpus_with_embedding(
+            args.corpus, args.embed_matrix, args.embed_meta,
+        )
+        print(json.dumps(stats, indent=2))
         return 0
 
     args.report.parent.mkdir(parents=True, exist_ok=True)
