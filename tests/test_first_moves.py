@@ -678,6 +678,23 @@ class McpToolsTests(unittest.TestCase):
         self.assertEqual(res["project_root"], tmp)
         self.assertNotIn("total_fires", res)
 
+    def test_pr_draft_summary_returns_full_shape(self):
+        self.assertIn("pr_draft_summary", self.tools)
+        # Run against the wizard_erasmus repo itself (we know it's a git repo)
+        # with target=HEAD~3 so we always have at least a few commits to summarize.
+        res = self.wms.tool_pr_draft_summary({
+            "project_path": str(_REPO),
+            "target": "HEAD~3",
+        })
+        self.assertIn("title", res)
+        self.assertIn("branch_suggestion", res)
+        self.assertIn("body_md", res)
+        self.assertIn("test_plan", res)
+        self.assertIsInstance(res["commits"], list)
+        # body_md always has the four canonical sections.
+        for section in ("## Summary", "## Changes", "## Test plan"):
+            self.assertIn(section, res["body_md"])
+
 
 class EmbedClientTests(unittest.TestCase):
     """Verify the client gracefully degrades when the daemon isn't running.

@@ -8448,6 +8448,179 @@ def tool_first_moves_stats(args):
     return {"project_root": root, **_fdb.stats(root)}
 
 
+@tool("pr_draft_summary",
+      "Generate a complete PR draft for the current branch — title, suggested "
+      "branch name, body markdown, and a structured test-plan checklist — "
+      "based on the commits since the branch diverged from `target`. Borrows "
+      "openai-agents-python's `$pr-draft-summary` skill: at the end of "
+      "moderate-or-larger work, this returns the full PR shape so the user "
+      "can paste it directly into `gh pr create`. Reuses analyze_git_diff "
+      "internally for the changed-files list and security signal. "
+      "AUTO-INVOKE when the user says: 'open a PR', 'draft the PR', "
+      "'PR description', 'time to ship'.",
+      {
+          "project_path": {"type": "string",
+                           "description": "Path to git repo. Default: cwd."},
+          "target": {"type": "string",
+                     "description": "Base branch the PR will target. "
+                                    "Default: 'master' (or 'main' if master "
+                                    "doesn't exist)."},
+          "branch": {"type": "string",
+                     "description": "Branch the PR will be opened from. "
+                                    "Default: current HEAD branch."},
+      },
+      [])
+def tool_pr_draft_summary(args):
+    import subprocess as _sp
+    import re as _re
+    project = args.get("project_path") or os.getcwd()
+    target = args.get("target")
+    branch = args.get("branch")
+
+    def _git(*cmd, allow_fail=False):
+        try:
+            r = _sp.run(["git", "-C", project, *cmd],
+                        capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=8)
+            if r.returncode != 0 and not allow_fail:
+                return ""
+            return (r.stdout or "").strip()
+        except Exception:
+            return ""
+
+    if not branch:
+        branch = _git("rev-parse", "--abbrev-ref", "HEAD") or "HEAD"
+    if not target:
+        # Prefer master; fall back to main if master is missing.
+        if _git("rev-parse", "--verify", "--quiet", "master", allow_fail=True):
+            target = "master"
+        elif _git("rev-parse", "--verify", "--quiet", "main", allow_fail=True):
+            target = "main"
+        else:
+            target = "master"
+
+    merge_base = _git("merge-base", target, "HEAD") or target
+    commits_raw = _git("log", "--no-merges", "--pretty=%H%x09%s%x09%b%x1e",
+                       f"{merge_base}..HEAD")
+    commits: list[dict] = []
+    for chunk in (commits_raw or "").split("\x1e"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        parts = chunk.split("\t", 2)
+        if len(parts) < 2:
+            continue
+        sha = parts[0]
+        subject = parts[1].strip()
+        body = (parts[2].strip() if len(parts) > 2 else "")
+        commits.append({"sha": sha[:8], "subject": subject, "body": body})
+
+    diff_stat = _git("diff", "--stat", f"{merge_base}..HEAD") or ""
+    changed_files = [
+        line.split("|")[0].strip()
+        for line in diff_stat.splitlines()
+        if "|" in line
+    ]
+
+    # Reuse analyze_git_diff for security + quality signal.
+    try:
+        diff_analysis = tool_analyze_git_diff({"project_path": project})
+    except Exception:
+        diff_analysis = {}
+
+    # Title: prefer the most recent conventional-commit-style subject, else
+    # synthesize from the count of commits + the dominant scope.
+    if commits:
+        title = commits[0]["subject"]
+    else:
+        title = f"Merge {branch} into {target}"
+    title = title[:70]
+
+    # Branch name suggestion: keep current if it has a slash (already
+    # convention-shaped), else suggest `<type>/<lower-kebab-of-title>`.
+    if "/" in branch and branch not in ("HEAD",):
+        branch_suggestion = branch
+    else:
+        kind_match = _re.match(r"^(feat|fix|docs|refactor|chore|test|perf)\b",
+                               title.lower())
+        kind = kind_match.group(1) if kind_match else "feat"
+        slug = _re.sub(r"[^a-z0-9]+", "-",
+                       _re.sub(r"^[^:]*:\s*", "", title).lower()).strip("-")[:50]
+        branch_suggestion = f"{kind}/{slug}" if slug else (branch or "feat/branch")
+
+    # Body: bullet list of commit subjects, then a Notes section pulling out
+    # any longer body paragraphs from commits, then the diff-stat summary.
+    body_lines = ["## Summary", ""]
+    for c in commits[:8]:
+        body_lines.append(f"- {c['subject']}  (`{c['sha']}`)")
+    if len(commits) > 8:
+        body_lines.append(f"- _… and {len(commits)-8} earlier commits_")
+    body_lines.append("")
+    body_lines.append("## Changes")
+    body_lines.append(f"- {len(changed_files)} files changed")
+    if diff_analysis.get("insertions") is not None:
+        body_lines.append(
+            f"- {diff_analysis.get('insertions', '?')} insertions / "
+            f"{diff_analysis.get('deletions', '?')} deletions"
+        )
+    if changed_files:
+        body_lines.append("")
+        body_lines.append("Top-level paths touched:")
+        seen_tops = set()
+        for f in changed_files:
+            top = f.split("/", 1)[0]
+            if top in seen_tops:
+                continue
+            seen_tops.add(top)
+            body_lines.append(f"- `{top}/`")
+            if len(seen_tops) >= 8:
+                break
+    if diff_analysis.get("security_issues"):
+        body_lines.extend([
+            "",
+            "## Security signal",
+            *(f"- {s}" for s in diff_analysis["security_issues"][:5]),
+        ])
+    if diff_analysis.get("warnings"):
+        body_lines.extend([
+            "",
+            "## Quality warnings",
+            *(f"- {w}" for w in diff_analysis["warnings"][:5]),
+        ])
+
+    # Test plan: derive from changed files (any test file modified ⇒ checklist
+    # item; runtime files modified ⇒ "verify the touching feature path").
+    test_plan: list[str] = []
+    test_files = [f for f in changed_files if "test" in f.lower()]
+    runtime_files = [f for f in changed_files if f not in test_files]
+    if test_files:
+        test_plan.append(
+            f"Run the test suites covering: {', '.join(sorted(set(test_files))[:5])}"
+        )
+    if runtime_files:
+        test_plan.append(
+            "Manually exercise the changed code paths in a fresh session"
+        )
+    if diff_analysis.get("security_issues"):
+        test_plan.append("Re-run `analyze_git_diff` after addressing security signal")
+    if not test_plan:
+        test_plan.append("No test plan derived; review and extend before opening")
+    body_lines.extend(["", "## Test plan", *(f"- [ ] {t}" for t in test_plan)])
+
+    return {
+        "title": title,
+        "branch_suggestion": branch_suggestion,
+        "current_branch": branch,
+        "target_branch": target,
+        "body_md": "\n".join(body_lines),
+        "test_plan": test_plan,
+        "files_changed": changed_files,
+        "commits": commits,
+        "security_issues": diff_analysis.get("security_issues", []),
+        "warnings": diff_analysis.get("warnings", []),
+    }
+
+
 # ═══════════════════════════════════════════════════════════════════════
 #  MCP PROTOCOL HANDLER
 # ═══════════════════════════════════════════════════════════════════════
