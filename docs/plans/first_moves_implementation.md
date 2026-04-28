@@ -20,6 +20,7 @@ Companion research: `docs/research/first_moves_prediction.md`.
 | Per-repo DB | `src/mcp/first_moves_db.py` | Auto-created `<repo>/.first_moves.db` for self-tuning. |
 | UserPromptSubmit hook | `src/mcp/hooks/first_moves_hook.py` | Fires once per session; preloads files into `tool_cache`. |
 | PreToolUse hook | `src/mcp/hooks/explore_intercept_hook.py` | On `Agent` dispatch, attaches "cache is warm" hint or denies. |
+| PostToolUse hook | `src/mcp/hooks/first_moves_hit_tracker_hook.py` | On every successful `Read`, credits a hit if the path was prefetched in this repo within 30 min. Closes the predictor's feedback loop. |
 | Tests | `tests/test_first_moves.py` | 22 tests covering predictor, DB, both hooks, miner. |
 | A/B & replay harness | `scripts/ab_test_first_moves.py` | `--replay`, `--shadow-only`, full A/B modes. |
 | Repo override (optional) | `<repo>/.first_moves.json` | User-curated "always_read" list, per-intent overrides. |
@@ -33,6 +34,9 @@ Both hooks are registered in `~/.claude/settings.json`:
   arrives first).
 - `PreToolUse` gains a new top-level matcher block `"matcher": "Agent"`
   pointing at `explore_intercept_hook.py`.
+- `PostToolUse` block matching `Read|Grep|Glob|Bash|...` gains a sibling
+  hook entry pointing at `first_moves_hit_tracker_hook.py` (next to the
+  existing `posttool_cache_hook.py`). Credits prefetch hits.
 
 Kill switches:
 

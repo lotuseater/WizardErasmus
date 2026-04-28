@@ -384,5 +384,116 @@ class CorpusMinerTests(unittest.TestCase):
             self.assertEqual(len(entry["tool_calls"]), 2)
 
 
+class HitTrackerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="hit_tracker_")
+        self.project = Path(self.tmpdir)
+        # Seed the per-repo DB with one prefetched path.
+        first_moves_db.record_prefetch(
+            project_root=str(self.project),
+            session_id="hit-test",
+            prompt_sha256="x",
+            intent="explore",
+            paths=[str(self.project / "a.txt")],
+            confidence=0.9,
+        )
+
+    def test_was_prefetched_recently_true(self):
+        self.assertTrue(first_moves_db.was_prefetched_recently(
+            str(self.project), str(self.project / "a.txt")
+        ))
+
+    def test_was_prefetched_recently_false_for_unknown(self):
+        self.assertFalse(first_moves_db.was_prefetched_recently(
+            str(self.project), str(self.project / "never.txt")
+        ))
+
+    def test_record_hit_increments_hit_count(self):
+        ok = first_moves_db.record_hit(
+            str(self.project), str(self.project / "a.txt")
+        )
+        self.assertTrue(ok)
+        stats = first_moves_db.stats(str(self.project))
+        self.assertEqual(stats.get("total_hits"), 1)
+        self.assertEqual(stats.get("paths_with_hits"), 1)
+        # Second hit doubles the count.
+        first_moves_db.record_hit(
+            str(self.project), str(self.project / "a.txt")
+        )
+        self.assertEqual(
+            first_moves_db.stats(str(self.project))["total_hits"], 2,
+        )
+
+    def test_recent_path_frequencies_weights_hits_higher(self):
+        # Seed two paths with same observed count, only one with hits.
+        first_moves_db.record_prefetch(
+            project_root=str(self.project),
+            session_id="s2", prompt_sha256="y", intent="explore",
+            paths=[str(self.project / "b.txt")], confidence=0.9,
+        )
+        # a.txt picks up two hits, b.txt none.
+        first_moves_db.record_hit(str(self.project), str(self.project / "a.txt"))
+        first_moves_db.record_hit(str(self.project), str(self.project / "a.txt"))
+        freq = first_moves_db.recent_path_frequencies(str(self.project))
+        self.assertGreater(freq[str(self.project / "a.txt")],
+                           freq[str(self.project / "b.txt")])
+
+    def test_hit_tracker_hook_credits_when_prefetched(self):
+        env = os.environ.copy()
+        # Same trick the existing tests use: keep HOME real, just sandbox cache.
+        env["WIZARD_TOOL_CACHE_DIR"] = self.tmpdir
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS / "first_moves_hit_tracker_hook.py")],
+            input=json.dumps({
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(self.project / "a.txt")},
+                "tool_response": {"content": "anything"},
+                "cwd": str(self.project),
+            }),
+            capture_output=True, text=True, env=env, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Hit got credited.
+        self.assertEqual(
+            first_moves_db.stats(str(self.project))["total_hits"], 1,
+        )
+
+    def test_hit_tracker_hook_silent_when_disabled(self):
+        env = os.environ.copy()
+        env["WIZARD_FIRST_MOVES"] = "0"
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS / "first_moves_hit_tracker_hook.py")],
+            input=json.dumps({
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(self.project / "a.txt")},
+                "tool_response": {"content": "x"},
+                "cwd": str(self.project),
+            }),
+            capture_output=True, text=True, env=env, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0)
+        # Hit count must NOT increment when env var disables the hook.
+        self.assertEqual(
+            first_moves_db.stats(str(self.project)).get("total_hits", 0), 0,
+        )
+
+    def test_hit_tracker_hook_skips_unprefetched_path(self):
+        env = os.environ.copy()
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS / "first_moves_hit_tracker_hook.py")],
+            input=json.dumps({
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(self.project / "never.txt")},
+                "tool_response": {"content": "x"},
+                "cwd": str(self.project),
+            }),
+            capture_output=True, text=True, env=env, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0)
+        # never.txt was not prefetched ⇒ no hit row created or incremented.
+        stats = first_moves_db.stats(str(self.project))
+        self.assertEqual(stats.get("total_hits", 0), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

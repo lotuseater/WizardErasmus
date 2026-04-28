@@ -280,13 +280,36 @@ re-validation but did not block the rollout on it.
   dispatches. We default to `hint` and recommend keeping `deny` off
   until telemetry shows no regression.
 
-## What's next (deferred to v2)
+## v1.1 update — hit-tracker shipped (2026-04-28)
 
-- **Hit-tracking PostToolUse hook.** Watch what the model actually Reads
-  after the prefetch and record per-prefetch hit/miss in
-  `<repo>/.first_moves.db.path_freq`. Today the DB only tracks fires,
-  not hits. Closing this loop turns the system into a proper online
-  learner.
+The PostToolUse hit-tracker hook (`src/mcp/hooks/first_moves_hit_tracker_hook.py`)
+now closes the feedback loop. After every successful `Read`, if the path was
+prefetched in the same repo within `HIT_WINDOW_SECONDS = 30 minutes`, the
+hook calls `first_moves_db.record_hit` to bump the row's `hit_count` and
+`last_hit_at`. The `path_freq` schema gained two new columns
+(`hit_count INTEGER NOT NULL DEFAULT 0`, `last_hit_at INTEGER`). Older DBs
+auto-migrate via `ALTER TABLE` on first connection.
+
+The predictor's per-repo signal now blends both numbers:
+
+```
+score = observed * (1 + 2 * hit_rate)
+hit_rate = hit_count / observed
+```
+
+A path observed 5 times with 3 confirmed hits scores 11.0; a path observed
+5 times with zero hits stays at 5.0. Normalised to [0,1] across the result
+set. Net effect: the predictor learns to demote files it keeps prefetching
+that the model never re-reads, and promote files it learned to fetch that
+turn into reliable hits.
+
+The hook is registered in `~/.claude/settings.json` PostToolUse alongside
+`posttool_cache_hook` (same matcher: `Read|Grep|Glob|Bash|...`). Same
+kill switch as the prefetch hook (`WIZARD_FIRST_MOVES=0`). 7 new tests
+in `tests/test_first_moves.py::HitTrackerTests` cover the schema migration,
+the API, and the live hook subprocess.
+
+## What's next (deferred to v2)
 - **Embedding-NN routing.** Use the user-prompt embedding to find the
   k-nearest historical session in the corpus and reuse its first-10
   tool calls as the prediction. Costs an embedding lookup; should

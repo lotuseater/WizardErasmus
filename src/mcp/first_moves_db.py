@@ -45,11 +45,18 @@ CREATE TABLE IF NOT EXISTS prefetch_log (
 );
 CREATE INDEX IF NOT EXISTS prefetch_log_time ON prefetch_log(fired_at DESC);
 CREATE TABLE IF NOT EXISTS path_freq (
-    path TEXT PRIMARY KEY,
-    observed INTEGER NOT NULL,
-    last_seen INTEGER NOT NULL
+    path        TEXT PRIMARY KEY,
+    observed    INTEGER NOT NULL,
+    hit_count   INTEGER NOT NULL DEFAULT 0,
+    last_seen   INTEGER NOT NULL,
+    last_hit_at INTEGER
 );
 """
+
+# Hits are credited only if a Read on the path lands within this many seconds
+# of the prefetch. Beyond this, the model presumably re-discovered the path on
+# its own merits — not a win caused by our prefetch.
+HIT_WINDOW_SECONDS = 30 * 60   # 30 minutes
 
 
 def _db_path(project_root: str) -> Path | None:
@@ -70,6 +77,15 @@ def _connect(path: Path) -> sqlite3.Connection | None:
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
         c.executescript(_SCHEMA)
+        # Migrate older DBs that pre-date the hit-tracking columns.
+        for col_def in (
+            "ALTER TABLE path_freq ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE path_freq ADD COLUMN last_hit_at INTEGER",
+        ):
+            try:
+                c.execute(col_def)
+            except sqlite3.OperationalError:
+                pass
         return c
     except Exception:
         return None
@@ -131,6 +147,66 @@ def record_prefetch(
             pass
 
 
+def record_hit(project_root: str, path: str) -> bool:
+    """Credit a confirmed prefetch hit: the model just Read this path AND it
+    was prefetched within HIT_WINDOW_SECONDS. Increments `hit_count` and
+    updates `last_hit_at`. Idempotency is intentionally NOT enforced — if the
+    model re-reads the same prefetched path within the window, that's two
+    hits because the prefetch saved two re-reads.
+    """
+    if not path:
+        return False
+    db = _db_path(project_root)
+    if db is None or not db.exists():
+        return False
+    conn = _connect(db)
+    if conn is None:
+        return False
+    try:
+        now = int(time.time())
+        cur = conn.execute(
+            "UPDATE path_freq SET hit_count = hit_count + 1, last_hit_at = ? "
+            "WHERE path = ?",
+            (now, path),
+        )
+        return cur.rowcount > 0
+    except Exception:
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def was_prefetched_recently(project_root: str, path: str,
+                            *, window_seconds: int = HIT_WINDOW_SECONDS) -> bool:
+    """True iff `path` appears in `path_freq` for this repo with last_seen
+    within `window_seconds` of now. Cheap point lookup; safe on missing DB."""
+    if not path:
+        return False
+    db = _db_path(project_root)
+    if db is None or not db.exists():
+        return False
+    conn = _connect(db)
+    if conn is None:
+        return False
+    try:
+        cutoff = int(time.time()) - window_seconds
+        row = conn.execute(
+            "SELECT 1 FROM path_freq WHERE path = ? AND last_seen >= ?",
+            (path, cutoff),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def recent_path_frequencies(
     project_root: str,
     *,
@@ -138,8 +214,15 @@ def recent_path_frequencies(
     limit: int = 50,
 ) -> dict[str, float]:
     """Return {path: relative_weight} for paths observed in the last `days`.
-    Weight is `observations / max_observations`, in [0,1]. Empty dict on
-    any error or missing DB."""
+
+    Weight blends raw `observed` count with confirmed `hit_count` so paths
+    that the model actually re-read after we prefetched them rise to the top.
+    Formula:  score = observed * (1 + 2 * hit_rate),  where
+              hit_rate = hit_count / observed.
+    A path observed 5 times with 3 confirmed hits scores 5 * (1 + 2*0.6) =
+    11, while a 5-times-observed-zero-hits path scores 5. Normalised to
+    [0,1] against the heaviest score in the result set.
+    """
     db = _db_path(project_root)
     if db is None or not db.exists():
         return {}
@@ -149,7 +232,7 @@ def recent_path_frequencies(
     try:
         cutoff = int(time.time()) - days * 86400
         rows = conn.execute(
-            "SELECT path, observed FROM path_freq "
+            "SELECT path, observed, COALESCE(hit_count, 0) FROM path_freq "
             "WHERE last_seen >= ? "
             "ORDER BY observed DESC LIMIT ?",
             (cutoff, limit),
@@ -163,8 +246,14 @@ def recent_path_frequencies(
             pass
     if not rows:
         return {}
-    max_obs = max(r[1] for r in rows) or 1
-    return {path: (count / max_obs) for path, count in rows}
+    scored: list[tuple[str, float]] = []
+    for path, observed, hits in rows:
+        observed = max(int(observed or 0), 1)
+        hit_rate = (int(hits or 0) / observed)
+        score = observed * (1.0 + 2.0 * hit_rate)
+        scored.append((path, score))
+    max_score = max((s for _, s in scored), default=1.0) or 1.0
+    return {path: (s / max_score) for path, s in scored}
 
 
 def stats(project_root: str) -> dict:
@@ -181,10 +270,19 @@ def stats(project_root: str) -> dict:
         last_fired = conn.execute(
             "SELECT MAX(fired_at) FROM prefetch_log"
         ).fetchone()[0]
+        total_hits = conn.execute(
+            "SELECT COALESCE(SUM(hit_count), 0) FROM path_freq"
+        ).fetchone()[0]
+        paths_with_hits = conn.execute(
+            "SELECT COUNT(*) FROM path_freq WHERE hit_count > 0"
+        ).fetchone()[0]
         return {
             "db_path": str(db),
             "total_fires": total_fires,
             "unique_paths": unique_paths,
+            "paths_with_hits": paths_with_hits,
+            "total_hits": total_hits,
+            "hit_rate": (total_hits / max(unique_paths, 1)) if unique_paths else 0.0,
             "last_fired": last_fired,
         }
     except Exception:
