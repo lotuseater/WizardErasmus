@@ -1310,10 +1310,59 @@ def vscode_ocr_read(args):
     return run_dab_vscode("ocr_read", args["hwnd"])
 
 
-@tool("vscode_ocr_terminal", "OCR just the terminal area of VS Code (bottom ~300px)",
-      {"hwnd": {"type": "number"}}, ["hwnd"])
+@tool("vscode_ocr_terminal",
+      "Read the VS Code terminal pane. Prefers the wizard pwsh control "
+      "pipe (live console buffer, no OCR) when the window hosts a wizard "
+      "pwsh; falls back to OCR otherwise.",
+      {"hwnd": {"type": "number"},
+       "prefer_pwsh": {"type": "boolean",
+                       "description": "Try wizard pwsh client.read() first. "
+                                      "Default true on Windows."}},
+      ["hwnd"])
 def vscode_ocr_terminal(args):
-    return run_dab_vscode("ocr_terminal", args["hwnd"])
+    hwnd = args["hwnd"]
+    prefer_pwsh = bool(args.get("prefer_pwsh", True))
+    if prefer_pwsh and os.name == "nt":
+        # Resolve the VS Code window's owner PID via DAB, then walk its
+        # descendants for a wizard pwsh whose pipe is registered. Live
+        # console buffer reads are cheaper and crisper than OCR.
+        owner_pid = 0
+        try:
+            window_info = run_dab("get_window_info", hwnd) or {}
+            owner_pid = int(window_info.get("pid") or 0)
+        except Exception:
+            owner_pid = 0
+        if owner_pid:
+            try:
+                from ai_wrappers._dab_bridge import (
+                    _candidate_console_pids,
+                    _native_pwsh_pipe_for_pid,
+                    _native_pwsh_read,
+                )
+                for pid in _candidate_console_pids(owner_pid):
+                    pipe = _native_pwsh_pipe_for_pid(pid)
+                    if not pipe:
+                        continue
+                    resp = _native_pwsh_read(pipe)
+                    if not isinstance(resp, dict):
+                        continue
+                    text = resp.get("text") or ""
+                    if not text and isinstance(resp.get("lines"), list):
+                        text = "\n".join(str(l) for l in resp["lines"])
+                    if text:
+                        return {
+                            "status": "ok",
+                            "text": text,
+                            "raw_output": text,
+                            "read_channel": "pwsh_console_read",
+                            "pwsh_pid": pid,
+                        }
+            except Exception:
+                pass
+    result = run_dab_vscode("ocr_terminal", hwnd)
+    if isinstance(result, dict):
+        result.setdefault("read_channel", "dab_ocr")
+    return result
 
 
 # ═══════════════════════════════════════════════════════════════════════
