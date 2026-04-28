@@ -55,6 +55,7 @@ class WizardSessionInfo:
     executable: str
     started_at: str
     is_alive: bool
+    protocol: int = 0
 
     @classmethod
     def from_record(cls, record: dict) -> "WizardSessionInfo":
@@ -65,6 +66,7 @@ class WizardSessionInfo:
             executable=str(record.get("executable", "")),
             started_at=str(record.get("startedAt", "")),
             is_alive=False,  # filled in by list_sessions()
+            protocol=int(record.get("protocol", 0) or 0),
         )
 
 
@@ -267,6 +269,17 @@ class WizardPwshClient:
 
     def read(self, max_lines: int = 120) -> dict:
         return self._send({"command": "read", "maxLines": max_lines})
+
+    def read_structured(self, max_lines: int = 200) -> dict:
+        """Structured read (γ3, 2026-04-29) — returns the console buffer
+        as `[{lineNum, type, text}]` where `type` is `prompt|output|error`.
+
+        Drives smarter loop classifier behaviour without OCR. Falls
+        back to `{status: 'error', error: 'unknown_command'}` on older
+        servers that don't recognise the verb — caller can then use
+        `read()` for flat text.
+        """
+        return self._send({"command": "read.structured", "maxLines": max_lines})
 
     def write(self, text: str, submit: bool = False) -> dict:
         return self._send({"command": "write", "text": text, "submit": submit})
