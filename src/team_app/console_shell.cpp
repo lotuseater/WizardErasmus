@@ -3058,13 +3058,22 @@ void ConsoleShell::restoreAgentVisibleStatus(const std::string& agent_id) {
 }
 
 bool ConsoleShell::agentHasActiveOrPendingTurn(const std::string& agent_id) const {
+    // Why: must check pending_agent_resumes BEFORE the session lookup. When a
+    // launcher (e.g. gemini) fails to start, no runtime::Session is created
+    // but a PendingResume entry is queued. If we returned false on the
+    // session-not-found branch, ensurePhaseCriticalTurnActive would believe
+    // erasmus has no pending turn and would route a fresh planning prompt on
+    // every state-audit tick (~5s), trapping the run in a planning↔paused
+    // oscillation indefinitely (Apr 28 user report: gemini Hi prompt loops
+    // forever after gemini-startup-could-not-complete). Match the order in
+    // AppWindow::agentHasActiveOrPendingTurn (app_window.cpp:2645).
+    if (wf_->pending_agent_resumes.contains(agent_id)) {
+        return true;
+    }
     if (!host_) return false;
     runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
     if (!session) {
         return false;
-    }
-    if (wf_->pending_agent_resumes.contains(agent_id)) {
-        return true;
     }
     if (session->hasFinishedRun() && !session->completionHandled()) {
         return true;

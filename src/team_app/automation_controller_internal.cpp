@@ -265,14 +265,22 @@ std::optional<std::filesystem::path> tryClaimAutomationCommand(
             continue;
         }
 
+        // Why: command_path.u8string() returns a temporary std::u8string;
+        // calling .begin() and .end() on TWO separate temporaries gave
+        // iterators into different objects, tripping MSVC debug-STL
+        // _Verify_range and crashing the GUI's automation poll-tick (Apr 28
+        // user report: GUI crashed inside readAutomationCommandDirect during
+        // gemini-paused soak). Save the u8string to a local first, then
+        // convert via a single iterator pair from the same container.
+        const std::u8string command_path_u8 = command_path.u8string();
         appendAutomationSkipEvent(events_path,
                                   now_ms,
                                   "claim_failed",
                                   -1,
-                                  command_path.u8string().empty()
+                                  command_path_u8.empty()
                                       ? rename_ec.message()
-                                      : (std::string(command_path.u8string().begin(),
-                                                     command_path.u8string().end()) +
+                                      : (std::string(command_path_u8.begin(),
+                                                     command_path_u8.end()) +
                                          " | " + rename_ec.message()));
         return std::nullopt;
     }
@@ -299,12 +307,15 @@ std::optional<std::string> readClaimedAutomationCommand(
 
         std::error_code exists_ec;
         if (std::filesystem::exists(claimed_path, exists_ec) && !exists_ec) {
+            // See `claim_failed` branch above — same temporary-iterator
+            // hazard, same fix.
+            const std::u8string claimed_path_u8 = claimed_path.u8string();
             appendAutomationSkipEvent(events_path,
                                       now_ms,
                                       "open_failed",
                                       -1,
-                                      std::string(claimed_path.u8string().begin(),
-                                                  claimed_path.u8string().end()));
+                                      std::string(claimed_path_u8.begin(),
+                                                  claimed_path_u8.end()));
         }
         return std::nullopt;
     }
@@ -331,12 +342,15 @@ std::optional<std::string> readAutomationCommandDirect(
 
         std::error_code exists_ec;
         if (std::filesystem::exists(command_path, exists_ec) && !exists_ec) {
+            // See `claim_failed` branch above — same temporary-iterator
+            // hazard, same fix.
+            const std::u8string command_path_u8 = command_path.u8string();
             appendAutomationSkipEvent(events_path,
                                       now_ms,
                                       "open_failed",
                                       -1,
-                                      std::string(command_path.u8string().begin(),
-                                                  command_path.u8string().end()));
+                                      std::string(command_path_u8.begin(),
+                                                  command_path_u8.end()));
         }
         return std::nullopt;
     }
