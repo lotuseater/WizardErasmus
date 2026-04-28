@@ -2649,6 +2649,135 @@ class TestSimpleHiPromptDoesNotCrash(TimeoutTestCase):
             clean_auto_files(prefix)
 
 
+class TestSimpleHiPromptWithFailingLauncherDoesNotCrash(TimeoutTestCase):
+    """Memo §17 acceptance, failing-dispatch variant: when the configured
+    launcher (here Gemini) cannot start its CLI, the team app must take the
+    orderly 'Erasmus paused before <cli> could start' branch in
+    routePromptToAgent and NOT crash on the subsequent state-audit timer
+    tick. This is the regression test for the Apr 27 Hi-prompt crash:
+    findTreeItemByIdLocal in app_window_terminal_selection.cpp dereferenced
+    a tree-item lParam (a const char*) as if it were a const std::string*,
+    AV-ing in std::string::compare → memcmp(NULL, "erasmus", 7) on the
+    state-audit retry path. The original smoke uses the fake (custom-legacy)
+    backend whose dispatch always succeeds, so the failed-dispatch retry
+    branch was never exercised. This test deliberately wires the gemini
+    command to a script that exits non-zero so dispatch fails for sure.
+    """
+
+    def test_simple_hi_with_failing_gemini_does_not_crash(self):
+        prefix = make_automation_prefix("hi_failgem")
+        fail_script = ROOT / "src" / "team_app" / "_repro_fail_gemini.py"
+        fail_script.write_text(
+            "import sys\n"
+            "sys.stderr.write('intentional gemini failure for failing-launcher smoke\\n')\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        # Why: the AV in findTreeItemByIdLocal goes through the unhandled
+        # exception filter which writes %TEMP%\wizard_team_app_crash.dmp and
+        # *then* raises a modal MessageBox — proc.poll() can stay None on
+        # x64 because the WndProc-originated exception is not always fatal
+        # to the process. The only reliable structural signal is the
+        # presence of a fresh crash dump, so we delete any pre-existing one
+        # and assert no new one appears during the run.
+        crash_dump = Path(os.environ.get("TEMP", r"C:\Users\Oleh\AppData\Local\Temp")) / "wizard_team_app_crash.dmp"
+        try:
+            crash_dump.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            proc = launch_app(
+                automation_prefix=prefix,
+                extra_env={
+                    "WIZARD_TEAM_APP_GEMINI_COMMAND": f'python "{fail_script}"',
+                },
+            )
+            client = AutomationClient(prefix)
+            try:
+                set_team_mode(client, "full")
+                self.assertEqual(
+                    client.ui_select_combo("launcher", 4)["status"], "ok",
+                    "select gemini launcher (preset index 4)")
+                self.assertEqual(client.ui_set_check("danger", True)["status"], "ok")
+
+                self.assertEqual(client.ui_set_text("prompt", "Hi")["status"], "ok")
+                self.assertEqual(client.ui_click("go")["status"], "ok")
+                approve_trust_if_prompted(client, timeout=PIPELINE_TIMEOUT)
+
+                # Wait for the orderly failure branch: Erasmus pauses with the
+                # "<cli> startup could not complete" detail. This is the chat
+                # line emitted by team_workflow_dispatch.cpp:103.
+                paused_snap = client.wait_for(
+                    lambda current: (current.get("agent_status_by_agent") or {}).get("erasmus") == "paused",
+                    PIPELINE_TIMEOUT,
+                    "Erasmus never reached paused state with failing gemini launcher",
+                )
+                self.assertEqual(paused_snap.get("phase"), "planning", paused_snap)
+                self.assertIsNone(proc.poll(),
+                                  "GUI exited as soon as launcher failed — pre-fix crash signature")
+
+                chat = client.get_chat()
+                chat_text = "\n".join(line.get("text", "") for line in chat if isinstance(line, dict))
+                self.assertIn("Erasmus paused before", chat_text,
+                              f"missing failure-branch chat line: {chat_text[:600]}")
+
+                # Walk every primary tab — exercises onTerminalAgentRouted
+                # via tree refresh and selection sync, which is where the
+                # original AV fired.
+                for tab_index in (0, 1, 2):
+                    self.assertEqual(client.ui_select_tab("tab", tab_index)["status"], "ok",
+                                     f"tab switch {tab_index} failed")
+                    tab_snap = client.snapshot()
+                    self.assertEqual(tab_snap.get("tab"), tab_index, tab_snap)
+                    self.assertIsNone(proc.poll(),
+                                      f"GUI exited after switching to tab {tab_index}")
+
+                # Soak through the state-audit timer window. The original
+                # crash fired from runStateConsistencyAudit →
+                # ensurePhaseCriticalTurnActive → routePromptToAgent →
+                # onTerminalAgentRouted, on the first audit tick after the
+                # failed dispatch. Hold for ~12s to cover at least one full
+                # audit cycle, then assert the GUI is still alive.
+                deadline = time.time() + 12
+                while time.time() < deadline:
+                    self.assertIsNone(proc.poll(),
+                                      "GUI exited during state-audit soak — pre-fix crash recurred")
+                    time.sleep(0.5)
+
+                # Snapshot, chat, and summary must still be readable after
+                # the soak (would be impossible if the GUI crashed).
+                final_snap = client.snapshot()
+                self.assertEqual(final_snap.get("status"), "ok", final_snap)
+                self.assertGreater(final_snap.get("hwnd", 0), 0, final_snap)
+                summary_text = client.control_text("summary")
+                self.assertIsInstance(summary_text, str)
+                self.assertTrue(summary_text.strip(),
+                                "summary control should not be empty after pause")
+
+                # Structural assertion: no minidump must be written during
+                # the run. The unhandled exception filter at main.cpp:37
+                # writes this file on AV; absence of the file is the only
+                # reliable proof that no AV occurred.
+                self.assertFalse(
+                    crash_dump.exists(),
+                    f"crash dump appeared at {crash_dump} — Hi prompt with "
+                    f"failing gemini regressed the findTreeItemByIdLocal AV",
+                )
+            finally:
+                try:
+                    client.ui_invoke("close_app")
+                    proc.wait(timeout=15)
+                except Exception:
+                    pass
+                kill_app(proc)
+                clean_auto_files(prefix)
+        finally:
+            try:
+                fail_script.unlink()
+            except Exception:
+                pass
+
+
 @unittest.skip(
     "Multi-worker file-write smoke against the fake backend now drives "
     "Erasmus into 'paused turn is queued for resume' (so the layer-5 fix "

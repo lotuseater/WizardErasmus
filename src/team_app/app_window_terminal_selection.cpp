@@ -17,15 +17,20 @@ using team_app::trimCopy;
 
 HTREEITEM findTreeItemByIdLocal(HWND tree, HTREEITEM item, const std::string& id) {
     while (item) {
-        wchar_t buffer[256] = {};
         TVITEMW tv{};
-        tv.mask = TVIF_TEXT | TVIF_PARAM;
+        tv.mask = TVIF_PARAM;
         tv.hItem = item;
-        tv.pszText = buffer;
-        tv.cchTextMax = static_cast<int>(std::size(buffer));
-        TreeView_GetItem(tree, &tv);
-        if (tv.lParam != 0 && reinterpret_cast<const std::string*>(tv.lParam)->compare(id) == 0) {
-            return item;
+        if (TreeView_GetItem(tree, &tv)) {
+            // Why: app_window_layout.cpp::refreshTree stores lParam as
+            // tree_item_agent_ids_.back().c_str() — a const char*, not a
+            // std::string*. Reinterpreting as std::string* hits an AV in
+            // string::compare when MSVC's SSO layout is read out of sync
+            // with the underlying char buffer (Apr 27 Hi-prompt crash dump:
+            // findTreeItemByIdLocal+0xe8 → memcmp(NULL, "erasmus", 7)).
+            auto* current = reinterpret_cast<const char*>(tv.lParam);
+            if (current && id == current) {
+                return item;
+            }
         }
         if (HTREEITEM child = TreeView_GetChild(tree, item)) {
             if (HTREEITEM found = findTreeItemByIdLocal(tree, child, id)) {
