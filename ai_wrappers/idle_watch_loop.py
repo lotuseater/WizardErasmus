@@ -840,6 +840,109 @@ def discover_target_pwsh_pid(
     return int(candidates[0].get("pid") or 0)
 
 
+def _parse_iso_timestamp_to_age_seconds(iso_text: str, *, now_fn: Callable[[], float] = time.time) -> Optional[float]:
+    """Return seconds-since-now for an ISO8601 timestamp; None on parse failure.
+
+    Tolerates both the .NET `o` format (`2026-04-28T14:30:45.1234567+03:00`)
+    and the basic `2026-04-28T14:30:45Z` shape. Negative deltas (clock skew
+    / future timestamps) are clamped to 0.
+    """
+    text = (iso_text or "").strip()
+    if not text:
+        return None
+    # Truncate sub-second precision below 6 digits so fromisoformat accepts it.
+    if "." in text:
+        head, _, tail = text.partition(".")
+        # tail looks like "1234567+03:00" — split off the timezone.
+        for marker in ("+", "-", "Z"):
+            idx = tail.find(marker)
+            if idx >= 0 and idx > 0:
+                frac, tz = tail[:idx], tail[idx:]
+                tail = frac[:6] + tz
+                break
+        text = f"{head}.{tail}"
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        # Treat as UTC if naive — safer than assuming local.
+        parsed = parsed.replace(tzinfo=ZoneInfo("UTC"))
+    delta = now_fn() - parsed.timestamp()
+    return max(0.0, float(delta))
+
+
+def _build_pwsh_freshness_probe(
+    pwsh_pid: int,
+    *,
+    client_factory: Optional[Callable[[int], object]] = None,
+    now_fn: Callable[[], float] = time.time,
+) -> Optional[Callable[[Optional[str]], Optional[float]]]:
+    """Return a probe that reports seconds since last pwsh activity.
+
+    The probe takes an optional current-buffer hash (so it can also report
+    "0.0" when the console buffer changed since the previous call, even
+    if pwsh's runspace history didn't move). Returns:
+
+    - 0.0   → activity detected since last probe (history++ or buffer
+              hash differs)
+    - float → seconds since `lastRequestAt` per status.extended
+    - None  → probe could not run (no client / pipe error / unparseable
+              timestamp). Caller falls back to OCR-only logic.
+
+    Used by the silent-tick path to suppress over-frequent "go on" when
+    pwsh tells us the agent is actually doing work even though OCR
+    snapshots stay flat.
+    """
+    if pwsh_pid <= 0:
+        return None
+    if client_factory is None:
+        client_cls, _err = _import_wizard_pwsh_client()
+        if client_cls is None:
+            return None
+        client_factory = lambda pid: client_cls(pid=pid)  # type: ignore[misc]
+    try:
+        client = client_factory(pwsh_pid)
+    except Exception:
+        return None
+
+    state = {"history": None, "buffer_hash": None}
+
+    def probe(current_buffer_hash: Optional[str] = None) -> Optional[float]:
+        try:
+            ext = client.status_extended()
+        except Exception:
+            return None
+        if not isinstance(ext, dict):
+            return None
+        history_raw = ext.get("historyCount")
+        try:
+            history = int(history_raw) if history_raw is not None else None
+        except (TypeError, ValueError):
+            history = None
+        history_changed = (
+            state["history"] is not None
+            and history is not None
+            and history != state["history"]
+        )
+        state["history"] = history
+        buffer_changed = (
+            current_buffer_hash is not None
+            and state["buffer_hash"] is not None
+            and current_buffer_hash != state["buffer_hash"]
+        )
+        if current_buffer_hash is not None:
+            state["buffer_hash"] = current_buffer_hash
+        if history_changed or buffer_changed:
+            return 0.0
+        last_at = str(ext.get("lastRequestAt") or "")
+        return _parse_iso_timestamp_to_age_seconds(last_at, now_fn=now_fn)
+
+    return probe
+
+
 def _build_wizard_pwsh_observer(
     pwsh_pid: int,
     *,
@@ -968,6 +1071,14 @@ class IdleWatchLoop:
     session_id: str = ""  # used for wake-signal subscription + sentinel path
     wake_pipe_name: str = ""  # explicit override for the wake-signal pipe
     post_wake_retry_delay: float = DEFAULT_POST_WAKE_RETRY_DELAY  # Fix 4
+    # Revision 3: optional freshness probe (status.extended-backed). When
+    # set, the silent-tick path consults it before nudging — if pwsh says
+    # the runspace OR console buffer changed in the last `period`
+    # seconds, the nudge is suppressed and silence_start is reset.
+    freshness_probe: Optional[Callable[[Optional[str]], Optional[float]]] = None
+    # Telemetry sink — when set, IdleWatchLoop.tick publishes
+    # wizard.loop.tick.complete and rate-limit transitions through it.
+    signal_emit: Optional[Callable[[str, dict], None]] = None
     baseline: Optional[str] = None
     nudge_count: int = 0
     menu_answer_count: int = 0
@@ -987,6 +1098,26 @@ class IdleWatchLoop:
     def _record(self, kind: str) -> None:
         self.last_event = kind
         self.history.append((self.clock(), kind))
+
+    def _emit(self, topic: str, data: dict) -> None:
+        """Best-effort telemetry emit through the configured signal sink.
+
+        Failures are silent — telemetry is observability sugar, not load-
+        bearing. When `signal_emit` is None (no wizard pwsh pipe wired),
+        nothing happens.
+        """
+        if self.signal_emit is None:
+            return
+        try:
+            payload = dict(data)
+        except Exception:
+            payload = {"raw": str(data)}
+        if self.session_id and "session_id" not in payload:
+            payload["session_id"] = self.session_id
+        try:
+            self.signal_emit(topic, payload)
+        except Exception:
+            pass
 
     def _status(self, message: str) -> None:
         if self.status_fn is not None:
@@ -1204,6 +1335,10 @@ class IdleWatchLoop:
             margin=self.rate_limit_retry_margin,
         )
         self._status(f"Rate limit visible; sleep {delay:.0f}s before retry")
+        self._emit("wizard.loop.rate_limited", {
+            "parsed_delay_s": float(delay),
+            "at": time.time(),
+        })
         woken = self._interruptible_sleep(delay)
         if woken:
             self._status("Sleep interrupted by wake channel")
@@ -1217,6 +1352,10 @@ class IdleWatchLoop:
         # agent missed the input on focus change.
         self.post_wake_retry_at = self.clock() + max(0.0, self.post_wake_retry_delay)
         self.post_wake_baseline = self.observer()
+        self._emit("wizard.loop.rate_limit.cleared", {
+            "woken_externally": bool(woken),
+            "at": time.time(),
+        })
 
     def effective_poll_period(self) -> float:
         """Short poll cadence when a menu detector is wired up, else period.
@@ -1262,7 +1401,28 @@ class IdleWatchLoop:
         self.nudge_count += 1
 
     def tick(self) -> str:
-        """Run one sleep→observe→decide cycle and return the event kind."""
+        """Run one sleep→observe→decide cycle and return the event kind.
+
+        Wraps the legacy `_tick_impl` so we can emit the
+        `wizard.loop.tick.complete` telemetry signal exactly once per
+        tick regardless of which return path fires inside the
+        decision tree. Behavior of the legacy impl is unchanged.
+        """
+        tick_start = self.clock()
+        event = self._tick_impl()
+        try:
+            duration_ms = int(max(0.0, self.clock() - tick_start) * 1000)
+        except Exception:
+            duration_ms = 0
+        self._emit("wizard.loop.tick.complete", {
+            "event_kind": event,
+            "duration_ms": duration_ms,
+            "nudge_count": int(self.nudge_count),
+            "menu_answer_count": int(self.menu_answer_count),
+        })
+        return event
+
+    def _tick_impl(self) -> str:
         first_observation = self.baseline is None
         if self.baseline is None:
             self.baseline = self.observer()
@@ -1419,6 +1579,10 @@ class IdleWatchLoop:
         silence_duration = self.clock() - self.silence_start
         idle_prompt_timeout = min(self.period, max(0.0, self.prompt_idle_timeout))
         if self._looks_like_idle_prompt(current) and silence_duration >= idle_prompt_timeout:
+            if self._freshness_says_recent_activity(current):
+                self.silence_start = self.clock()
+                self._record("activity_detected_via_pwsh")
+                return "activity_detected_via_pwsh"
             self._inject_nudge()
             self.baseline = self.observer()
             self._refresh_menu_tracking(self.baseline)
@@ -1429,6 +1593,13 @@ class IdleWatchLoop:
             self._record("silent_wait")
             return "silent_wait"
 
+        if self._freshness_says_recent_activity(current):
+            # pwsh's status.extended says the runspace OR console buffer
+            # changed in the last `period` seconds → suppress the nudge,
+            # treat this as a "changed" event for the silence timer.
+            self.silence_start = self.clock()
+            self._record("activity_detected_via_pwsh")
+            return "activity_detected_via_pwsh"
         self._inject_nudge()
         # Refresh the baseline so our own typing does not register as new
         # output on the next tick.
@@ -1437,6 +1608,29 @@ class IdleWatchLoop:
         self.silence_start = self.clock()
         self._record("injected")
         return "injected"
+
+    def _freshness_says_recent_activity(self, current_snapshot: str) -> bool:
+        """Consult the wizard pwsh freshness probe; return True when pwsh
+        reports activity within `period` seconds. False when no probe is
+        wired or when pwsh says the runspace has been idle longer.
+        """
+        if self.freshness_probe is None:
+            return False
+        # Hash a stable suffix of the snapshot — last 4KB is enough to
+        # detect output growth without sensitivity to scrollback drift.
+        tail = (current_snapshot or "")[-4096:]
+        try:
+            import hashlib
+            buffer_hash = hashlib.md5(tail.encode("utf-8", errors="replace")).hexdigest()
+        except Exception:
+            buffer_hash = None
+        try:
+            age = self.freshness_probe(buffer_hash)
+        except Exception:
+            return False
+        if age is None:
+            return False
+        return age < self.period
 
     def run(
         self,
@@ -2805,9 +2999,37 @@ def run_cli(argv: Sequence[str]) -> int:
     # agent was actively producing output ("go on too often" bug,
     # 2026-04-28). Falls back to DAB when no wizard pwsh PID can be
     # discovered or when the pwsh call fails.
+    # Build a best-effort signal-emit sink that publishes through the
+    # loop driver's parent wizard pwsh pipe (recorded earlier when the
+    # session_id was registered). Falls silent when no pipe is reachable.
+    signal_emit: Optional[Callable[[str, dict], None]] = None
+    driver_pipe = (os.environ.get("WIZARD_PWSH_CONTROL_PIPE") or "").strip()
+    if driver_pipe:
+        client_cls, _err = _import_wizard_pwsh_client()
+        if client_cls is not None:
+            try:
+                _telemetry_client = client_cls(pipe_name=driver_pipe)
+
+                def _emit_via_driver_pipe(topic: str, data: dict) -> None:
+                    try:
+                        _telemetry_client.publish_signal(topic, data)
+                    except Exception:
+                        pass
+
+                signal_emit = _emit_via_driver_pipe
+            except Exception:
+                signal_emit = None
+
+    freshness_probe: Optional[Callable[[Optional[str]], Optional[float]]] = None
     if args.mode == "dab" and args.session_id:
         target_pwsh_pid = discover_target_pwsh_pid(session_id=args.session_id)
         if target_pwsh_pid:
+            freshness_probe = _build_pwsh_freshness_probe(target_pwsh_pid)
+            if freshness_probe is not None:
+                emit_loop_status(
+                    f"Wizard-pwsh freshness probe enabled (target pid={target_pwsh_pid}); "
+                    f"silent-tick nudges suppressed when pwsh reports recent activity."
+                )
             pwsh_observe = _build_wizard_pwsh_observer(target_pwsh_pid)
             if pwsh_observe is not None:
                 dab_observe = observer
@@ -2931,6 +3153,8 @@ def run_cli(argv: Sequence[str]) -> int:
         status_fn=emit_loop_status,
         session_id=args.session_id or "",
         post_wake_retry_delay=args.post_wake_retry_delay,
+        freshness_probe=freshness_probe,
+        signal_emit=signal_emit,
     )
     loop.run(max_ticks=args.max_ticks, max_seconds=args.max_seconds)
     return 0

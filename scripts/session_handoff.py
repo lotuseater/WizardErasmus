@@ -557,11 +557,29 @@ def _native_for_process_tree(
 
 
 def _discover_native_powershell() -> list[dict[str, Any]]:
+    """Wraps `wizard_pwsh_client.list_sessions()` (audit §4.1).
+
+    Migrated 2026-04-28 from the legacy `pwsh_control` adapter; returns
+    the same plain-dict shape so downstream code keeps working.
+    """
     try:
-        from ai_wrappers import pwsh_control
+        from ai_wrappers.wizard_pwsh_client import list_sessions
     except Exception:
         return []
-    return pwsh_control.discover_sessions()
+    rows: list[dict[str, Any]] = []
+    try:
+        for info in list_sessions():
+            rows.append({
+                "pid": int(getattr(info, "pid", 0) or 0),
+                "pipe": str(getattr(info, "pipe_name", "") or ""),
+                "cwd": str(getattr(info, "cwd", "") or ""),
+                "executable": str(getattr(info, "executable", "") or ""),
+                "started_at": str(getattr(info, "started_at", "") or ""),
+                "is_alive": bool(getattr(info, "is_alive", False)),
+            })
+    except Exception:
+        return rows
+    return rows
 
 
 def terminal_inventory(*, include_text: bool = False) -> dict[str, Any]:
@@ -772,25 +790,35 @@ def powershell_control(
     max_lines: int = 120,
 ) -> dict[str, Any]:
     try:
-        from ai_wrappers import pwsh_control
+        from ai_wrappers.wizard_pwsh_client import (
+            WizardPwshClient,
+            WizardPwshError,
+            list_sessions,
+        )
     except Exception as exc:
         return {"status": "error", "error": "import_failed", "message": str(exc)}
     if not pipe and pid:
-        for session in pwsh_control.discover_sessions():
-            try:
-                if int(session.get("pid")) == int(pid):
-                    pipe = str(session.get("pipe") or "")
+        try:
+            for info in list_sessions():
+                if int(getattr(info, "pid", 0) or 0) == int(pid):
+                    pipe = str(getattr(info, "pipe_name", "") or "")
                     break
-            except (TypeError, ValueError):
-                continue
+        except (TypeError, ValueError):
+            pass
     if not pipe:
         return {"status": "error", "error": "missing_pipe", "message": "pass --pipe or --pid for a native PowerShell session"}
-    if op == "status":
-        return pwsh_control.status(pipe)
-    if op == "read":
-        return pwsh_control.read(pipe, max_lines=max_lines)
-    if op == "write":
-        return pwsh_control.write(pipe, text, submit=True)
+    try:
+        client = WizardPwshClient(pipe_name=pipe, connect_timeout_ms=3000)
+        if op == "status":
+            return client.status()
+        if op == "read":
+            return client.read(max_lines=max_lines)
+        if op == "write":
+            return client.write(text, submit=True)
+    except WizardPwshError as exc:
+        return {"status": "error", "error": "transport", "message": str(exc)}
+    except Exception as exc:
+        return {"status": "error", "error": "client_failure", "message": str(exc)}
     return {"status": "error", "error": "unknown_op", "op": op}
 
 

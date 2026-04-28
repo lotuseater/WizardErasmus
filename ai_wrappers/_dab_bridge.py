@@ -395,35 +395,54 @@ def _candidate_console_pids(root_pid: int | None) -> list[int]:
 
 
 def _native_pwsh_pipe_for_pid(pid: int | None) -> str:
+    """Resolve a wizard pwsh pipe name from PID via the canonical client.
+
+    Migrated 2026-04-28 from the legacy `pwsh_control` adapter (audit
+    §4.1 recommendation A) to `wizard_pwsh_client.list_sessions()`.
+    """
     if not pid:
         return ""
     try:
-        from ai_wrappers import pwsh_control
+        from ai_wrappers.wizard_pwsh_client import list_sessions
     except Exception:
         return ""
-    for session in pwsh_control.discover_sessions():
-        try:
-            if int(session.get("pid")) == int(pid):
-                return str(session.get("pipe") or "")
-        except (TypeError, ValueError):
-            continue
+    try:
+        for session in list_sessions():
+            if int(getattr(session, "pid", 0) or 0) == int(pid):
+                return str(getattr(session, "pipe_name", "") or "")
+    except (TypeError, ValueError):
+        return ""
     return ""
 
 
 def _native_pwsh_write(pipe: str, text: str, *, submit: bool) -> Dict:
     try:
-        from ai_wrappers import pwsh_control
+        from ai_wrappers.wizard_pwsh_client import WizardPwshClient, WizardPwshError
     except Exception as exc:
         return {"status": "error", "error": "import_failed", "message": str(exc)}
-    return pwsh_control.write(pipe, text, submit=submit, timeout_ms=3000)
+    try:
+        client = WizardPwshClient(pipe_name=pipe, connect_timeout_ms=3000)
+        resp = client.write(text, submit=submit)
+    except WizardPwshError as exc:
+        return {"status": "error", "error": "transport", "message": str(exc)}
+    except Exception as exc:
+        return {"status": "error", "error": "client_failure", "message": str(exc)}
+    return resp if isinstance(resp, dict) else {"status": "ok", "result": resp}
 
 
 def _native_pwsh_read(pipe: str) -> Dict:
     try:
-        from ai_wrappers import pwsh_control
+        from ai_wrappers.wizard_pwsh_client import WizardPwshClient, WizardPwshError
     except Exception as exc:
         return {"status": "error", "error": "import_failed", "message": str(exc)}
-    return pwsh_control.read(pipe, max_lines=120, timeout_ms=3000)
+    try:
+        client = WizardPwshClient(pipe_name=pipe, connect_timeout_ms=3000)
+        resp = client.read(max_lines=120)
+    except WizardPwshError as exc:
+        return {"status": "error", "error": "transport", "message": str(exc)}
+    except Exception as exc:
+        return {"status": "error", "error": "client_failure", "message": str(exc)}
+    return resp if isinstance(resp, dict) else {"status": "ok", "result": resp}
 
 
 def build_dab_injector(

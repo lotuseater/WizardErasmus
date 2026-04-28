@@ -2863,6 +2863,295 @@ def test_build_wizard_pwsh_injector_returns_false_on_write_failure():
     assert inject("go on") is False
 
 
+def test_loop_emits_tick_complete_when_signal_sink_set():
+    """Every tick must publish wizard.loop.tick.complete with event_kind
+    + duration_ms + session_id when signal_emit is wired."""
+    fc = FakeClock()
+    snapshots = ["IDLE-PROMPT"] * 10
+    state = {"i": 0}
+    def observer():
+        i = state["i"]; state["i"] = min(i + 1, len(snapshots) - 1)
+        return snapshots[i]
+
+    emits: list[tuple[str, dict]] = []
+    loop = iwl.IdleWatchLoop(
+        observer=observer,
+        injector=lambda _t: None,
+        nudge="go on",
+        period=10.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        provider="codex",
+        session_id="sess-tel-1",
+        signal_emit=lambda t, d: emits.append((t, dict(d))),
+    )
+    loop.silence_start = -100.0
+    loop.baseline = "IDLE-PROMPT"
+    loop.tick()
+    tick_topics = [t for t, _ in emits]
+    assert "wizard.loop.tick.complete" in tick_topics
+    payload = next(d for t, d in emits if t == "wizard.loop.tick.complete")
+    assert payload.get("session_id") == "sess-tel-1"
+    assert "event_kind" in payload
+    assert "duration_ms" in payload
+
+
+def test_loop_emits_rate_limited_then_cleared_pair():
+    """_recover_rate_limit must emit rate_limited before the sleep and
+    rate_limit.cleared after the post-sleep nudge fires."""
+    fc = FakeClock()
+    snapshots = ["You've hit your limit · resets 9:10am (Europe/Kiev)"] * 30
+    state = {"i": 0}
+    def observer():
+        i = state["i"]; state["i"] = min(i + 1, len(snapshots) - 1)
+        return snapshots[i]
+
+    emits: list[tuple[str, dict]] = []
+    loop = iwl.IdleWatchLoop(
+        observer=observer,
+        injector=lambda _t: None,
+        nudge="go on",
+        period=300.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        menu_detector=iwl.default_menu_detector,
+        provider="claude",
+        rate_limit_retry_margin=0.0,
+        session_id="sess-tel-2",
+        signal_emit=lambda t, d: emits.append((t, dict(d))),
+    )
+    loop.rate_limit_probed = True  # skip Fix 3 probe; go straight to recovery
+    loop.run(max_ticks=1)
+    topics = [t for t, _ in emits]
+    assert "wizard.loop.rate_limited" in topics
+    assert "wizard.loop.rate_limit.cleared" in topics
+    # Order: rate_limited fires before cleared.
+    assert topics.index("wizard.loop.rate_limited") < topics.index("wizard.loop.rate_limit.cleared")
+
+
+def test_loop_no_signal_emit_silently_skips_telemetry():
+    """When signal_emit is None, no exceptions and no telemetry overhead."""
+    fc = FakeClock()
+    snapshots = ["IDLE-PROMPT"] * 5
+    state = {"i": 0}
+    def observer():
+        i = state["i"]; state["i"] = min(i + 1, len(snapshots) - 1)
+        return snapshots[i]
+    loop = iwl.IdleWatchLoop(
+        observer=observer,
+        injector=lambda _t: None,
+        nudge="go on",
+        period=10.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        provider="codex",
+        # signal_emit defaults to None
+    )
+    loop.silence_start = -100.0
+    loop.baseline = "IDLE-PROMPT"
+    event = loop.tick()
+    assert event == "injected"
+    # No assertion failure → no telemetry attempted, no crash.
+
+
+def test_parse_iso_timestamp_handles_dotnet_o_format():
+    """`status.extended.lastRequestAt` uses .NET's `o` format with 7-digit
+    fractional seconds and offset; Python fromisoformat needs ≤6 digits."""
+    fixed_now = datetime(2026, 4, 28, 12, 0, 30, tzinfo=ZoneInfo("UTC")).timestamp()
+    age = iwl._parse_iso_timestamp_to_age_seconds(
+        "2026-04-28T12:00:00.1234567+00:00",
+        now_fn=lambda: fixed_now,
+    )
+    assert age is not None
+    assert 29.5 < age < 30.5  # ~30s after the recorded time
+
+
+def test_parse_iso_timestamp_handles_z_suffix():
+    fixed_now = datetime(2026, 4, 28, 12, 1, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+    age = iwl._parse_iso_timestamp_to_age_seconds(
+        "2026-04-28T12:00:00Z",
+        now_fn=lambda: fixed_now,
+    )
+    assert age == pytest.approx(60.0, abs=0.5)
+
+
+def test_parse_iso_timestamp_returns_none_on_garbage():
+    assert iwl._parse_iso_timestamp_to_age_seconds("not a timestamp") is None
+    assert iwl._parse_iso_timestamp_to_age_seconds("") is None
+
+
+def test_freshness_probe_zero_when_history_count_changes():
+    """Probe reports 0.0 (recent activity) when historyCount advanced
+    between calls, regardless of lastRequestAt."""
+    state = {"history": 5}
+
+    class FakeClient:
+        def status_extended(self):
+            return {"historyCount": state["history"], "lastRequestAt": "2020-01-01T00:00:00Z"}
+
+    probe = iwl._build_pwsh_freshness_probe(123, client_factory=lambda _: FakeClient())
+    assert probe is not None
+    # First call seeds the baseline; returns whatever lastRequestAt says.
+    age1 = probe(None)
+    assert age1 is not None and age1 > 1_000_000  # year-2020 timestamp is way in the past
+    # Now advance the history; second call must report 0.0.
+    state["history"] = 7
+    age2 = probe(None)
+    assert age2 == 0.0
+
+
+def test_freshness_probe_zero_when_buffer_hash_changes():
+    """Probe reports 0.0 when the caller-supplied buffer hash differs
+    from the previous probe — covers agent-output changes that don't
+    touch pwsh's runspace history."""
+    class FakeClient:
+        def status_extended(self):
+            return {"historyCount": 1, "lastRequestAt": "2020-01-01T00:00:00Z"}
+
+    probe = iwl._build_pwsh_freshness_probe(123, client_factory=lambda _: FakeClient())
+    assert probe is not None
+    probe("hash-A")  # seed
+    age = probe("hash-B")
+    assert age == 0.0
+
+
+def test_freshness_probe_returns_none_on_pipe_error():
+    """Probe gracefully degrades to None when status.extended raises;
+    caller falls back to OCR-only logic (no over-suppression risk)."""
+    class FakeClient:
+        def status_extended(self):
+            raise RuntimeError("pipe gone")
+
+    probe = iwl._build_pwsh_freshness_probe(123, client_factory=lambda _: FakeClient())
+    assert probe is not None
+    assert probe(None) is None
+
+
+def test_freshness_probe_returns_age_from_last_request_at():
+    """When neither history nor buffer changed, the probe returns
+    `now - lastRequestAt` so the silent-tick gate can compare to
+    `period`."""
+    fixed_now = datetime(2026, 4, 28, 12, 0, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+
+    class FakeClient:
+        def status_extended(self):
+            return {
+                "historyCount": 1,
+                "lastRequestAt": "2026-04-28T11:55:00Z",  # 5 min ago
+            }
+
+    probe = iwl._build_pwsh_freshness_probe(
+        123,
+        client_factory=lambda _: FakeClient(),
+        now_fn=lambda: fixed_now,
+    )
+    assert probe is not None
+    probe(None)  # seed
+    age = probe(None)
+    assert 290.0 <= age <= 310.0  # ~300s
+
+
+def test_idle_loop_freshness_probe_suppresses_silent_nudge():
+    """When the freshness probe says activity happened in the last
+    `period` seconds, the loop's silent-tick path emits
+    `activity_detected_via_pwsh` instead of `injected`."""
+    fc = FakeClock()
+    snapshots = ["IDLE-PROMPT"] * 50
+    state = {"i": 0}
+
+    def observer():
+        i = state["i"]
+        state["i"] = min(i + 1, len(snapshots) - 1)
+        return snapshots[i]
+
+    injections: list[str] = []
+
+    def fresh_probe(_buffer_hash):
+        return 5.0  # 5 seconds ago — well within period=300
+
+    loop = iwl.IdleWatchLoop(
+        observer=observer,
+        injector=injections.append,
+        nudge="go on",
+        period=10.0,  # short period so silence fires fast
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        provider="codex",
+        freshness_probe=fresh_probe,
+    )
+    # Pre-seed silence_start so we cross the period threshold immediately.
+    loop.silence_start = -100.0
+    loop.baseline = "IDLE-PROMPT"
+    event = loop.tick()
+    assert event == "activity_detected_via_pwsh"
+    assert injections == [], "freshness probe should suppress nudge"
+
+
+def test_idle_loop_freshness_probe_allows_nudge_when_stale():
+    """When the freshness probe reports activity older than `period`,
+    the loop nudges as usual (no suppression)."""
+    fc = FakeClock()
+    snapshots = ["IDLE-PROMPT"] * 50
+    state = {"i": 0}
+
+    def observer():
+        i = state["i"]
+        state["i"] = min(i + 1, len(snapshots) - 1)
+        return snapshots[i]
+
+    injections: list[str] = []
+
+    def stale_probe(_buffer_hash):
+        return 10_000.0  # way longer than period
+
+    loop = iwl.IdleWatchLoop(
+        observer=observer,
+        injector=injections.append,
+        nudge="go on",
+        period=10.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        provider="codex",
+        freshness_probe=stale_probe,
+    )
+    loop.silence_start = -100.0
+    loop.baseline = "IDLE-PROMPT"
+    event = loop.tick()
+    assert event == "injected"
+    assert "go on" in injections
+
+
+def test_idle_loop_no_freshness_probe_keeps_legacy_behavior():
+    """When freshness_probe is None (non-wizard-pwsh tabs), the loop's
+    silent-tick path nudges exactly as before — no suppression, no
+    extra status logs."""
+    fc = FakeClock()
+    snapshots = ["IDLE-PROMPT"] * 50
+    state = {"i": 0}
+
+    def observer():
+        i = state["i"]
+        state["i"] = min(i + 1, len(snapshots) - 1)
+        return snapshots[i]
+
+    injections: list[str] = []
+    loop = iwl.IdleWatchLoop(
+        observer=observer,
+        injector=injections.append,
+        nudge="go on",
+        period=10.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        provider="codex",
+        # freshness_probe omitted — must default to None
+    )
+    loop.silence_start = -100.0
+    loop.baseline = "IDLE-PROMPT"
+    event = loop.tick()
+    assert event == "injected"
+    assert "go on" in injections
+
+
 def test_build_wizard_pwsh_observer_returns_none_for_zero_pid():
     assert iwl._build_wizard_pwsh_observer(0) is None
 

@@ -223,21 +223,49 @@ def send_to_instance(
         return {"status": "error", "msg": hwnd_check.get("msg")}
 
     hwnd = instance.get("vscode_hwnd")
-    db().queue_task(args["instance_id"], args["instruction"])
-    run_dab("focus", hwnd)
-    time.sleep(0.3)
-    run_dab("clipboard_set", args["instruction"])
-    run_dab("send_keys", hwnd, "^v")
-    time.sleep(0.2)
-    run_dab("send_keys", hwnd, "{ENTER}")
+    instruction = args["instruction"]
+    db().queue_task(args["instance_id"], instruction)
+
+    # Prefer the wizard pwsh control pipe for delivery when the instance
+    # maps to a discoverable wizard pwsh session (audit §4.1, recommendation
+    # A; rolled out 2026-04-28). WriteConsoleInput is focus-free and
+    # higher-fidelity than DAB's clipboard + ^v dance. Falls back to DAB
+    # silently when no wizard pwsh is found or the write fails.
+    delivery_channel = "dab_clipboard"
+    try:
+        from ai_wrappers.wizard_pwsh_layered import (
+            discover_pwsh_pid_for_instance,
+            build_wizard_pwsh_injector,
+        )
+        pwsh_pid = discover_pwsh_pid_for_instance(dict(instance))
+    except Exception:
+        pwsh_pid = 0
+    if pwsh_pid:
+        try:
+            inject = build_wizard_pwsh_injector(int(pwsh_pid))
+        except Exception:
+            inject = None
+        if inject is not None and inject(instruction):
+            delivery_channel = "pwsh_console_write"
+    if delivery_channel == "dab_clipboard":
+        run_dab("focus", hwnd)
+        time.sleep(0.3)
+        run_dab("clipboard_set", instruction)
+        run_dab("send_keys", hwnd, "^v")
+        time.sleep(0.2)
+        run_dab("send_keys", hwnd, "{ENTER}")
 
     db().update_instance(
         args["instance_id"],
         state="working",
-        current_task=args["instruction"],
+        current_task=instruction,
         last_checked=int(time.time() * 1000),
     )
-    return {"status": "ok", "msg": f"Instruction sent to instance {args['instance_id']}"}
+    return {
+        "status": "ok",
+        "msg": f"Instruction sent to instance {args['instance_id']}",
+        "delivery_channel": delivery_channel,
+    }
 
 
 def read_instance_output(
@@ -258,11 +286,41 @@ def read_instance_output(
     if not hwnd:
         return {"status": "error", "msg": "No window handle"}
 
-    ocr_result = run_dab_vscode("ocr_terminal", hwnd)
-    if not hwnd_check.get("valid") and not (ocr_result.get("text") or ocr_result.get("raw_output")):
+    # Prefer the wizard pwsh control pipe for buffer reads when the
+    # instance maps to a discoverable wizard pwsh. `client.read()`
+    # returns the actual console buffer (no OCR sampling lag), giving
+    # downstream state inference a more reliable signal. Falls back to
+    # OCR when no pwsh pipe is available or the read fails.
+    raw_text = ""
+    read_channel = ""
+    try:
+        from ai_wrappers.wizard_pwsh_layered import (
+            discover_pwsh_pid_for_instance,
+            build_wizard_pwsh_observer,
+        )
+        pwsh_pid = discover_pwsh_pid_for_instance(dict(instance))
+    except Exception:
+        pwsh_pid = 0
+    if pwsh_pid:
+        try:
+            observe = build_wizard_pwsh_observer(int(pwsh_pid))
+        except Exception:
+            observe = None
+        if observe is not None:
+            try:
+                pwsh_text = observe()
+            except Exception:
+                pwsh_text = ""
+            if pwsh_text:
+                raw_text = pwsh_text
+                read_channel = "pwsh_console_read"
+    ocr_result = {}
+    if not raw_text:
+        ocr_result = run_dab_vscode("ocr_terminal", hwnd)
+        raw_text = ocr_result.get("text", ocr_result.get("raw_output", ""))
+        read_channel = "dab_ocr"
+    if not hwnd_check.get("valid") and not raw_text:
         return {"status": "error", "msg": hwnd_check.get("msg")}
-
-    raw_text = ocr_result.get("text", ocr_result.get("raw_output", ""))
     state = infer_state(raw_text)
     db().update_instance(
         args["instance_id"],
@@ -277,6 +335,7 @@ def read_instance_output(
         "terminal_text": wrapped,
         "raw_text": raw_text,
         "inferred_state": state,
+        "read_channel": read_channel,
     }
 
 
