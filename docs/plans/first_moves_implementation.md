@@ -15,7 +15,8 @@ Companion research: `docs/research/first_moves_prediction.md`.
 
 | Component | Path | Role |
 |---|---|---|
-| Corpus miner | `scripts/build_first_moves_corpus.py` | Walks `~/.claude/projects/*.jsonl`, emits `data/first_moves_corpus.jsonl` + `data/first_moves_index.json`. |
+| Corpus miner | `scripts/build_first_moves_corpus.py` | Walks `~/.claude/projects/*.jsonl` AND `~/.codex/{sessions,archived_sessions}/**/*.jsonl`, emits `data/first_moves_corpus.jsonl` + `data/first_moves_index.json`. |
+| Embedding indexer | `scripts/build_first_moves_embedding_index.py` | Offline; embeds every corpus prompt with sentence-transformers, writes `data/first_moves_embeddings.npy` + `data/first_moves_embedding_meta.json`. |
 | Predictor | `src/mcp/move_predictor.py` | Pure deterministic function: `(project_root, prompt) → moves[]`. |
 | Per-repo DB | `src/mcp/first_moves_db.py` | Auto-created `<repo>/.first_moves.db` for self-tuning. |
 | UserPromptSubmit hook | `src/mcp/hooks/first_moves_hook.py` | Fires once per session; preloads files into `tool_cache`. |
@@ -79,9 +80,14 @@ Re-run periodically as new transcripts accumulate. Idempotent:
 
 ```
 python scripts/build_first_moves_corpus.py
+python scripts/build_first_moves_embedding_index.py    # rebuild the embedding NN index
 ```
 
-Or via PowerShell (after a future PowerShell module roll-out):
+The miner walks `~/.claude/projects/` AND `~/.codex/{sessions,archived_sessions}/`
+by default. Pass `--no-codex` to skip Codex transcripts, or `--codex-dir
+<path>` to override.
+
+Or via PowerShell:
 
 ```
 Build-FirstMovesCorpus

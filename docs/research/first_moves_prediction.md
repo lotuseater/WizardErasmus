@@ -309,11 +309,80 @@ kill switch as the prefetch hook (`WIZARD_FIRST_MOVES=0`). 7 new tests
 in `tests/test_first_moves.py::HitTrackerTests` cover the schema migration,
 the API, and the live hook subprocess.
 
+## v1.2 update — Codex ingestion + embedding-NN (2026-04-28)
+
+### Codex transcripts
+The corpus miner now walks `~/.codex/sessions/**/*.jsonl` and
+`~/.codex/archived_sessions/*.jsonl` in addition to the Claude tree.
+Codex's rollout schema is different (`response_item` events with
+`payload.type ∈ {message, function_call, shell_call}`) and its first
+user-role messages are always machine-generated preambles
+(`# AGENTS.md instructions for ...`, `<environment_context>`,
+`# Context from my IDE setup`, the title-generation prompt). The miner
+strips these and takes the first remaining user-role text as the human
+prompt.
+
+Codex doesn't have a native `Read` tool; it shells out for file reads.
+The miner extracts file paths from `shell_command` arguments via a
+regex matching `Get-Content / cat / type / head / tail / Get-Item /
+Read-Item / sed / awk` followed by a path token, and re-tags the call
+as `Read` so the predictor's frequency baseline still gets a signal.
+
+Snapshot 2026-04-28: 10,151 transcripts seen, **1,107 accepted (392
+Claude + 715 Codex)** — corpus tripled. Hit rate on the expanded
+replay drops to 3.3%/sess and ~10% of sessions get ≥ 1 hit, lower than
+the Claude-only run because Codex sessions skew toward shell-driven
+flows where path extraction is heuristic. Codex sessions still earn
+their place by feeding the embedding-NN index (next section).
+
+### Embedding-NN routing
+A new offline indexer
+`scripts/build_first_moves_embedding_index.py` embeds every accepted
+session's first user prompt with `sentence-transformers` (all-MiniLM-L6-v2,
+384-dim) and writes a numpy float32 matrix
+(`data/first_moves_embeddings.npy`, ~1.7 MB) plus a sidecar JSON of
+session metadata (`data/first_moves_embedding_meta.json`).
+
+The predictor gained an opt-in 5th heuristic layer:
+
+```python
+predict(project_root, prompt, query_embedding=q, embedding_k=3)
+```
+
+When `query_embedding` is provided, the predictor calls
+`nearest_historical_sessions(q, k=3)` which runs a single matrix-vector
+multiply against the index, takes top-k by cosine similarity (default
+floor 0.55), and surfaces those sessions' first 5 file reads as
+additional candidate moves with confidence `0.30 + 0.60 * sim`.
+
+Smoke run on the trigger prompt finds 5 neighbors:
+
+| sim | source | head |
+|---|---|---|
+| 0.97 | claude | (own A/B baseline runs — same prompt) |
+| 0.74 | claude | "quote from other session, see token usage…" |
+| 0.71 | claude | "Survey the repo at C:/.../openai-agents-python" |
+| 0.71 | claude | "Survey the OpenAI Agents SDK Python repo at …" |
+
+The 0.71-0.74 matches are real semantic hits — different phrasings of
+the same task — found via the embedding index.
+
+**Why opt-in?** The model load is 5-30s; far too slow for the hot
+hook path. The hook leaves `query_embedding=None` (default) and skips
+embedding-NN entirely. Tools, scripts, and a future warm-embedding
+service can pass an embedding and benefit. Kill-switch at the call
+site (just don't pass `query_embedding`).
+
 ## What's next (deferred to v2)
 - **Embedding-NN routing.** Use the user-prompt embedding to find the
   k-nearest historical session in the corpus and reuse its first-10
   tool calls as the prediction. Costs an embedding lookup; should
   push hit rate well above 11% recall.
-- **Codex transcript ingestion.** The corpus miner only walks
-  `~/.claude/projects/`. Adding `~/.codex/sessions/` would roughly double
-  the training set and unlock predictions for Codex-only projects.
+- **(shipped 2026-04-28 v1.2)** Codex transcript ingestion.
+- **(shipped 2026-04-28 v1.2)** Embedding-NN routing as opt-in
+  predictor layer.
+- **Warm embedding service.** A long-running background daemon that
+  holds the all-MiniLM-L6-v2 model in memory and exposes
+  `embed(prompt)` over a local pipe so the first_moves_hook can pay
+  ~1ms per query instead of 5-30s, making embedding-NN safe to enable
+  in the hot path.

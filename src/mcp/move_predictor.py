@@ -33,6 +33,12 @@ from typing import Iterable
 DEFAULT_INDEX_PATH = (
     Path(__file__).resolve().parent.parent.parent / "data" / "first_moves_index.json"
 )
+DEFAULT_EMBEDDING_MATRIX = (
+    Path(__file__).resolve().parent.parent.parent / "data" / "first_moves_embeddings.npy"
+)
+DEFAULT_EMBEDDING_META = (
+    Path(__file__).resolve().parent.parent.parent / "data" / "first_moves_embedding_meta.json"
+)
 
 # Per-repo override: a project may ship its own .first_moves.json at its root
 # to declare files the predictor should always preload, plus per-intent extras.
@@ -146,6 +152,89 @@ _INDEX_CACHE: dict | None = None
 _INDEX_MTIME: float | None = None
 _LOCAL_CACHE: dict[str, tuple[float, dict]] = {}
 
+# Embedding-NN state. Loaded once per process.
+_EMBED_MATRIX = None     # numpy.ndarray, shape (N, dim)
+_EMBED_META: dict | None = None
+_EMBED_LOAD_FAILED = False
+
+
+def _load_embedding_index(matrix_path: Path | None = None,
+                          meta_path: Path | None = None) -> bool:
+    """Load the offline embedding matrix + meta into module-level cache.
+    Returns True on success, False if missing or load fails. Idempotent."""
+    global _EMBED_MATRIX, _EMBED_META, _EMBED_LOAD_FAILED
+    if _EMBED_MATRIX is not None:
+        return True
+    if _EMBED_LOAD_FAILED:
+        return False
+    mp = Path(matrix_path or DEFAULT_EMBEDDING_MATRIX)
+    jp = Path(meta_path or DEFAULT_EMBEDDING_META)
+    if not (mp.is_file() and jp.is_file()):
+        _EMBED_LOAD_FAILED = True
+        return False
+    try:
+        import numpy as np  # type: ignore
+        with jp.open("r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        matrix = np.load(mp)
+    except Exception:
+        _EMBED_LOAD_FAILED = True
+        return False
+    _EMBED_MATRIX = matrix
+    _EMBED_META = meta
+    return True
+
+
+def nearest_historical_sessions(query_embedding,
+                                k: int = 3,
+                                min_similarity: float = 0.55) -> list[dict]:
+    """Return top-k corpus entries whose first_user_text is closest to the
+    given query embedding (cosine sim, since vectors are L2-normalized).
+
+    Each entry: {session_id, project_root, source_agent, similarity,
+                 tool_calls}. Returns [] if the embedding index is not
+    available, the matrix is empty, or no candidate clears min_similarity.
+    """
+    if not _load_embedding_index():
+        return []
+    if _EMBED_MATRIX is None or _EMBED_META is None:
+        return []
+    try:
+        import numpy as np  # type: ignore
+    except ImportError:
+        return []
+    try:
+        q = np.asarray(query_embedding, dtype=np.float32).reshape(-1)
+        if q.shape[0] != _EMBED_MATRIX.shape[1]:
+            return []
+        sims = _EMBED_MATRIX @ q
+        # top-k by partial sort
+        if sims.size <= k:
+            idxs = np.argsort(-sims)
+        else:
+            top = np.argpartition(-sims, k)[:k]
+            idxs = top[np.argsort(-sims[top])]
+    except Exception:
+        return []
+    entries = _EMBED_META.get("entries") or []
+    out: list[dict] = []
+    for i in idxs:
+        sim = float(sims[int(i)])
+        if sim < min_similarity:
+            continue
+        if int(i) >= len(entries):
+            continue
+        e = entries[int(i)]
+        out.append({
+            "session_id": e.get("session_id"),
+            "project_root": e.get("project_root"),
+            "source_agent": e.get("source_agent"),
+            "similarity": sim,
+            "tool_calls": e.get("tool_calls") or [],
+            "intent_text_head": e.get("intent_text_head") or "",
+        })
+    return out
+
 
 def load_local_overrides(project_root: str) -> dict:
     """Look for `.first_moves.json` at the project root; return its parsed
@@ -219,6 +308,8 @@ def predict(
     *,
     index_path: Path | None = None,
     max_moves: int = MAX_FILE_READS + MAX_SEARCH_HINTS + MAX_BASH_HINTS,
+    query_embedding=None,
+    embedding_k: int = 3,
 ) -> PredictionBundle:
     """Return predicted moves for this session opening.
 
@@ -374,6 +465,45 @@ def predict(
                 ))
                 if sum(1 for m in bundle.moves if m.kind == "read") >= MAX_FILE_READS:
                     break
+
+    # 3c. Embedding-NN (opt-in): if the caller passes a precomputed
+    # query_embedding, surface the top-k historically-similar sessions'
+    # first 5 file-read paths as additional candidate moves. Confidence
+    # scaled by cosine similarity. Filtered to existing files.
+    if query_embedding is not None:
+        try:
+            neighbors = nearest_historical_sessions(query_embedding, k=embedding_k)
+        except Exception:
+            neighbors = []
+        for nb in neighbors:
+            sim = float(nb.get("similarity") or 0.0)
+            for tc in (nb.get("tool_calls") or []):
+                if tc.get("name") != "Read":
+                    continue
+                inp = tc.get("input") or {}
+                fp = inp.get("file_path")
+                if not fp:
+                    continue
+                # Only surface if the file currently exists; skip seen.
+                real = _existing(fp)
+                if not real or real in seen_paths:
+                    continue
+                seen_paths.add(real)
+                bundle.moves.append(Move(
+                    kind="read",
+                    payload={"file_path": real},
+                    confidence=min(0.85, 0.30 + 0.60 * sim),
+                    reason=f"nearest historical session (cos={sim:.2f}) read this file",
+                ))
+                if sum(1 for m in bundle.moves if m.kind == "read") >= MAX_FILE_READS:
+                    break
+            if sum(1 for m in bundle.moves if m.kind == "read") >= MAX_FILE_READS:
+                break
+        if neighbors:
+            bundle.notes.append(
+                f"embedding-NN: {len(neighbors)} historical match(es) "
+                f"(top sim {neighbors[0]['similarity']:.2f})"
+            )
 
     # 4. Intent-driven Bash/Grep hints.
     intent = bundle.intent

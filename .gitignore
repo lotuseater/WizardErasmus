@@ -48,6 +48,13 @@ screenshots/
 # Trace data (local analysis, not tracked)
 data/tool_traces/
 data/promotion_candidates/
+
+# first_moves corpus + embedding meta (locally mined, contains raw prompts).
+# data/first_moves_index.json is intentionally tracked — counts only, no PII.
+data/first_moves_corpus.jsonl
+data/first_moves_corpus.manifest.json
+data/first_moves_embeddings.npy
+data/first_moves_embedding_meta.json
 data/runtime/
 data/session_state.json
 data/cache_stats.json

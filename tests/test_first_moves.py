@@ -336,6 +336,105 @@ class ExploreInterceptTests(unittest.TestCase):
 # Corpus miner — synthetic transcript fixture
 # ---------------------------------------------------------------------------
 
+class EmbeddingNNTests(unittest.TestCase):
+    """Embedding-NN does NOT load the heavy ML model in test — it stuffs a
+    fake matrix + meta into the predictor's module-level cache and queries
+    that. This keeps the test fast and dependency-free."""
+
+    def setUp(self):
+        # Force the predictor to start with a clean cache for each test.
+        move_predictor._EMBED_MATRIX = None
+        move_predictor._EMBED_META = None
+        move_predictor._EMBED_LOAD_FAILED = False
+        try:
+            import numpy as np
+            self.np = np
+        except ImportError:
+            self.skipTest("numpy not available")
+
+    def _seed_index(self, entries: list[dict]):
+        """Build a tiny synthetic embedding index in memory and shove it
+        directly into the predictor's cache so we skip disk I/O + model
+        loading entirely."""
+        np = self.np
+        # Each entry has a hand-picked direction in 3-D; tests check we
+        # retrieve the right neighbor for a hand-picked query.
+        vecs = np.array([e["_vec"] for e in entries], dtype=np.float32)
+        # L2-normalize so cosine similarity = dot product.
+        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        vecs = vecs / norms
+        move_predictor._EMBED_MATRIX = vecs
+        move_predictor._EMBED_META = {
+            "rows": len(entries),
+            "embedding_dim": vecs.shape[1],
+            "entries": [
+                {k: v for k, v in e.items() if k != "_vec"}
+                for e in entries
+            ],
+        }
+
+    def test_nearest_returns_best_match(self):
+        self._seed_index([
+            {"_vec": [1.0, 0.0, 0.0],
+             "session_id": "alpha", "tool_calls": [], "intent_text_head": "a"},
+            {"_vec": [0.0, 1.0, 0.0],
+             "session_id": "beta",  "tool_calls": [], "intent_text_head": "b"},
+            {"_vec": [0.0, 0.0, 1.0],
+             "session_id": "gamma", "tool_calls": [], "intent_text_head": "c"},
+        ])
+        nbs = move_predictor.nearest_historical_sessions(
+            self.np.array([1.0, 0.0, 0.0], dtype=self.np.float32),
+            k=2, min_similarity=0.5,
+        )
+        self.assertEqual(nbs[0]["session_id"], "alpha")
+        self.assertAlmostEqual(nbs[0]["similarity"], 1.0, places=4)
+
+    def test_nearest_filters_by_min_similarity(self):
+        self._seed_index([
+            {"_vec": [1.0, 0.0, 0.0], "session_id": "alpha",
+             "tool_calls": [], "intent_text_head": "a"},
+            {"_vec": [0.0, 1.0, 0.0], "session_id": "beta",
+             "tool_calls": [], "intent_text_head": "b"},
+        ])
+        # Query orthogonal to both ⇒ similarity 0.0 ⇒ filtered out.
+        nbs = move_predictor.nearest_historical_sessions(
+            self.np.array([0.0, 0.0, 1.0], dtype=self.np.float32),
+            k=2, min_similarity=0.55,
+        )
+        self.assertEqual(nbs, [])
+
+    def test_predict_surfaces_neighbor_file_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "neighbor_only.txt"
+            target.write_text("nb", encoding="utf-8")
+            self._seed_index([
+                {"_vec": [1.0, 0.0],
+                 "session_id": "match",
+                 "project_root": tmp,
+                 "tool_calls": [
+                     {"name": "Read", "input": {"file_path": str(target)}}
+                 ],
+                 "intent_text_head": "matching prompt"},
+                {"_vec": [0.0, 1.0],
+                 "session_id": "other",
+                 "project_root": tmp,
+                 "tool_calls": [
+                     {"name": "Read", "input": {"file_path": str(Path(tmp) / "noexist.txt")}}
+                 ],
+                 "intent_text_head": "other prompt"},
+            ])
+            move_predictor._LOCAL_CACHE.clear()
+            bundle = move_predictor.predict(
+                tmp, "anything",
+                query_embedding=self.np.array([1.0, 0.0], dtype=self.np.float32),
+            )
+            paths = [m.payload.get("file_path") for m in bundle.moves
+                     if m.kind == "read" and m.payload.get("file_path")]
+            self.assertIn(str(target), paths)
+            self.assertTrue(any("nearest historical" in m.reason for m in bundle.moves))
+
+
 class CorpusMinerTests(unittest.TestCase):
     def test_extract_session_filters_role_prompts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -357,6 +456,56 @@ class CorpusMinerTests(unittest.TestCase):
             import build_first_moves_corpus as mine  # type: ignore
             entry = mine._extract_session(transcript)
             self.assertIsNone(entry, "role-prompt session must be filtered")
+
+    def test_extract_codex_session_skips_preambles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "rollout.jsonl"
+            transcript.write_text("\n".join([
+                json.dumps({
+                    "type": "session_meta",
+                    "payload": {"id": "x", "cwd": tmp, "timestamp": "2026-04-28T00:00:00Z"},
+                }),
+                # Developer prompt — skip
+                json.dumps({
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "developer",
+                                "content": [{"type": "input_text", "text": "<permissions>..."}]},
+                }),
+                # AGENTS.md preamble — skip
+                json.dumps({
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": "# AGENTS.md instructions for ..."}]},
+                }),
+                # environment_context preamble — skip
+                json.dumps({
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": "<environment_context><cwd>x</cwd></environment_context>"}]},
+                }),
+                # Real user prompt
+                json.dumps({
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": "fix the bug in foo"}]},
+                }),
+                # Tool call: shell_command Get-Content
+                json.dumps({
+                    "type": "response_item",
+                    "payload": {"type": "function_call",
+                                "name": "shell_command",
+                                "arguments": json.dumps({"command": "Get-Content foo.py"})},
+                }),
+            ]) + "\n", encoding="utf-8")
+            sys.path.insert(0, str(_SCRIPTS))
+            import build_first_moves_corpus as mine  # type: ignore
+            entry = mine._extract_codex_session(transcript)
+            self.assertIsNotNone(entry)
+            self.assertEqual(entry["first_user_text"], "fix the bug in foo")
+            self.assertEqual(entry["source_agent"], "codex")
+            # The shell_command Get-Content was promoted to a Read with file_path.
+            self.assertEqual(entry["tool_calls"][0]["name"], "Read")
+            self.assertEqual(entry["tool_calls"][0]["input"]["file_path"], "foo.py")
 
     def test_extract_session_keeps_human_prompt(self):
         with tempfile.TemporaryDirectory() as tmp:
