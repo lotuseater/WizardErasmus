@@ -8367,6 +8367,88 @@ def tool_cache_hints_refresh(args):
 
 
 # ═══════════════════════════════════════════════════════════════════════
+#  FIRST_MOVES TOOLS — Predict + report opening-sweep prefetch
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("first_moves_predict",
+      "Predict the first 5-10 file reads / search hints / bash commands the "
+      "user is likely to need at the start of a session, given a project_root "
+      "and the user's prompt. Used internally by the first_moves UserPromptSubmit "
+      "hook for Claude; exposed here so Codex (or any MCP client) can opt in to "
+      "the same intelligence at the start of its own flow. Layered heuristics: "
+      "explicit path mentions > local .first_moves.json overrides > project "
+      "baseline files (CLAUDE.md / AGENTS.md / README.md) > corpus frequency > "
+      "per-repo .first_moves.db hit-history > intent-driven shell commands > "
+      "embedding-NN nearest historical session (if the warm daemon is up). "
+      "AUTO-INVOKE when: starting a new task in an unfamiliar repo and you want "
+      "to see what's likely needed before doing exploratory Read/Glob/Grep.",
+      {
+          "project_root": {"type": "string",
+                           "description": "Absolute path to the project root."},
+          "prompt": {"type": "string",
+                     "description": "The user's first message in this session."},
+          "use_embedding": {"type": "boolean",
+                            "description": "If true and the warm embedding daemon "
+                                           "is up, also surface NN-suggested moves. "
+                                           "Default: true."},
+      },
+      ["project_root", "prompt"])
+def tool_first_moves_predict(args):
+    import sys as _sys
+    from pathlib import Path as _P
+    here = _P(__file__).resolve().parent
+    if str(here) not in _sys.path:
+        _sys.path.insert(0, str(here))
+    import move_predictor as _mp  # type: ignore
+    project_root = args.get("project_root") or ""
+    prompt = args.get("prompt") or ""
+    use_embedding = args.get("use_embedding")
+    if use_embedding is None:
+        use_embedding = True
+    query_embedding = None
+    if use_embedding:
+        try:
+            import embed_client as _ec  # type: ignore
+            raw = _ec.embed_query(prompt, timeout=0.5, auto_spawn=True)
+            if raw:
+                import numpy as _np
+                query_embedding = _np.frombuffer(raw, dtype=_np.float32)
+        except Exception:
+            query_embedding = None
+    bundle = _mp.predict(project_root, prompt, query_embedding=query_embedding)
+    return _mp.to_dict(bundle)
+
+
+@tool("first_moves_stats",
+      "Report stats from the per-repo `.first_moves.db` (total fires, unique "
+      "paths, paths_with_hits, hit_rate, last_fired) so you can see whether the "
+      "predictor is paying off in this project. Returns {} when no DB exists "
+      "yet (the hook hasn't fired here). AUTO-INVOKE when the user asks: "
+      "'is the predictor helping?', 'first_moves stats', 'how many prefetch "
+      "hits in this repo'.",
+      {
+          "project_root": {"type": "string",
+                           "description": "Absolute path; defaults to "
+                                          "$CLAUDE_PROJECT_DIR / cwd."},
+      },
+      [])
+def tool_first_moves_stats(args):
+    import sys as _sys, os as _os
+    from pathlib import Path as _P
+    here = _P(__file__).resolve().parent
+    if str(here) not in _sys.path:
+        _sys.path.insert(0, str(here))
+    import first_moves_db as _fdb  # type: ignore
+    root = (
+        args.get("project_root")
+        or _os.environ.get("CLAUDE_PROJECT_DIR")
+        or _os.environ.get("CODEX_PROJECT_DIR")
+        or _os.getcwd()
+    )
+    return {"project_root": root, **_fdb.stats(root)}
+
+
+# ═══════════════════════════════════════════════════════════════════════
 #  MCP PROTOCOL HANDLER
 # ═══════════════════════════════════════════════════════════════════════
 

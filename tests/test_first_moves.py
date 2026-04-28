@@ -644,6 +644,41 @@ class HitTrackerTests(unittest.TestCase):
         self.assertEqual(stats.get("total_hits", 0), 0)
 
 
+class McpToolsTests(unittest.TestCase):
+    """Smoke-verify the MCP tool wrappers (`first_moves_predict` and
+    `first_moves_stats`) so Codex / external MCP clients that call them
+    don't surprise us."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(_SRC))
+        # Importing the full MCP server initializes a lot of state — we only
+        # need the tool handlers, so import once and lookup by name.
+        import wizard_mcp_server  # type: ignore
+        cls.wms = wizard_mcp_server
+        cls.tools = {t["name"]: t for t in wizard_mcp_server.TOOLS}
+
+    def test_first_moves_predict_returns_bundle(self):
+        self.assertIn("first_moves_predict", self.tools)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "CLAUDE.md").write_text("p", encoding="utf-8")
+            res = self.wms.tool_first_moves_predict({
+                "project_root": tmp,
+                "prompt": "fix the build",
+                "use_embedding": False,   # keep test fast
+            })
+        self.assertEqual(res["intent"], "fix")
+        self.assertGreater(len(res["moves"]), 0)
+
+    def test_first_moves_stats_handles_missing_db(self):
+        self.assertIn("first_moves_stats", self.tools)
+        with tempfile.TemporaryDirectory() as tmp:
+            res = self.wms.tool_first_moves_stats({"project_root": tmp})
+        # Project has no DB yet — stats() returns {} merged with project_root.
+        self.assertEqual(res["project_root"], tmp)
+        self.assertNotIn("total_fires", res)
+
+
 class EmbedClientTests(unittest.TestCase):
     """Verify the client gracefully degrades when the daemon isn't running.
     We do NOT spawn the real daemon (would force a 5-30s model load); we

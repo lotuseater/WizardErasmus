@@ -19,6 +19,7 @@ Companion research: `docs/research/first_moves_prediction.md`.
 | Embedding indexer | `scripts/build_first_moves_embedding_index.py` | Offline; embeds every corpus prompt with sentence-transformers, writes `data/first_moves_embeddings.npy` + `data/first_moves_embedding_meta.json`. |
 | Warm embedding daemon | `src/mcp/embed_service.py` | Long-running TCP service holding `all-MiniLM-L6-v2`. ~50ms/embed warm. |
 | Embed client | `src/mcp/embed_client.py` | `embed_query`, `is_alive`, `ensure_started`. Used by `first_moves_hook` for hot-path NN. |
+| MCP tools | `mcp__wizard__first_moves_predict`, `mcp__wizard__first_moves_stats` | Exposes the predictor + per-repo stats to any MCP client (Codex CLI, agents, scripts) — not just the Claude UserPromptSubmit hook. |
 | Predictor | `src/mcp/move_predictor.py` | Pure deterministic function: `(project_root, prompt) → moves[]`. |
 | Per-repo DB | `src/mcp/first_moves_db.py` | Auto-created `<repo>/.first_moves.db` for self-tuning. |
 | UserPromptSubmit hook | `src/mcp/hooks/first_moves_hook.py` | Fires once per session; preloads files into `tool_cache`. |
