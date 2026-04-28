@@ -705,11 +705,12 @@ class HitTrackerTests(unittest.TestCase):
             str(self.project), days=120,
         )
         # Fresh.txt has fewer observations but no decay, so should outscore
-        # stale.txt despite the latter's 10× count.
-        self.assertGreater(
-            freq[str(self.project / "fresh.txt")],
-            freq[str(self.project / "stale.txt")],
-        )
+        # stale.txt despite the latter's 10× count. Lookup via normalized
+        # form because record_prefetch + recent_path_frequencies key on the
+        # casefolded forward-slash form (Cognos-style path canonicalization).
+        fresh_key = first_moves_db._norm(str(self.project / "fresh.txt"))
+        stale_key = first_moves_db._norm(str(self.project / "stale.txt"))
+        self.assertGreater(freq[fresh_key], freq[stale_key])
 
     def test_recent_path_frequencies_weights_hits_higher(self):
         # Seed two paths with same observed count, only one with hits.
@@ -722,8 +723,9 @@ class HitTrackerTests(unittest.TestCase):
         first_moves_db.record_hit(str(self.project), str(self.project / "a.txt"))
         first_moves_db.record_hit(str(self.project), str(self.project / "a.txt"))
         freq = first_moves_db.recent_path_frequencies(str(self.project))
-        self.assertGreater(freq[str(self.project / "a.txt")],
-                           freq[str(self.project / "b.txt")])
+        a_key = first_moves_db._norm(str(self.project / "a.txt"))
+        b_key = first_moves_db._norm(str(self.project / "b.txt"))
+        self.assertGreater(freq[a_key], freq[b_key])
 
     def test_hit_tracker_hook_credits_when_prefetched(self):
         env = os.environ.copy()

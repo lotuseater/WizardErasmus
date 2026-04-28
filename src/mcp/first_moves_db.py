@@ -33,6 +33,22 @@ DB_FILENAME = ".first_moves.db"
 KEEP_ROWS = 500          # trim threshold: bounded per-repo footprint
 RECENCY_HALFLIFE_DAYS = 14.0   # forgetting_penalty halflife (Cognos pattern)
 
+
+def _norm(p: str) -> str:
+    """Canonical form for path lookups: normpath + casefold (Windows is case-
+    insensitive). Bare-bones reimplementation of `tool_cache._normalize_path`
+    so we don't have to import it from the cache layer.
+    """
+    if not p:
+        return p
+    try:
+        n = os.path.normpath(p).replace("\\", "/")
+    except Exception:
+        n = p
+    if os.name == "nt":
+        n = n.casefold()
+    return n
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS prefetch_log (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -129,7 +145,7 @@ def record_prefetch(
                     observed  = observed + 1,
                     last_seen = excluded.last_seen
                 """,
-                (p, now),
+                (_norm(p), now),
             )
         # Bounded retention.
         conn.execute(
@@ -168,7 +184,7 @@ def record_hit(project_root: str, path: str) -> bool:
         cur = conn.execute(
             "UPDATE path_freq SET hit_count = hit_count + 1, last_hit_at = ? "
             "WHERE path = ?",
-            (now, path),
+            (now, _norm(path)),
         )
         return cur.rowcount > 0
     except Exception:
@@ -196,7 +212,7 @@ def was_prefetched_recently(project_root: str, path: str,
         cutoff = int(time.time()) - window_seconds
         row = conn.execute(
             "SELECT 1 FROM path_freq WHERE path = ? AND last_seen >= ?",
-            (path, cutoff),
+            (_norm(path), cutoff),
         ).fetchone()
         return row is not None
     except Exception:
