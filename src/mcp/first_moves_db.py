@@ -31,6 +31,7 @@ from typing import Iterable
 
 DB_FILENAME = ".first_moves.db"
 KEEP_ROWS = 500          # trim threshold: bounded per-repo footprint
+RECENCY_HALFLIFE_DAYS = 14.0   # forgetting_penalty halflife (Cognos pattern)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS prefetch_log (
@@ -246,11 +247,44 @@ def recent_path_frequencies(
             pass
     if not rows:
         return {}
+    # Forgetting penalty (borrowed from Cognos's RetrievalScoreBreakdown):
+    # we don't keep a per-observation timestamp, but `last_seen` tells us how
+    # stale the most-recent activity is. A path with `observed=5,
+    # last_seen=now` outscores one with `observed=5, last_seen=2 weeks ago`.
+    import math
+    halflife_seconds = RECENCY_HALFLIFE_DAYS * 86400.0
+    now = int(time.time())
     scored: list[tuple[str, float]] = []
+
+    # Re-query last_seen for each row so we can compute the penalty. Cheap:
+    # we already have the row PKs and the rows fit in memory.
+    db = _db_path(project_root)
+    last_seen_map: dict[str, int] = {}
+    if db is not None and db.exists():
+        conn2 = _connect(db)
+        if conn2 is not None:
+            try:
+                for path, ls in conn2.execute(
+                    "SELECT path, last_seen FROM path_freq WHERE last_seen >= ?",
+                    (now - days * 86400,),
+                ).fetchall():
+                    last_seen_map[path] = int(ls or 0)
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn2.close()
+                except Exception:
+                    pass
+
     for path, observed, hits in rows:
         observed = max(int(observed or 0), 1)
         hit_rate = (int(hits or 0) / observed)
-        score = observed * (1.0 + 2.0 * hit_rate)
+        last_seen = last_seen_map.get(path, now)
+        age_seconds = max(0, now - int(last_seen))
+        recency = math.exp(-(age_seconds / halflife_seconds) * math.log(2))
+        # observed * hit-boost * recency. recency in (0, 1].
+        score = observed * (1.0 + 2.0 * hit_rate) * recency
         scored.append((path, score))
     max_score = max((s for _, s in scored), default=1.0) or 1.0
     return {path: (s / max_score) for path, s in scored}

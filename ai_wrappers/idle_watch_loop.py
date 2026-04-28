@@ -92,6 +92,34 @@ DEFAULT_LAUNCH_WAIT_TIMEOUT: float = 20.0
 DEFAULT_BOOTSTRAP_WAIT_TIMEOUT: float = 20.0
 DEFAULT_BOOTSTRAP_POLL_PERIOD: float = 0.5
 SLEEP_GUARD_STATUS_PERIOD: float = 600.0
+# How often the chunked sleeper wakes to check the wake channel.
+# 5 s when subscribed to a wizard-pwsh signal pipe (cheap one-shot read);
+# 60 s when only the sentinel-file fallback is available.
+WAKE_CHECK_PERIOD_PIPE: float = 5.0
+WAKE_CHECK_PERIOD_FILE: float = 60.0
+# Per-session wake-signal topic. Suffix the session_id so multiple loops
+# sharing one parent wizard pwsh don't trigger each other.
+WAKE_SIGNAL_TOPIC_PREFIX: str = "wizard.loop.wake"
+# Default delay for the post-wake retry after _recover_rate_limit (Fix 4).
+DEFAULT_POST_WAKE_RETRY_DELAY: float = 300.0
+# Default Windows Terminal target window for `wt.exe new-tab`. Both `codex
+# loop` and `claude loop` reuse the same wt window so all loops live as
+# tabs in one place. Override with `--wt-window <name>` or
+# WIZARD_LOOP_WT_WINDOW env var. See docs/loop_session_control_antipatterns.md
+# anti-pattern #5 ("Window pollution").
+DEFAULT_LOOP_WT_WINDOW: str = "wizard-loops"
+# Plan-mode entry keystrokes per provider. Sent before the optional
+# --prompt initial text so the first user message lands in plan mode.
+PROVIDER_PLAN_MODE_ENTER_KEYS: dict[str, str] = {
+    "claude": "shift+{TAB}",
+    "codex": "",
+    "gemini": "",
+}
+PROVIDER_PLAN_MODE_PREFIX: dict[str, str] = {
+    "claude": "",
+    "codex": "/plan",
+    "gemini": "",
+}
 
 _LOOP_OPTION_ARITY: dict[str, int] = {
     "--period": 1,
@@ -115,9 +143,13 @@ _LOOP_OPTION_ARITY: dict[str, int] = {
     "--no-bootstrap": 0,
     "--with-bootstrap": 0,
     "--provider": 1,
+    "--prompt": 1,
+    "--no-plan-mode-prompt": 0,
     "--prompt-idle-timeout": 1,
     "--rate-limit-retry-margin": 1,
     "--rate-limit-fallback-period": 1,
+    "--new-window": 0,
+    "--wt-window": 1,
     "--help": 0,
     "-h": 0,
 }
@@ -157,6 +189,16 @@ _NUMBERED_OPTION = re.compile(
 )
 _FAST_RESUME_PICKER_MARKER = re.compile(
     r"\bFast\s+(?:resume|fork)\s+picker:\s+\d+\s+session\(s\)",
+    re.IGNORECASE,
+)
+# Claude Code's resume picker — see ai_wrappers/terminal_semantics.py
+# `_CLAUDE_RESUME_PICKER_MARKER` for the user-reported bug. Mirror it
+# here so default_menu_detector skips numbered-option auto-answer on
+# Claude resume pickers too.
+_CLAUDE_RESUME_PICKER_MENU_MARKER = re.compile(
+    r"\bResume\s+(?:Previous\s+)?Conversation\b"
+    r"|\bSelect\s+a\s+(?:previous\s+)?conversation\s+to\s+resume\b"
+    r"|\b(?:claude|conversations?)\s+to\s+resume\b",
     re.IGNORECASE,
 )
 _OPTION_LINE = re.compile(r"^\s*[>›]?\s*\d+\.\s+\S", re.IGNORECASE)
@@ -292,6 +334,8 @@ def default_menu_detector(snapshot: str) -> Optional[MenuDecision]:
         return None
     if _FAST_RESUME_PICKER_MARKER.search(snapshot):
         return None
+    if _CLAUDE_RESUME_PICKER_MENU_MARKER.search(snapshot):
+        return None
 
     if _PLAN_MARKER.search(snapshot) and _PLAN_YES.search(snapshot):
         # The loop itself decides whether it's the first-pass (down to "No")
@@ -405,6 +449,14 @@ def _is_loop_owned_prompt_text(value: str, nudge: str) -> bool:
 
 
 _RESET_CLAUSE_MARKER = re.compile(r"\bresets?\b(?P<body>.{0,160})", re.IGNORECASE | re.DOTALL)
+# Codex's limit message uses "try again at HH:MM" instead of "resets HH:MM",
+# so a parallel clause marker captures the body without forcing the parser
+# to fall back to the whole snapshot — see anti-pattern in
+# ai_wrappers/idle_watch_loop.py docstring and 2026-04-28 investigation.
+_RETRY_AT_CLAUSE_MARKER = re.compile(
+    r"\btry\s+again\s+at\b(?P<body>.{0,160})", re.IGNORECASE | re.DOTALL
+)
+_URL_PATTERN = re.compile(r"https?://\S+", re.IGNORECASE)
 _RESET_TIME_MARKER = re.compile(
     r"(?<![-/\d])(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>a\.?m\.?|p\.?m\.?)\b"
     r"|(?<![-/\d])(?P<hour24>\d{1,2}):(?P<minute24>\d{2})(?![-/\d])",
@@ -520,6 +572,28 @@ def _parse_relative_reset_delay(body: str, margin: float) -> Optional[float]:
     return None
 
 
+def _select_rate_limit_body(snapshot: str) -> str:
+    """Pick the search body for rate-limit parsing.
+
+    Order of preference: a `"resets …"` clause, then a Codex-style
+    `"try again at …"` clause, then the snapshot's last 200 characters.
+    Whichever wins, URLs are stripped before date/time scanning so URL
+    digits like `gpt-5-5/` don't get misread as `5-5` dates (this caused
+    7-day false sleeps on Codex sessions, 2026-04-28 audit).
+    """
+    text = snapshot or ""
+    clause = _RESET_CLAUSE_MARKER.search(text)
+    if clause:
+        body = clause.group("body")
+    else:
+        retry_clause = _RETRY_AT_CLAUSE_MARKER.search(text)
+        if retry_clause:
+            body = retry_clause.group("body")
+        else:
+            body = text[-200:]
+    return _URL_PATTERN.sub(" ", body)
+
+
 def parse_rate_limit_retry_delay(
     snapshot: str,
     *,
@@ -528,9 +602,19 @@ def parse_rate_limit_retry_delay(
     margin: float = DEFAULT_RATE_LIMIT_RETRY_MARGIN,
 ) -> float:
     """Return seconds to wait before retrying a visible CLI rate-limit reset."""
-    clause = _RESET_CLAUSE_MARKER.search(snapshot or "")
-    body = clause.group("body") if clause else (snapshot or "")
+    body = _select_rate_limit_body(snapshot)
     match = _RESET_TIME_MARKER.search(body)
+    if not match:
+        # Saved previews can truncate "resets" mid-word ("ets 9:10am") so
+        # neither clause-marker fires and the last-200 fallback misses the
+        # time. Retry once on the URL-stripped whole snapshot before
+        # bailing to default_delay — URL stripping already protects against
+        # the `gpt-5-5/` false-match that prompted the body-narrowing in
+        # the first place.
+        widened = _URL_PATTERN.sub(" ", snapshot or "")
+        match = _RESET_TIME_MARKER.search(widened)
+        if match:
+            body = widened
     if not match:
         relative_delay = _parse_relative_reset_delay(body, margin)
         if relative_delay is not None:
@@ -584,10 +668,217 @@ def parse_rate_limit_retry_delay(
         if date_part:
             reset += timedelta(days=365)
         elif weekday_part:
+            # Weekly windows are unambiguous — bump to next occurrence.
             reset += timedelta(days=7)
         else:
-            reset += timedelta(days=1)
+            # Time-only reset that's already past today → the rolling-window
+            # limit has almost certainly replenished. Returning 0.0 makes
+            # the loop wake immediately and try the nudge instead of
+            # sleeping a full 24h. The recovery code re-checks the
+            # snapshot afterward, so a stale message is self-correcting.
+            return 0.0
     return max(0.0, (reset - current).total_seconds() + float(margin))
+
+
+def _wake_sentinel_root() -> Path:
+    """Directory used for the file-based wake fallback."""
+    base = os.environ.get("WIZARD_LOOP_WAKE_DIR", "").strip()
+    if base:
+        return Path(base)
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        return Path(local_app) / "WizardLoopWake"
+    return Path.home() / ".wizard" / "loop_wake"
+
+
+def wake_sentinel_path(session_id: str) -> Path:
+    """File path the loop polls and the `--wake` CLI touches as fallback."""
+    safe = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "-" for ch in (session_id or "")).strip("-") or "default"
+    return _wake_sentinel_root() / f"{safe}.touch"
+
+
+def wake_signal_topic(session_id: str) -> str:
+    """Per-session wake-signal topic."""
+    suffix = (session_id or "").strip() or "default"
+    return f"{WAKE_SIGNAL_TOPIC_PREFIX}.{suffix}"
+
+
+def _import_wizard_pwsh_client():
+    """Lazy import so unit tests on non-Windows / no-pywin32 hosts still load.
+
+    Returns ``(WizardPwshClient, WizardPwshError)`` or ``(None, None)``.
+    """
+    try:
+        from ai_wrappers.wizard_pwsh_client import (  # type: ignore
+            WizardPwshClient,
+            WizardPwshError,
+        )
+    except Exception:
+        return None, None
+    return WizardPwshClient, WizardPwshError
+
+
+def _resolve_wake_pipe_name(session_id: str = "") -> str:
+    """Return the wizard pwsh control pipe name for wake delivery.
+
+    Order: explicit env var, recorded sidecar pipe for the session, the
+    inherited ``WIZARD_PWSH_CONTROL_PIPE`` of *this* process. Empty string
+    when no signal-bus channel is available — caller falls back to the
+    sentinel file.
+    """
+    explicit = (os.environ.get("WIZARD_LOOP_WAKE_PIPE") or "").strip()
+    if explicit:
+        return explicit
+    if session_id:
+        try:
+            session = managed_terminal.load_session(session_id)
+        except Exception:
+            session = None
+        if session:
+            recorded = str(session.get("loop_driver_pwsh_pipe") or "").strip()
+            if recorded:
+                return recorded
+    return (os.environ.get("WIZARD_PWSH_CONTROL_PIPE") or "").strip()
+
+
+def publish_wake_signal(session_id: str) -> dict[str, object]:
+    """External-side wake: publish to the loop's signal topic if a pipe is
+    known, otherwise touch the sentinel file. Returns a small status dict.
+
+    Used by ``python -m ai_wrappers.idle_watch_loop --wake <sid>`` and any
+    skill or in-process caller that wants to nudge a sleeping loop.
+    """
+    pipe = _resolve_wake_pipe_name(session_id)
+    topic = wake_signal_topic(session_id)
+    if pipe and os.name == "nt":
+        client_cls, _err_cls = _import_wizard_pwsh_client()
+        if client_cls is not None:
+            try:
+                client = client_cls(pipe_name=pipe)
+                resp = client.publish_signal(topic, {"session_id": session_id, "at": time.time()})
+                return {"ok": True, "channel": "signal", "pipe": pipe, "topic": topic, "response": resp}
+            except Exception as exc:
+                # Fall through to sentinel.
+                last_err = repr(exc)
+        else:
+            last_err = "wizard_pwsh_client unavailable"
+    else:
+        last_err = "no pipe recorded"
+    sentinel = wake_sentinel_path(session_id)
+    sentinel.parent.mkdir(parents=True, exist_ok=True)
+    sentinel.write_text(str(time.time()), encoding="utf-8")
+    return {"ok": True, "channel": "sentinel", "path": str(sentinel), "fallback_reason": last_err}
+
+
+def _list_wizard_pwsh_sessions() -> list[dict]:
+    """Return live wizard pwsh sessions as plain dicts ({pid,pipe,cwd,...}).
+
+    Wraps `wizard_pwsh_client.list_sessions()` with safe import + iteration
+    so callers never see ImportError on non-Windows test hosts.
+    """
+    try:
+        from ai_wrappers.wizard_pwsh_client import list_sessions
+    except Exception:
+        return []
+    out: list[dict] = []
+    try:
+        for info in list_sessions():
+            out.append({
+                "pid": int(getattr(info, "pid", 0) or 0),
+                "pipe_name": str(getattr(info, "pipe_name", "") or ""),
+                "cwd": str(getattr(info, "cwd", "") or ""),
+                "executable": str(getattr(info, "executable", "") or ""),
+                "started_at": str(getattr(info, "started_at", "") or ""),
+                "is_alive": bool(getattr(info, "is_alive", False)),
+            })
+    except Exception:
+        return out
+    return out
+
+
+def discover_target_pwsh_pid(
+    *,
+    session_id: str = "",
+    cwd: str = "",
+    started_after: Optional[float] = None,
+    sessions_provider: Callable[[], list[dict]] = _list_wizard_pwsh_sessions,
+) -> int:
+    """Find the wizard pwsh PID hosting the loop's spawned tab.
+
+    Strategy: prefer a sidecar-recorded ``loop_target_pwsh_pid``; otherwise
+    pick the newest live wizard pwsh whose `cwd` matches the spawn cwd
+    (and started no earlier than ``started_after`` if supplied).
+    """
+    if session_id:
+        try:
+            sidecar = managed_terminal.load_session(session_id)
+        except Exception:
+            sidecar = None
+        if sidecar:
+            recorded = int(sidecar.get("loop_target_pwsh_pid") or 0)
+            if recorded:
+                return recorded
+            if not cwd:
+                cwd = str(sidecar.get("cwd") or "")
+    if not cwd:
+        return 0
+    target_cwd = os.path.normcase(os.path.abspath(cwd))
+    candidates: list[dict] = []
+    for info in sessions_provider():
+        if not info.get("is_alive"):
+            continue
+        info_cwd = info.get("cwd") or ""
+        if not info_cwd:
+            continue
+        if os.path.normcase(os.path.abspath(info_cwd)) != target_cwd:
+            continue
+        candidates.append(info)
+    if not candidates:
+        return 0
+    # Newest first.
+    candidates.sort(key=lambda d: str(d.get("started_at") or ""), reverse=True)
+    return int(candidates[0].get("pid") or 0)
+
+
+def _build_wizard_pwsh_injector(
+    pwsh_pid: int,
+    *,
+    client_factory: Optional[Callable[[int], object]] = None,
+) -> Optional[Callable[[str], bool]]:
+    """Return a callable that writes to a wizard pwsh's console buffer.
+
+    The returned function takes a string and returns True on successful
+    delivery, False on failure. Returns None when the wizard pwsh client
+    cannot be loaded (no pywin32, non-Windows). The caller layers this on
+    top of the DAB injector so DAB stays the fallback.
+    """
+    if pwsh_pid <= 0:
+        return None
+    if client_factory is None:
+        client_cls, _err = _import_wizard_pwsh_client()
+        if client_cls is None:
+            return None
+        client_factory = lambda pid: client_cls(pid=pid)  # type: ignore[misc]
+    try:
+        client = client_factory(pwsh_pid)
+    except Exception:
+        return None
+
+    def deliver(text: str) -> bool:
+        if not text:
+            return True
+        try:
+            # Append newline + submit so the agent receives it as a full
+            # line. claude.exe and codex both consume console-line input
+            # via WriteConsoleInput, which doesn't need focus.
+            payload = text if text.endswith("\n") else text + "\n"
+            resp = client.write(payload, submit=True)
+            ok = isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
+            return bool(ok)
+        except Exception:
+            return False
+
+    return deliver
 
 
 def _menu_navigation_keys(snapshot: str, decision: MenuDecision) -> list[str]:
@@ -628,6 +919,9 @@ class IdleWatchLoop:
     initial_silence_age: float = 0.0
     provider: str = "codex"  # which classifier to use ("codex" | "claude")
     status_fn: Optional[Callable[[str], None]] = None
+    session_id: str = ""  # used for wake-signal subscription + sentinel path
+    wake_pipe_name: str = ""  # explicit override for the wake-signal pipe
+    post_wake_retry_delay: float = DEFAULT_POST_WAKE_RETRY_DELAY  # Fix 4
     baseline: Optional[str] = None
     nudge_count: int = 0
     menu_answer_count: int = 0
@@ -639,6 +933,10 @@ class IdleWatchLoop:
     silence_start: Optional[float] = None
     last_event: str = "none"
     history: List[Tuple[float, str]] = field(default_factory=list)
+    rate_limit_probed: bool = False  # Fix 3: one-shot probe before first sleep
+    post_wake_retry_at: Optional[float] = None  # Fix 4: 5-min retry deadline
+    post_wake_baseline: Optional[str] = None  # snapshot at wake to compare for progress
+    _wake_last_seq: int = 0  # signal-bus cursor for early wake
 
     def _record(self, kind: str) -> None:
         self.last_event = kind
@@ -790,6 +1088,69 @@ class IdleWatchLoop:
         self.nudge_count += 1
         self.plan_mode_first_seen = None
 
+    def _build_wake_client(self):
+        """Build (and cache) a wizard-pwsh client for the wake topic, or None.
+
+        Caches on the instance so we don't reimport pywin32 every sleep tick.
+        Returns the client or None when no signal-bus channel is reachable
+        (non-Windows host, no pipe in env or sidecar, missing pywin32).
+        """
+        if getattr(self, "_wake_client_cached_for", None) == (self.wake_pipe_name, self.session_id):
+            return self._wake_client_cache  # type: ignore[attr-defined]
+        pipe = self.wake_pipe_name or _resolve_wake_pipe_name(self.session_id)
+        client = None
+        if pipe and os.name == "nt":
+            client_cls, _err = _import_wizard_pwsh_client()
+            if client_cls is not None:
+                try:
+                    client = client_cls(pipe_name=pipe)
+                except Exception:
+                    client = None
+        self._wake_client_cache = client  # type: ignore[attr-defined]
+        self._wake_client_cached_for = (self.wake_pipe_name, self.session_id)  # type: ignore[attr-defined]
+        return client
+
+    def _interruptible_sleep(self, delay: float) -> bool:
+        """Sleep up to ``delay`` seconds; return True if woken externally.
+
+        Wakes via:
+        - the wizard PowerShell signal bus (preferred when a pipe is
+          available — checked every WAKE_CHECK_PERIOD_PIPE seconds), or
+        - a sentinel file at ``wake_sentinel_path(session_id)``
+          (always checked, even when the signal client is up — covers
+          callers without pipe access).
+        """
+        if delay <= 0.0:
+            return False
+        deadline = self.clock() + delay
+        client = self._build_wake_client()
+        topic = wake_signal_topic(self.session_id) if self.session_id else ""
+        sentinel = wake_sentinel_path(self.session_id) if self.session_id else None
+        check_period = WAKE_CHECK_PERIOD_PIPE if client is not None else WAKE_CHECK_PERIOD_FILE
+        while self.clock() < deadline:
+            chunk = min(check_period, deadline - self.clock())
+            self.sleep_fn(chunk)
+            if client is not None and topic:
+                try:
+                    resp = client.read_signal(topic, since=self._wake_last_seq)
+                    events = resp.get("events") if isinstance(resp, dict) else None
+                    if events:
+                        last_event = events[-1] if isinstance(events, list) else None
+                        if isinstance(last_event, dict):
+                            self._wake_last_seq = int(last_event.get("seq", self._wake_last_seq) or self._wake_last_seq)
+                        self._status("Wake signal received; resuming early")
+                        return True
+                except Exception:
+                    pass  # transient pipe error; keep sleeping
+            if sentinel is not None and sentinel.is_file():
+                try:
+                    sentinel.unlink()
+                except OSError:
+                    pass
+                self._status("Wake sentinel touched; resuming early")
+                return True
+        return False
+
     def _recover_rate_limit(self, snapshot: str) -> None:
         delay = parse_rate_limit_retry_delay(
             snapshot,
@@ -797,10 +1158,19 @@ class IdleWatchLoop:
             margin=self.rate_limit_retry_margin,
         )
         self._status(f"Rate limit visible; sleep {delay:.0f}s before retry")
-        self.sleep_fn(delay)
+        woken = self._interruptible_sleep(delay)
+        if woken:
+            self._status("Sleep interrupted by wake channel")
         self._status(f"Type {self.nudge!r}")
         self.injector(self.nudge)
         self.nudge_count += 1
+        # Fix 4: arm the post-wake retry. If the agent doesn't visibly
+        # respond within post_wake_retry_delay seconds, send the nudge
+        # again — covers cases where the limit was actually still in
+        # effect, the delivery channel dropped the keystroke, or the
+        # agent missed the input on focus change.
+        self.post_wake_retry_at = self.clock() + max(0.0, self.post_wake_retry_delay)
+        self.post_wake_baseline = self.observer()
 
     def effective_poll_period(self) -> float:
         """Short poll cadence when a menu detector is wired up, else period.
@@ -865,7 +1235,49 @@ class IdleWatchLoop:
             self.sleep_fn(self.effective_poll_period())
             current = self.observer()
         terminal_state = classify_terminal_state(current, self.menu_detector, self.provider)
+        # Fix 4: post-wake retry — even before the rate_limit check, if a
+        # prior recovery armed a 5-min retry and the snapshot hasn't budged
+        # since wake, send the nudge again. This catches both delivery
+        # failures and stale-limit cases where the first nudge wasn't
+        # absorbed.
+        if (
+            self.post_wake_retry_at is not None
+            and self.clock() >= self.post_wake_retry_at
+        ):
+            if current == (self.post_wake_baseline or ""):
+                self._status(f"Post-wake retry: type {self.nudge!r} again")
+                self.injector(self.nudge)
+                self.nudge_count += 1
+            self.post_wake_retry_at = None
+            self.post_wake_baseline = None
+            self.baseline = self.observer()
+            self._refresh_menu_tracking(self.baseline)
+            self.silence_start = self.clock()
+            self._record("post_wake_retry")
+            return "post_wake_retry"
         if terminal_state == "rate_limited":
+            # Fix 3: probe with one nudge before believing the limit text
+            # on first detection per attach. Restored sessions and old
+            # scrollback often have stale "limit reached" messages whose
+            # window already cleared. Send one nudge, watch briefly, only
+            # commit to the long sleep if the snapshot doesn't move.
+            if not self.rate_limit_probed:
+                self.rate_limit_probed = True
+                self._status(f"Rate-limit probe: type {self.nudge!r} once before sleep")
+                self.injector(self.nudge)
+                self.nudge_count += 1
+                latest = self._wait_for_snapshot_change(
+                    current,
+                    timeout=min(self.prompt_idle_timeout or 30.0, 30.0),
+                    poll_period=1.0,
+                )
+                if latest != current:
+                    # Probe succeeded — limit text was stale.
+                    self.baseline = latest
+                    self._refresh_menu_tracking(self.baseline)
+                    self.silence_start = self.clock()
+                    self._record("rate_limit_probe_cleared")
+                    return "rate_limit_probe_cleared"
             self._recover_rate_limit(current)
             self.baseline = self.observer()
             self._refresh_menu_tracking(self.baseline)
@@ -877,6 +1289,10 @@ class IdleWatchLoop:
             self.baseline = self.observer()
             self._refresh_menu_tracking(self.baseline)
             self.silence_start = self.clock()
+            # A genuine interrupt-recovery counts as progress; clear the
+            # rate-limit probe gate so a future limit hit gets a fresh
+            # probe pass.
+            self.rate_limit_probed = False
             self._record("interrupted_recovered")
             return "interrupted_recovered"
         if terminal_state == "plan_mode":
@@ -898,6 +1314,10 @@ class IdleWatchLoop:
             self._refresh_menu_tracking(current)
             self.plan_mode_first_seen = None
             self.silence_start = self.clock()
+            # Snapshot changed — agent is making progress; clear the
+            # rate-limit probe gate so a future limit hit gets a fresh
+            # probe + sleep cycle.
+            self.rate_limit_probed = False
             self._record("changed")
             return "changed"
 
@@ -908,6 +1328,19 @@ class IdleWatchLoop:
             self.silence_start = self.clock()
             self._record("no_codex_wait")
             return "no_codex_wait"
+        if terminal_state == "no_resume_targets":
+            # Fix 6: agent was launched in --resume but no saved sessions
+            # exist. Without intervention the loop spins forever in the
+            # picker. Send Ctrl+C once to exit; on the next tick the
+            # tab will be at a plain pwsh prompt (`no_codex`) or restart
+            # claude/codex from a fresh state.
+            self._status("No resume targets visible; sending Ctrl+C to exit picker")
+            self._send_keys("^c")
+            self.baseline = self.observer()
+            self._refresh_menu_tracking(self.baseline)
+            self.silence_start = self.clock()
+            self._record("no_resume_targets_exit")
+            return "no_resume_targets_exit"
         if terminal_state == "resume_picker":
             self.baseline = current
             self._refresh_menu_tracking(current)
@@ -1427,6 +1860,82 @@ def _cmd_env_wrapper(command: Sequence[str]) -> list[str]:
     return ["cmd.exe", "/d", "/c", f"set WIZARD_PWSH_CONTROL=1&& {command_text}"]
 
 
+def resolve_wt_exe() -> Optional[str]:
+    """Locate Windows Terminal's `wt.exe`. Returns None when unavailable.
+
+    Tested on Windows only — non-nt platforms always return None so the
+    legacy CREATE_NEW_CONSOLE path remains the fallback. On Windows the
+    Store-installed Windows Terminal lives under
+    ``%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe``; PATH usually
+    already includes that directory, but the explicit fallback guards
+    against shells that strip WindowsApps from PATH (e.g. Git Bash on
+    older configurations).
+    """
+    if os.name != "nt":
+        return None
+    explicit = os.environ.get("WIZARD_WT_EXE", "").strip()
+    if explicit:
+        if os.path.isfile(explicit):
+            return explicit
+        return None
+    import shutil as _shutil
+    found = _shutil.which("wt.exe") or _shutil.which("wt")
+    if found:
+        return found
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidate = Path(local_app) / "Microsoft" / "WindowsApps" / "wt.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _resolve_wt_window_name(loop_args: Sequence[str]) -> str:
+    """Pick the wt.exe `-w` target for new-tab spawns.
+
+    Precedence: `--wt-window <name>` arg, then WIZARD_LOOP_WT_WINDOW env,
+    then DEFAULT_LOOP_WT_WINDOW. A named window means subsequent loops join
+    the same window as additional tabs (anti-pattern #5).
+    """
+    explicit = _loop_option_value(loop_args, "--wt-window")
+    if explicit:
+        return explicit
+    env_value = (os.environ.get("WIZARD_LOOP_WT_WINDOW") or "").strip()
+    if env_value:
+        return env_value
+    return DEFAULT_LOOP_WT_WINDOW
+
+
+def _build_wt_new_tab_command(
+    *,
+    pwsh_exe: str,
+    launch_script: str,
+    title: str,
+    cwd: str,
+    wt_window: str,
+    wt_exe: str,
+) -> list[str]:
+    """Construct `wt.exe -w <window> new-tab -d <cwd> --title T pwsh ...`.
+
+    Uses a named wt window so re-runs land as new tabs in the same window
+    instead of creating fresh terminal windows for every loop. The pwsh
+    invocation reuses the same encoded-command transport as the legacy
+    new-console path so WIZARD_PWSH_CONTROL bootstrap is identical.
+    """
+    inner = _pwsh_command_with_control_env(pwsh_exe, launch_script)
+    return [
+        wt_exe,
+        "-w",
+        wt_window,
+        "new-tab",
+        "-d",
+        cwd or os.getcwd(),
+        "--title",
+        title,
+        *inner,
+    ]
+
+
 def _loop_title_prefix(provider: str = "codex") -> str:
     return "Claude Loop" if str(provider).casefold() == "claude" else DEFAULT_LAUNCH_TITLE_PREFIX
 
@@ -1462,7 +1971,19 @@ def _launch_pwsh_for_loop(
     title: Optional[str] = None,
     visible_terminal: bool = False,
     popen_factory: Optional[Callable[..., subprocess.Popen]] = None,
+    new_window: bool = False,
+    wt_window: str = DEFAULT_LOOP_WT_WINDOW,
+    wt_exe_resolver: Optional[Callable[[], Optional[str]]] = None,
 ) -> dict[str, object]:
+    """Launch a fresh pwsh+agent session, preferring a Windows Terminal tab.
+
+    Default path on Windows is `wt.exe -w <wt_window> new-tab` so each loop
+    spawns as a new tab inside one shared wt window — see
+    docs/loop_session_control_antipatterns.md anti-pattern #5. Caller can
+    force the legacy single-window CREATE_NEW_CONSOLE path with
+    ``new_window=True`` (or the loop CLI's ``--new-window`` flag), and
+    non-Windows platforms always use the legacy path.
+    """
     provider = str(provider or "codex").casefold()
     launch_title = title or _default_window_title(provider)
     session = managed_terminal.create_session(
@@ -1490,7 +2011,23 @@ def _launch_pwsh_for_loop(
         launch_env.setdefault("WIZARD_PWSH_CONTROL", "1")
     popen_kwargs = {"env": launch_env}
     pwsh_exe = _default_wizard_pwsh_exe()
-    if os.name == "nt" and visible_terminal:
+    wt_exe = (wt_exe_resolver or resolve_wt_exe)() if not new_window else None
+    spawn_mode = "new_console"
+    spawned_wt_window = ""
+    if os.name == "nt" and not new_window and wt_exe:
+        command = _build_wt_new_tab_command(
+            pwsh_exe=pwsh_exe,
+            launch_script=launch_script,
+            title=launch_title,
+            cwd=os.getcwd(),
+            wt_window=wt_window,
+            wt_exe=wt_exe,
+        )
+        spawn_mode = "wt_new_tab"
+        spawned_wt_window = wt_window
+        # wt.exe is fire-and-forget; its own pid is the launcher, the real
+        # pwsh child runs under the WindowsTerminal.exe process tree.
+    elif os.name == "nt" and visible_terminal:
         if hasattr(subprocess, "CREATE_NEW_CONSOLE"):
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
         command = _pwsh_command_with_control_env(pwsh_exe, launch_script)
@@ -1509,6 +2046,8 @@ def _launch_pwsh_for_loop(
         str(session["session_id"]),
         process_pid=int(getattr(proc, "pid", 0) or 0),
         state="launch_requested",
+        spawn_mode=spawn_mode,
+        wt_window_id=spawned_wt_window,
     )
     if isinstance(updated, dict):
         merged = dict(session)
@@ -1678,6 +2217,10 @@ def classify_terminal_state(
     normalized = (provider or "codex").strip().lower()
     if normalized == "claude":
         state = classify_claude_terminal_state(snapshot)
+        if state == "no_resume_targets":
+            return "no_resume_targets"
+        if state == "resume_picker":
+            return "resume_picker"
         if state in {"trust_prompt", "permissions_prompt", "approval_prompt", "generic_question"}:
             return "question"
         if state == "no_claude":
@@ -1691,6 +2234,8 @@ def classify_terminal_state(
             return "question"
         return "codex"
     state = classify_codex_terminal_state(snapshot)
+    if state == "no_resume_targets":
+        return "no_resume_targets"
     if state == "resume_picker":
         return "resume_picker"
     if state in {"sandbox_setup", "trust_prompt", "permissions_prompt", "plan_prompt", "generic_question"}:
@@ -1744,6 +2289,20 @@ def run_wrapper_loop(
         ensure_project_trust(os.getcwd())
     normalized_child_args = _child_args_with_loop_defaults(normalized_child_args, provider=provider)
 
+    new_window = _loop_has_flag(normalized_loop_args, "--new-window")
+    wt_window = _resolve_wt_window_name(normalized_loop_args)
+    if not new_window and resolve_wt_exe() is not None:
+        emit_loop_status(
+            f"Spawning loop tab in Windows Terminal window {wt_window!r} "
+            f"(use --new-window to force a separate console)."
+        )
+    elif new_window:
+        emit_loop_status("Spawning loop in a new console window (--new-window).")
+    else:
+        emit_loop_status(
+            "wt.exe not found; falling back to a new console window. "
+            "Set WIZARD_WT_EXE to override or install Windows Terminal."
+        )
     session = _launch_pwsh_for_loop(
         normalized_child_args,
         env=env,
@@ -1751,6 +2310,8 @@ def run_wrapper_loop(
         provider=provider,
         visible_terminal=provider == "claude",
         popen_factory=popen_factory,
+        new_window=new_window,
+        wt_window=wt_window,
     )
     title = str(session["window_title"])
     hwnd = wait_for_window_hwnd(
@@ -1799,8 +2360,12 @@ def run_wrapper_loop(
         )
     else:
         managed_terminal.update_session(str(session["session_id"]), state="waiting_for_codex")
+    # Drop spawn-only flags before handing off to run_cli; they shape how
+    # the pwsh tab was created, not how the attached loop behaves.
+    attach_loop_args = [arg for arg in normalized_loop_args if arg != "--new-window"]
+    attach_loop_args = _strip_loop_option(attach_loop_args, "--wt-window")
     attach_args = [
-        *normalized_loop_args,
+        *attach_loop_args,
         "--initial-nudge",
         "--mode",
         "dab",
@@ -1810,6 +2375,22 @@ def run_wrapper_loop(
         str(session["session_id"]),
     ]
     return run_cli(attach_args)
+
+
+def _strip_loop_option(args: Sequence[str], flag: str) -> list[str]:
+    """Remove ``flag`` and its single value from a loop-arg list (immutable)."""
+    out: list[str] = []
+    items = list(args)
+    skip_next = False
+    for token in items:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == flag:
+            skip_next = True
+            continue
+        out.append(token)
+    return out
 
 
 def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
@@ -1887,6 +2468,39 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
                         "Claude Code prompts; 'gemini' looks for Gemini CLI. "
                         "Plain pwsh (no agent) will be classified as 'no_codex' "
                         "and the loop will skip nudges, regardless of provider.")
+    p.add_argument("--prompt", type=str, default="",
+                   help="Initial text to send into the agent session as the "
+                        "first user message. Used by `codex loop --prompt …` "
+                        "and `claude loop --prompt …` to seed a fresh "
+                        "conversation. Sent in plan mode by default — use "
+                        "--no-plan-mode-prompt to send it as a regular "
+                        "non-plan message.")
+    p.add_argument("--no-plan-mode-prompt", action="store_true",
+                   help="Skip the provider plan-mode entry keystroke before "
+                        "typing --prompt. Default: enter plan mode first.")
+    p.add_argument("--new-window", action="store_true",
+                   help="Force the loop to spawn the controlled session in "
+                        "its own console window instead of a Windows Terminal "
+                        "tab. Default: open as a tab in the wizard-loops wt "
+                        "window. Honored only at launch time; ignored when "
+                        "the loop is attached to an existing session.")
+    p.add_argument("--wt-window", type=str, default=DEFAULT_LOOP_WT_WINDOW,
+                   help=f"Windows Terminal window name to spawn loop tabs in "
+                        f"(default {DEFAULT_LOOP_WT_WINDOW!r}). All loops in "
+                        f"this window land as new tabs of one wt instance.")
+    p.add_argument("--wake", type=str, default="",
+                   help="Wake a sleeping loop driver by session id. Publishes "
+                        "the wizard.loop.wake.<sid> signal on the recorded "
+                        "wizard pwsh pipe; falls back to a sentinel file at "
+                        "%%LOCALAPPDATA%%\\WizardLoopWake\\<sid>.touch when no "
+                        "pipe is available. Cuts a multi-hour mis-sleep to "
+                        "the next wake-poll boundary (5-60s).")
+    p.add_argument("--post-wake-retry-delay", type=float,
+                   default=DEFAULT_POST_WAKE_RETRY_DELAY,
+                   help=f"Seconds after a rate-limit wake to fire a follow-up "
+                        f"nudge if the agent didn't visibly respond "
+                        f"(default {int(DEFAULT_POST_WAKE_RETRY_DELAY)}). "
+                        f"Set 0 to disable.")
     return p
 
 
@@ -2041,7 +2655,15 @@ def maybe_send_initial_nudge(
     sleep_fn: Callable[[float], None] = time.sleep,
     menu_type_gap: float = 0.5,
     status_fn: Optional[Callable[[str], None]] = None,
+    initial_prompt: str = "",
+    initial_prompt_in_plan_mode: bool = True,
 ) -> bool:
+    """Send the first message into a freshly-attached session.
+
+    When ``initial_prompt`` is set (from the loop's ``--prompt`` arg), it is
+    typed instead of ``nudge`` and — by default — preceded by the provider's
+    plan-mode entry keystroke so the conversation opens in plan mode.
+    """
     def status(message: str) -> None:
         if status_fn is not None:
             status_fn(message)
@@ -2050,8 +2672,15 @@ def maybe_send_initial_nudge(
     if classify_terminal_state(snapshot, menu_detector, provider) != "codex":
         status("Initial nudge skipped: target is not ready")
         return False
+    seed_text = (initial_prompt or "").strip()
+    type_text = seed_text or nudge
+    use_provider_plan_mode = bool(seed_text) and initial_prompt_in_plan_mode
     prompt_text = active_prompt_text(snapshot)
-    if prompt_text and _is_loop_owned_prompt_text(prompt_text, nudge):
+    if (
+        not seed_text
+        and prompt_text
+        and _is_loop_owned_prompt_text(prompt_text, nudge)
+    ):
         status(f"Type {nudge!r} by submitting queued prompt")
         if press_keys is not None:
             press_keys("{ENTER}")
@@ -2061,23 +2690,40 @@ def maybe_send_initial_nudge(
     if prompt_text and prompt_clear_keys and press_keys is not None:
         status("Clear stale prompt text")
         press_keys(prompt_clear_keys)
-    if plan_mode_enter_keys and press_keys is not None:
+    effective_plan_keys = plan_mode_enter_keys
+    effective_plan_prefix = plan_mode_prefix
+    if use_provider_plan_mode and not effective_plan_keys and not effective_plan_prefix:
+        effective_plan_keys = PROVIDER_PLAN_MODE_ENTER_KEYS.get(str(provider).casefold(), "")
+        effective_plan_prefix = PROVIDER_PLAN_MODE_PREFIX.get(str(provider).casefold(), "")
+    if effective_plan_keys and press_keys is not None:
         status("Switch mode before continuing")
-        press_keys(plan_mode_enter_keys)
+        press_keys(effective_plan_keys)
         if menu_type_gap:
             sleep_fn(menu_type_gap)
-    if plan_mode_prefix:
-        status(f"Type plan command: {plan_mode_prefix!r}")
-        injector(plan_mode_prefix)
+    if effective_plan_prefix:
+        status(f"Type plan command: {effective_plan_prefix!r}")
+        injector(effective_plan_prefix)
         if menu_type_gap:
             sleep_fn(menu_type_gap)
-    status(f"Type {nudge!r}")
-    injector(nudge)
+    if seed_text:
+        status(f"Type initial prompt ({len(seed_text)} chars)")
+    else:
+        status(f"Type {type_text!r}")
+    injector(type_text)
     return True
 
 
 def run_cli(argv: Sequence[str]) -> int:
     args = _build_arg_parser().parse_args(list(argv))
+
+    # --wake <sid>: short-circuit; do not start a loop driver. Publishes
+    # the wizard.loop.wake.<sid> signal (or touches the sentinel file as
+    # fallback) and exits. Used to nudge a sleeping loop driver from any
+    # outside shell or skill.
+    if args.wake:
+        result = publish_wake_signal(args.wake)
+        emit_loop_status(f"Wake {args.wake!r}: {json.dumps(result, default=str)}")
+        return 0
 
     period = resolve_period(args.period)
 
@@ -2103,6 +2749,59 @@ def run_cli(argv: Sequence[str]) -> int:
     if str(args.provider).casefold() in ("claude", "gemini") and not args.no_plan_mode_switch:
         plan_prefix = ""
     menu_detector = None if args.no_menu_detect else default_menu_detector
+
+    # Fix 5: layer wizard-pwsh `client.write()` over the DAB injector for
+    # tabs whose pwsh shell is the wizard host. WriteConsoleInput delivers
+    # without stealing focus and bypasses the DAB no-focus failure mode
+    # entirely. Falls back to DAB when no wizard pwsh PID can be
+    # discovered or when the pwsh write fails.
+    if args.mode == "dab" and args.session_id:
+        target_pwsh_pid = discover_target_pwsh_pid(session_id=args.session_id)
+        if target_pwsh_pid:
+            pwsh_inject = _build_wizard_pwsh_injector(target_pwsh_pid)
+            if pwsh_inject is not None:
+                emit_loop_status(
+                    f"Wizard-pwsh delivery enabled (target pid={target_pwsh_pid}); "
+                    f"DAB stays as fallback."
+                )
+                dab_inject = injector
+                # Persist on sidecar for visibility.
+                try:
+                    managed_terminal.update_session(
+                        args.session_id,
+                        loop_target_pwsh_pid=target_pwsh_pid,
+                    )
+                except Exception:
+                    pass
+
+                def layered_inject(text: str) -> None:
+                    # Defensive: DAB key sequences like "{ENTER}" must not
+                    # be sent through the line-write channel. Detect the
+                    # `{XXX}` shape and route those to DAB.
+                    stripped = (text or "").strip()
+                    is_key_seq = (
+                        stripped.startswith("{") and stripped.endswith("}")
+                        and "}" in stripped[:-1] is False
+                        and len(stripped) > 2
+                    )
+                    if is_key_seq or "{ENTER}" in text or "{DOWN}" in text or "{UP}" in text or "{TAB}" in text:
+                        dab_inject(text)
+                        return
+                    if pwsh_inject(text):
+                        try:
+                            managed_terminal.update_session(
+                                args.session_id,
+                                last_delivery_mode="pwsh_console_write",
+                                last_no_focus_failure="",
+                            )
+                        except Exception:
+                            pass
+                        return
+                    # pwsh write failed; fall back to DAB and keep the
+                    # original failure-recording behaviour.
+                    dab_inject(text)
+
+                injector = layered_inject
     emit_loop_status(
         "Managing "
         + describe_loop_target(
@@ -2114,7 +2813,23 @@ def run_cli(argv: Sequence[str]) -> int:
         )
     )
     initial_silence_age = managed_session_initial_silence_age(args.session_id)
-    if args.initial_nudge:
+    # Record this loop driver's parent wizard pwsh pipe on the sidecar so
+    # `python -m ai_wrappers.idle_watch_loop --wake <sid>` from another
+    # shell can publish the wake signal directly. Best-effort: silently
+    # skip when env not present or sidecar update fails.
+    if args.session_id:
+        driver_pipe = (os.environ.get("WIZARD_PWSH_CONTROL_PIPE") or "").strip()
+        if driver_pipe:
+            try:
+                managed_terminal.update_session(
+                    args.session_id,
+                    loop_driver_pwsh_pipe=driver_pipe,
+                    loop_driver_pid=os.getpid(),
+                )
+            except Exception:
+                pass
+    initial_prompt_text = (args.prompt or "").strip()
+    if args.initial_nudge or initial_prompt_text:
         maybe_send_initial_nudge(
             observer,
             injector,
@@ -2126,6 +2841,8 @@ def run_cli(argv: Sequence[str]) -> int:
             provider=args.provider,
             menu_detector=menu_detector,
             status_fn=emit_loop_status,
+            initial_prompt=initial_prompt_text,
+            initial_prompt_in_plan_mode=not args.no_plan_mode_prompt,
         )
     if initial_silence_age >= period:
         emit_loop_status(f"Target already idle for {initial_silence_age:.0f}s; check immediately")
@@ -2147,6 +2864,8 @@ def run_cli(argv: Sequence[str]) -> int:
         initial_silence_age=initial_silence_age,
         provider=args.provider,
         status_fn=emit_loop_status,
+        session_id=args.session_id or "",
+        post_wake_retry_delay=args.post_wake_retry_delay,
     )
     loop.run(max_ticks=args.max_ticks, max_seconds=args.max_seconds)
     return 0

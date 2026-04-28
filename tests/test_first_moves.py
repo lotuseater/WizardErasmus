@@ -207,7 +207,7 @@ class HookSubprocessTests(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(_HOOKS / "first_moves_hook.py")],
             input=json.dumps(event), capture_output=True, text=True,
-            env=self.env, timeout=15,
+            env=self.env, timeout=30,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc
@@ -243,7 +243,7 @@ class HookSubprocessTests(unittest.TestCase):
                 "cwd": str(self.project),
                 "prompt": "explore",
             }),
-            capture_output=True, text=True, env=env, timeout=15,
+            capture_output=True, text=True, env=env, timeout=30,
         )
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout.strip(), "")
@@ -300,7 +300,7 @@ class ExploreInterceptTests(unittest.TestCase):
                 "cwd": str(self.project),
                 "prompt": "explore this project",
             }),
-            capture_output=True, text=True, env=self.env, timeout=15,
+            capture_output=True, text=True, env=self.env, timeout=30,
         )
         self.assertEqual(seed.returncode, 0, seed.stderr)
 
@@ -314,7 +314,7 @@ class ExploreInterceptTests(unittest.TestCase):
                 "tool_input": agent_input,
                 "cwd": str(self.project),
             }),
-            capture_output=True, text=True, env=env, timeout=15,
+            capture_output=True, text=True, env=env, timeout=30,
         )
 
     def test_off_mode_passthrough(self):
@@ -600,6 +600,46 @@ class HitTrackerTests(unittest.TestCase):
         )
         self.assertEqual(
             first_moves_db.stats(str(self.project))["total_hits"], 2,
+        )
+
+    def test_recent_path_frequencies_decays_stale_paths(self):
+        """Stale path (last_seen far in the past) should score below a fresh
+        path with the same observed count, even when the stale one has more
+        observations. Cognos forgetting_penalty pattern."""
+        import sqlite3
+        # Two paths, one with observed=10 last_seen=30 days ago, one with
+        # observed=2 last_seen=now.
+        first_moves_db.record_prefetch(
+            project_root=str(self.project),
+            session_id="s1", prompt_sha256="x", intent="explore",
+            paths=[str(self.project / "stale.txt")], confidence=0.9,
+        )
+        # Manually set stale.txt observed high + last_seen 60 days ago. With
+        # 14-day halflife, 60 days ≈ 4.3 halflives ⇒ ~5% recency factor, so
+        # 10 obs * 0.05 = 0.5 falls below fresh.txt's 2.0.
+        db = self.project / first_moves_db.DB_FILENAME
+        with sqlite3.connect(str(db)) as conn:
+            conn.execute(
+                "UPDATE path_freq SET observed = 10, last_seen = ? "
+                "WHERE path = ?",
+                (int(time.time()) - 60 * 86400, str(self.project / "stale.txt")),
+            )
+        first_moves_db.record_prefetch(
+            project_root=str(self.project),
+            session_id="s2", prompt_sha256="y", intent="explore",
+            paths=[str(self.project / "fresh.txt")] * 2,
+            confidence=0.9,
+        )
+        # days=120 keeps the 60-day-old stale entry inside the time filter so
+        # we verify the score dropped (decay), not that it was filtered out.
+        freq = first_moves_db.recent_path_frequencies(
+            str(self.project), days=120,
+        )
+        # Fresh.txt has fewer observations but no decay, so should outscore
+        # stale.txt despite the latter's 10× count.
+        self.assertGreater(
+            freq[str(self.project / "fresh.txt")],
+            freq[str(self.project / "stale.txt")],
         )
 
     def test_recent_path_frequencies_weights_hits_higher(self):

@@ -41,6 +41,64 @@ from claude_session_summary import load_latest_project_summary  # noqa: E402
 from hook_utils import get_event_cwd  # noqa: E402
 
 
+CORPUS_REFRESH_AGE_SECONDS = 24 * 3600   # daily refresh threshold
+
+
+def _maybe_refresh_first_moves_corpus() -> None:
+    """If the first_moves corpus manifest is older than CORPUS_REFRESH_AGE_SECONDS
+    (24 hours), detach-spawn a fresh mining + embedding-index rebuild so the
+    predictor stays current with new transcripts. Fire-and-forget — the
+    SessionStart hook returns immediately while the rebuild runs in the
+    background. Both spawns are silent on failure.
+    """
+    if os.environ.get("WIZARD_FIRST_MOVES", "").strip().lower() in (
+        "0", "false", "no", "off"
+    ):
+        return
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    manifest = repo_root / "data" / "first_moves_corpus.manifest.json"
+    try:
+        age = time.time() - manifest.stat().st_mtime
+    except OSError:
+        # Manifest doesn't exist yet — first run; trigger a build.
+        age = float("inf")
+    if age < CORPUS_REFRESH_AGE_SECONDS:
+        return
+    try:
+        import subprocess
+        miner = repo_root / "scripts" / "build_first_moves_corpus.py"
+        indexer = repo_root / "scripts" / "build_first_moves_embedding_index.py"
+        if not miner.is_file():
+            return
+        # Two detached children, one chained after the other via a tiny shell
+        # script wrapper would be cleaner — but spawning them sequentially in
+        # a single python -c keeps platform behaviour consistent.
+        chain = (
+            f"import subprocess, sys; "
+            f"subprocess.run([sys.executable, r'{miner}', '--quiet']); "
+            + (f"subprocess.run([sys.executable, r'{indexer}', '--quiet'])"
+               if indexer.is_file() else "pass")
+        )
+        creationflags = 0
+        if sys.platform == "win32":
+            DETACHED_PROCESS = 0x00000008
+            CREATE_NEW_PROCESS_GROUP = 0x00000200
+            CREATE_NO_WINDOW = 0x08000000
+            creationflags = (
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+            )
+        subprocess.Popen(
+            [sys.executable, "-c", chain],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=creationflags,
+        )
+    except Exception:
+        pass
+
+
 def _maybe_warm_embed_service() -> None:
     """Detach-spawn the warm embedding daemon if first_moves embedding-NN
     is enabled. ON by default — the daemon is loopback-only and idle-exits
@@ -166,6 +224,13 @@ def main() -> None:
     # embedding-NN. Fire-and-forget; never blocks the session start.
     try:
         _maybe_warm_embed_service()
+    except Exception:
+        pass
+    # Daily corpus refresh — keeps the predictor current with new transcripts.
+    # Fire-and-forget; runs in a detached child while the user reads the
+    # session banner.
+    try:
+        _maybe_refresh_first_moves_corpus()
     except Exception:
         pass
     try:

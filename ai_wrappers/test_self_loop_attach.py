@@ -216,8 +216,12 @@ def test_blind_console_attach_reads_real_console_text_and_waits_on_claude_limit(
 
     assert rc == 0
     assert created[0]["provider"] == "claude"
-    assert injected == ["go on"]
-    assert any(delay > 1.0 for delay in sleeps)
+    # 2026-04-28 (Fix 3 + Fix 2): on the very first rate_limited tick the
+    # loop now PROBES with one nudge before believing the limit text;
+    # then the post-sleep recovery types nudge again. With the snapshot
+    # showing a past-today reset (3:50am vs current ~14:00), the parser
+    # also returns 0 (Fix 2) so no real wait — but both nudges must fire.
+    assert injected == ["go on", "go on"]
     assert updated[-1] == ("managed-blind-limit", {"state": "self_loop_detached"})
 
 

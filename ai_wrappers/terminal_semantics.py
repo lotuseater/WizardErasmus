@@ -75,6 +75,30 @@ _CLAUDE_RATE_LIMIT_MARKER = re.compile(
 )
 _CLAUDE_PLAIN_POWERSHELL = _CODEX_PLAIN_POWERSHELL
 
+# Terminal state when the agent (Claude or Codex) was launched in resume
+# mode but no saved sessions exist on disk. Both agents prompt the user
+# to Ctrl+C out and start fresh; without external recovery the loop spins
+# forever in the picker. Detected ahead of the generic resume_picker
+# state so the loop can take corrective action (Fix 6, 2026-04-28 audit).
+_NO_RESUME_TARGETS_MARKER = re.compile(
+    r"\bNo\s+conversations?\s+found\s+to\s+resume\b"
+    r"|\bno\s+saved\s+sessions?\b"
+    r"|\bno\s+(?:codex|claude)\s+sessions?\s+found\b",
+    re.IGNORECASE,
+)
+# Claude Code's resume picker — `claude --resume` opens a list of prior
+# conversations for arrow-key selection. Without explicit detection the
+# Claude classifier returns `claude_ready`, the loop's initial-nudge
+# fires "go on" → submits the highlighted (first) entry. User reported
+# 2026-04-28: "didn't have a chance to select the session I want — the
+# first was selected auto in a second."
+_CLAUDE_RESUME_PICKER_MARKER = re.compile(
+    r"\bResume\s+(?:Previous\s+)?Conversation\b"
+    r"|\bSelect\s+a\s+(?:previous\s+)?conversation\s+to\s+resume\b"
+    r"|\b(?:claude|conversations?)\s+to\s+resume\b",
+    re.IGNORECASE,
+)
+
 _GEMINI_READY_MARKER = re.compile(
     r"(?:gemini|type your message|enter to send|esc to cancel)",
     re.IGNORECASE,
@@ -127,6 +151,8 @@ def classify_codex_terminal_state(snapshot: str) -> str:
         return "trust_prompt"
     if _CODEX_PLAN_MARKER.search(text):
         return "plan_prompt"
+    if _NO_RESUME_TARGETS_MARKER.search(text):
+        return "no_resume_targets"
     if _CODEX_FAST_RESUME_PICKER.search(text):
         return "resume_picker"
     if _CODEX_PERMISSION_MARKER.search(text) and _CODEX_NUMBERED_OPTION.search(text):
@@ -143,11 +169,24 @@ def classify_codex_terminal_state(snapshot: str) -> str:
 def classify_claude_terminal_state(snapshot: str) -> str:
     if _CLAUDE_RATE_LIMIT_MARKER.search(snapshot or ""):
         return "rate_limited"
+    # Resume-picker detection scans the FULL snapshot, not just the
+    # current_prompt_region tail — Claude's `Resume Previous Conversation`
+    # header sits above a horizontal-rule line that current_prompt_region
+    # uses as the cut point. If we only checked the tail we'd see only
+    # the numbered option lines and misclassify as generic_question, then
+    # auto-answer with the highest-numbered session (Fix 17).
+    if (snapshot or "") and _CLAUDE_RESUME_PICKER_MARKER.search(snapshot):
+        if not _NO_RESUME_TARGETS_MARKER.search(snapshot):
+            return "resume_picker"
     text = current_prompt_region(snapshot).strip()
     if not text:
         return "no_claude"
     if _CLAUDE_RATE_LIMIT_MARKER.search(text):
         return "rate_limited"
+    if _NO_RESUME_TARGETS_MARKER.search(text):
+        return "no_resume_targets"
+    if _CLAUDE_RESUME_PICKER_MARKER.search(text):
+        return "resume_picker"
     if _CLAUDE_TRUST_MARKER.search(text):
         return "trust_prompt"
     if _CLAUDE_PERMISSION_MARKER.search(text) and _CODEX_NUMBERED_OPTION.search(text):

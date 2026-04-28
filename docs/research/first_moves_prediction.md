@@ -373,6 +373,58 @@ embedding-NN entirely. Tools, scripts, and a future warm-embedding
 service can pass an embedding and benefit. Kill-switch at the call
 site (just don't pass `query_embedding`).
 
+## v1.5 update — Cognos forgetting_penalty + daily auto-refresh (2026-04-28)
+
+Two improvements borrowed from the Cognos sister project, plus a
+user-requested cadence guarantee.
+
+### Forgetting penalty in `recent_path_frequencies`
+
+Cognos's `RetrievalScoreBreakdown` (in `src/memory/knowledge_base.h`)
+includes `forgetting_penalty` alongside lexical, dense, recency, and
+neighbor-support signals. Our predictor's per-repo weighting was a
+flat `observed * (1 + 2 * hit_rate)` — a path observed 10× last month
+beat one observed 2× yesterday, even when "yesterday" reflected the
+project's *current* hot path.
+
+`recent_path_frequencies` now applies an exponential decay keyed on
+`last_seen`:
+
+```python
+recency = exp(-(age_seconds / RECENCY_HALFLIFE_DAYS_SECONDS) * ln 2)
+score   = observed * (1 + 2 * hit_rate) * recency
+```
+
+`RECENCY_HALFLIFE_DAYS = 14.0`. So a path last observed 14 days ago
+contributes half its weight; 28 days ago, a quarter; 60 days ago,
+~5%. New test `test_recent_path_frequencies_decays_stale_paths` builds
+a synthetic case where a 60-day-old path with `observed=10` correctly
+loses to a fresh path with `observed=2`.
+
+### Daily corpus refresh on SessionStart
+
+User requirement: repo info should be refreshed at least once a day.
+The session_start_hook now checks
+`data/first_moves_corpus.manifest.json`'s mtime; if older than
+`CORPUS_REFRESH_AGE_SECONDS = 86400` (24h) — or missing entirely —
+it detach-spawns the corpus miner and the embedding indexer in
+sequence. Fire-and-forget; the SessionStart hook returns immediately
+while the rebuild runs in the background. Subsequent sessions within
+24h skip the refresh. Manual override:
+
+```
+WIZARD_FIRST_MOVES=0    # disables the refresh too (everything is gated)
+python scripts/build_first_moves_corpus.py        # force-refresh manually
+python scripts/build_first_moves_embedding_index.py
+```
+
+### Net effect
+
+The predictor now ages out stale per-repo path frequencies on the
+~14-day halflife AND keeps its global corpus current automatically.
+Combined: yesterday's hot file in a project keeps its weight; a file
+that was hot 2 months ago and isn't anymore stops dominating.
+
 ## v1.4 update — mid-session secondary repo predictions (2026-04-28)
 
 Original behaviour: the hook fired exactly once per session (idempotency

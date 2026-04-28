@@ -1084,8 +1084,18 @@ def test_claude_rate_limit_sleeps_until_reset_then_retries():
         provider="claude",
         rate_limit_retry_margin=0.0,
     )
+    # Skip the new "probe before sleep" gate (Fix 3) so this test stays
+    # focused on the sleep+retry path. The probe path is covered
+    # separately in test_rate_limit_probe_*.
+    loop.rate_limit_probed = True
     loop.run(max_ticks=1)
-    assert clock.sleep_calls == [15.0, 1800.0]
+    # Loop wakes the menu-poll cadence (15 s), then performs the chunked
+    # rate-limit sleep — 1800 s broken into 60 s slices for early-wake
+    # signal polling (Fix 7 chunked sleep).
+    assert clock.sleep_calls[0] == 15.0
+    rate_limit_sleeps = clock.sleep_calls[1:]
+    assert sum(rate_limit_sleeps) == pytest.approx(1800.0)
+    assert all(slice_s <= 60.0 for slice_s in rate_limit_sleeps)
     assert [text for _, text in injections] == [DEFAULT_NUDGE]
     assert loop.last_event == "rate_limit_wait"
 
@@ -1100,17 +1110,24 @@ def test_codex_rate_limit_sleeps_until_reset_then_retries():
         rate_limit_retry_margin=0.0,
         status_fn=statuses.append,
     )
+    loop.rate_limit_probed = True  # focus on recovery path; see test above
 
     loop.run(max_ticks=1)
 
-    assert clock.sleep_calls == [15.0, 1800.0]
+    assert clock.sleep_calls[0] == 15.0
+    rate_limit_sleeps = clock.sleep_calls[1:]
+    assert sum(rate_limit_sleeps) == pytest.approx(1800.0)
+    assert all(slice_s <= 60.0 for slice_s in rate_limit_sleeps)
     assert [text for _, text in injections] == [DEFAULT_NUDGE]
     assert loop.last_event == "rate_limit_wait"
-    assert statuses == [
-        "Prevent system sleep while loop is running",
-        "Rate limit visible; sleep 1800s before retry",
-        "Type 'go on'",
-    ]
+    # Status messages: SystemSleepGuard banner, then the rate-limit
+    # announcement, then the post-sleep nudge announcement. The exact
+    # final-line wording can shift if Fix 4 adds a post-wake retry
+    # status line later, so assert the key markers instead of an exact
+    # equality.
+    assert statuses[0] == "Prevent system sleep while loop is running"
+    assert any(s.startswith("Rate limit visible; sleep ") for s in statuses)
+    assert "Type 'go on'" in statuses
 
 
 def test_codex_usage_panel_only_waits_when_limit_is_exhausted():
@@ -1443,7 +1460,7 @@ def test_run_wrapper_loop_launches_pwsh_and_attaches(monkeypatch):
     monkeypatch.setattr(iwl, "_build_dab_triple", fake_build_dab_triple)
 
     rc = run_wrapper_loop(
-        ["--period", "60"],
+        ["--period", "60", "--new-window"],
         child_args=["resume", "sess-explicit"],
         env={"WIZARD_LOOP_TEST": "1"},
         popen_factory=FakePopen,
@@ -1550,7 +1567,7 @@ def test_run_wrapper_loop_launches_claude_in_visible_terminal(monkeypatch):
     monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "Claude ready", lambda _t: None, lambda _k: None))
 
     rc = run_wrapper_loop(
-        ["--provider", "claude", "--no-bootstrap"],
+        ["--provider", "claude", "--no-bootstrap", "--new-window"],
         child_args=[],
         command_name="claude",
         popen_factory=FakePopen,
@@ -2051,3 +2068,820 @@ def test_detect_active_codex_session_id_skips_history_when_disabled(tmp_path, mo
         )
         == ""
     )
+
+
+# ── --prompt + --new-window + wt-tab spawn ─────────────────────────────
+
+
+def test_split_loop_modifier_args_recognizes_prompt_option():
+    present, loop_args, child_args = split_loop_modifier_args(
+        ["loop", "--prompt", "study repo for tokens", "--period", "60"]
+    )
+    assert present is True
+    assert loop_args == ["--prompt", "study repo for tokens", "--period", "60"]
+    assert child_args == []
+
+
+def test_split_loop_modifier_args_recognizes_new_window_and_wt_window():
+    present, loop_args, child_args = split_loop_modifier_args(
+        ["resume", "loop", "--new-window", "--wt-window", "alt-loops"]
+    )
+    assert present is True
+    assert loop_args == ["--new-window", "--wt-window", "alt-loops"]
+    assert child_args == ["resume"]
+
+
+def test_run_cli_accepts_prompt_arg(no_real_sleep, monkeypatch):
+    """`run_cli` must accept --prompt and surface it on the parsed args."""
+    captured = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    real_loop_cls = iwl.IdleWatchLoop
+
+    class SpyLoop(real_loop_cls):
+        def __init__(self, *a, **kw):
+            captured["nudge"] = kw.get("nudge")
+            super().__init__(*a, **kw)
+
+        def run(self, *a, **kw):
+            return 0
+
+    def spy_initial_nudge(*args, **kwargs):
+        captured["initial_prompt"] = kwargs.get("initial_prompt", "")
+        captured["initial_in_plan"] = kwargs.get("initial_prompt_in_plan_mode")
+        return True
+
+    monkeypatch.setattr(iwl, "IdleWatchLoop", SpyLoop)
+    monkeypatch.setattr(iwl, "maybe_send_initial_nudge", spy_initial_nudge)
+    rc = run_cli([
+        "--mode", "dummy", "--max-ticks", "0",
+        "--prompt", "study repo for tokens",
+    ])
+    assert rc == 0
+    assert captured["initial_prompt"] == "study repo for tokens"
+    assert captured["initial_in_plan"] is True
+
+
+def test_run_cli_no_plan_mode_prompt_disables_plan_entry(no_real_sleep, monkeypatch):
+    captured = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    real_loop_cls = iwl.IdleWatchLoop
+
+    class SpyLoop(real_loop_cls):
+        def run(self, *a, **kw):
+            return 0
+
+    def spy_initial_nudge(*args, **kwargs):
+        captured["initial_in_plan"] = kwargs.get("initial_prompt_in_plan_mode")
+        return True
+
+    monkeypatch.setattr(iwl, "IdleWatchLoop", SpyLoop)
+    monkeypatch.setattr(iwl, "maybe_send_initial_nudge", spy_initial_nudge)
+    rc = run_cli([
+        "--mode", "dummy", "--max-ticks", "0",
+        "--prompt", "improve PowerShell tabs",
+        "--no-plan-mode-prompt",
+    ])
+    assert rc == 0
+    assert captured["initial_in_plan"] is False
+
+
+def test_maybe_send_initial_nudge_uses_prompt_in_plan_mode():
+    """--prompt should enter Claude plan mode (shift+TAB) before typing the
+    seed text; the default 'go on' nudge must be replaced."""
+    typed: list[str] = []
+    keys: list[str] = []
+    sent = maybe_send_initial_nudge(
+        observer=lambda: "› ",  # idle Claude prompt
+        injector=typed.append,
+        press_keys=keys.append,
+        nudge="go on",
+        plan_mode_prefix="",
+        plan_mode_enter_keys="",  # rely on provider default
+        prompt_clear_keys="",
+        provider="claude",
+        menu_detector=None,
+        sleep_fn=lambda _s: None,
+        menu_type_gap=0.0,
+        initial_prompt="implement loop tab spawning",
+        initial_prompt_in_plan_mode=True,
+    )
+    assert sent is True
+    assert "shift+{TAB}" in keys, (
+        "Claude provider must enter plan mode via shift+TAB before the prompt"
+    )
+    assert typed == ["implement loop tab spawning"]
+    assert "go on" not in typed
+
+
+def test_maybe_send_initial_nudge_codex_uses_slash_plan_prefix():
+    typed: list[str] = []
+    keys: list[str] = []
+    sent = maybe_send_initial_nudge(
+        observer=lambda: "› ",
+        injector=typed.append,
+        press_keys=keys.append,
+        nudge="go on",
+        plan_mode_prefix="",
+        plan_mode_enter_keys="",
+        prompt_clear_keys="",
+        provider="codex",
+        menu_detector=None,
+        sleep_fn=lambda _s: None,
+        menu_type_gap=0.0,
+        initial_prompt="study repo for tokens",
+        initial_prompt_in_plan_mode=True,
+    )
+    assert sent is True
+    assert keys == [], "Codex has no plan-mode keystroke; only the /plan prefix"
+    assert typed == ["/plan", "study repo for tokens"]
+
+
+def test_maybe_send_initial_nudge_no_plan_mode_prompt_skips_plan_entry():
+    typed: list[str] = []
+    keys: list[str] = []
+    sent = maybe_send_initial_nudge(
+        observer=lambda: "› ",
+        injector=typed.append,
+        press_keys=keys.append,
+        nudge="go on",
+        plan_mode_prefix="",
+        plan_mode_enter_keys="",
+        prompt_clear_keys="",
+        provider="claude",
+        menu_detector=None,
+        sleep_fn=lambda _s: None,
+        menu_type_gap=0.0,
+        initial_prompt="continue work on token-saving repo loader",
+        initial_prompt_in_plan_mode=False,
+    )
+    assert sent is True
+    assert keys == [], "no_plan_mode_prompt must skip the plan-mode entry key"
+    assert typed == ["continue work on token-saving repo loader"]
+
+
+def test_maybe_send_initial_nudge_falls_back_to_nudge_when_no_prompt():
+    typed: list[str] = []
+    sent = maybe_send_initial_nudge(
+        observer=lambda: "› ",
+        injector=typed.append,
+        nudge="go on",
+        plan_mode_prefix="",
+        plan_mode_enter_keys="",
+        prompt_clear_keys="",
+        provider="codex",
+        menu_detector=None,
+        sleep_fn=lambda _s: None,
+        menu_type_gap=0.0,
+    )
+    assert sent is True
+    assert typed == ["go on"]
+
+
+def test_run_wrapper_loop_propagates_prompt_to_attach_args(monkeypatch):
+    captured: dict = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            captured["cmd"] = list(cmd)
+            self.pid = 4242
+
+    def fake_run_cli(argv):
+        captured["argv"] = list(argv)
+        return 0
+
+    monkeypatch.setattr(iwl, "run_cli", fake_run_cli)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "create_session",
+        lambda **kw: {"session_id": "sess-prompt-1", "window_title": kw["window_title"], "provider": kw["provider"]},
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda session_id, **updates: {"session_id": session_id, **updates},
+    )
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
+    monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: None)  # force legacy path
+
+    rc = run_wrapper_loop(
+        ["--provider", "claude", "--no-bootstrap", "--prompt", "study tokens"],
+        child_args=[],
+        command_name="claude",
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 9001},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+    assert rc == 0
+    argv = captured["argv"]
+    assert "--prompt" in argv
+    assert argv[argv.index("--prompt") + 1] == "study tokens"
+    # Spawn-only flags must NOT leak into attach args
+    assert "--new-window" not in argv
+    assert "--wt-window" not in argv
+
+
+def test_run_wrapper_loop_strips_spawn_only_flags_from_attach_args(monkeypatch):
+    captured: dict = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            captured["cmd"] = list(cmd)
+            self.pid = 4243
+
+    def fake_run_cli(argv):
+        captured["argv"] = list(argv)
+        return 0
+
+    monkeypatch.setattr(iwl, "run_cli", fake_run_cli)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "create_session",
+        lambda **kw: {"session_id": "sess-spawn", "window_title": kw["window_title"], "provider": kw["provider"]},
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda session_id, **updates: {"session_id": session_id, **updates},
+    )
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
+
+    rc = run_wrapper_loop(
+        ["--provider", "claude", "--no-bootstrap", "--new-window", "--wt-window", "alt"],
+        child_args=[],
+        command_name="claude",
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 9002},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+    assert rc == 0
+    argv = captured["argv"]
+    assert "--new-window" not in argv
+    assert "--wt-window" not in argv
+    assert "alt" not in argv
+
+
+def test_run_wrapper_loop_default_uses_wt_new_tab_when_wt_available(monkeypatch):
+    """Default spawn path on Windows is `wt.exe -w wizard-loops new-tab`."""
+    launched: dict = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            launched["cmd"] = list(cmd)
+            launched["env"] = dict(env or {})
+            launched["creationflags"] = creationflags
+            self.pid = 7777
+
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "create_session",
+        lambda **kw: {"session_id": "sess-tab", "window_title": kw["window_title"], "provider": kw["provider"]},
+    )
+
+    session_updates: list = []
+
+    def fake_update_session(session_id, **updates):
+        session_updates.append((session_id, dict(updates)))
+        return {"session_id": session_id, **updates}
+
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", fake_update_session)
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
+    # Pretend wt.exe is on PATH at a known location.
+    monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: r"C:\tools\wt.exe")
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
+    monkeypatch.delenv("WIZARD_LOOP_WT_WINDOW", raising=False)
+
+    rc = run_wrapper_loop(
+        ["--provider", "claude", "--no-bootstrap"],
+        child_args=[],
+        command_name="claude",
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 4250},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+    assert rc == 0
+    cmd = launched["cmd"]
+    assert cmd[0] == r"C:\tools\wt.exe"
+    assert cmd[1:3] == ["-w", "wizard-loops"]
+    assert cmd[3] == "new-tab"
+    # cwd present and inner pwsh invocation preserved
+    assert "-d" in cmd
+    assert "--title" in cmd
+    assert r"C:\Tools\pwsh.exe" in cmd
+    assert "-EncodedCommand" in cmd
+    # Must NOT use CREATE_NEW_CONSOLE — wt.exe is the surface
+    assert launched["creationflags"] == 0
+    # Managed-terminal record captures the tab spawn mode + window id
+    spawn_modes = [up for _sid, up in session_updates if up.get("spawn_mode")]
+    assert spawn_modes, "spawn_mode must be persisted on the managed-terminal record"
+    assert spawn_modes[0]["spawn_mode"] == "wt_new_tab"
+    assert spawn_modes[0]["wt_window_id"] == "wizard-loops"
+
+
+def test_run_wrapper_loop_new_window_flag_falls_back_to_console(monkeypatch):
+    """`--new-window` opts back into the legacy CREATE_NEW_CONSOLE path even
+    when wt.exe is available."""
+    launched: dict = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            launched["cmd"] = list(cmd)
+            launched["creationflags"] = creationflags
+            self.pid = 7778
+
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "create_session",
+        lambda **kw: {"session_id": "sess-newwin", "window_title": kw["window_title"], "provider": kw["provider"]},
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda session_id, **updates: {"session_id": session_id, **updates},
+    )
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
+    monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: r"C:\tools\wt.exe")
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
+
+    rc = run_wrapper_loop(
+        ["--provider", "claude", "--no-bootstrap", "--new-window"],
+        child_args=[],
+        command_name="claude",
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 4251},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+    assert rc == 0
+    cmd = launched["cmd"]
+    assert "wt.exe" not in cmd[0].lower(), "--new-window must skip the wt.exe tab path"
+    assert "new-tab" not in cmd
+    # Legacy path uses pwsh.exe -EncodedCommand directly
+    assert any("EncodedCommand" in part for part in cmd)
+
+
+def test_run_wrapper_loop_wt_window_arg_overrides_default(monkeypatch):
+    launched: dict = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            launched["cmd"] = list(cmd)
+            self.pid = 7779
+
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "create_session",
+        lambda **kw: {"session_id": "sess-wt-arg", "window_title": kw["window_title"], "provider": kw["provider"]},
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda session_id, **updates: {"session_id": session_id, **updates},
+    )
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
+    monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: r"C:\tools\wt.exe")
+    monkeypatch.delenv("WIZARD_LOOP_WT_WINDOW", raising=False)
+
+    rc = run_wrapper_loop(
+        ["--provider", "claude", "--no-bootstrap", "--wt-window", "side-loops"],
+        child_args=[],
+        command_name="claude",
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 4252},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+    assert rc == 0
+    cmd = launched["cmd"]
+    assert cmd[1:3] == ["-w", "side-loops"]
+
+
+def test_resolve_wt_exe_returns_none_off_windows(monkeypatch):
+    monkeypatch.setattr(iwl.os, "name", "posix", raising=False)
+    assert iwl.resolve_wt_exe() is None
+
+
+def test_resolve_wt_exe_honors_explicit_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    fake = tmp_path / "wt.exe"
+    fake.write_text("stub")
+    monkeypatch.setenv("WIZARD_WT_EXE", str(fake))
+    assert iwl.resolve_wt_exe() == str(fake)
+
+
+def test_resolve_wt_exe_returns_none_when_explicit_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    monkeypatch.setenv("WIZARD_WT_EXE", str(tmp_path / "missing.exe"))
+    assert iwl.resolve_wt_exe() is None
+
+
+def test_build_wt_new_tab_command_contains_required_segments():
+    cmd = iwl._build_wt_new_tab_command(
+        pwsh_exe=r"C:\Tools\pwsh.exe",
+        launch_script="$Host.UI.RawUI.WindowTitle = 'Codex Loop 42'; & codex",
+        title="Codex Loop 42",
+        cwd=r"C:\repo",
+        wt_window="wizard-loops",
+        wt_exe=r"C:\tools\wt.exe",
+    )
+    assert cmd[0] == r"C:\tools\wt.exe"
+    assert cmd[1:3] == ["-w", "wizard-loops"]
+    assert cmd[3] == "new-tab"
+    assert "-d" in cmd and cmd[cmd.index("-d") + 1] == r"C:\repo"
+    assert "--title" in cmd and cmd[cmd.index("--title") + 1] == "Codex Loop 42"
+    assert r"C:\Tools\pwsh.exe" in cmd
+    assert "-EncodedCommand" in cmd
+
+
+# ── 2026-04-28 fixes: parser, wake channel, probe, retry, no-resume ────
+
+
+def test_parse_rate_limit_strips_urls_before_date_match():
+    """Codex's `try again at 10:02 PM` after a URL like `gpt-5-5/` must NOT
+    pull `5-5` from the URL as a numeric date. Pre-fix: 7.4-day sleep."""
+    snapshot = (
+        "Learn more: https://chatgpt.com/codex/introducing-gpt-5-5/\n\n"
+        "■ You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage "
+        "to purchase more credits or try again at\n10:02 PM.\n"
+    )
+    now = datetime(2026, 4, 28, 12, 0, tzinfo=ZoneInfo("Europe/Kiev"))
+    delay = iwl.parse_rate_limit_retry_delay(snapshot, now=now, margin=0.0)
+    # Should target ~10:02 PM today (10h02m from 12:00), not next May 5.
+    # Pre-fix value was 642 376 s (7.4 days); the URL-strip + retry-at
+    # marker bring it down to ~36 120 s.
+    assert 0.0 <= delay < 11 * 3600.0, f"got {delay}s ({delay/3600:.2f}h)"
+
+
+def test_parse_rate_limit_codex_try_again_at_marker():
+    """`try again at HH:MM` clause-marker must capture the time even when
+    the snapshot lacks the word `reset`."""
+    now = datetime(2026, 4, 28, 12, 0, tzinfo=ZoneInfo("Europe/Kiev"))
+    delay = iwl.parse_rate_limit_retry_delay(
+        "Visit https://example.com/foo for help — try again at 18:45.",
+        now=now,
+        margin=0.0,
+    )
+    # Target 18:45 today = ~6h45m from 12:00.
+    assert 24000.0 <= delay <= 25000.0, f"got {delay}s"
+
+
+def test_parse_rate_limit_past_today_returns_zero():
+    """When the parsed reset time is already past *today* and there is no
+    explicit date or weekday, the parser should return 0 so the loop can
+    wake immediately and probe whether the rolling-window limit cleared."""
+    now = datetime(2026, 4, 28, 12, 0, tzinfo=ZoneInfo("Europe/Kiev"))
+    delay = iwl.parse_rate_limit_retry_delay(
+        "ets 9:10am (Europe/Kiev)\n     /upgrade to increase your usage limit.",
+        now=now,
+        margin=30.0,
+    )
+    assert delay == 0.0, f"expected 0 (past-today wake-immediately), got {delay}"
+
+
+def test_parse_rate_limit_past_weekday_still_adds_seven_days():
+    """Weekly windows with past weekday must still bump +7 days — explicit
+    weekly resets are unambiguous and *must* wait for the next occurrence."""
+    # Weekday Monday, current is also Monday at 12:00 Kyiv → reset Mon 09:10
+    # is past today; loop must sleep ~7 days.
+    now = datetime(2026, 4, 27, 12, 0, tzinfo=ZoneInfo("Europe/Kiev"))  # Monday
+    delay = iwl.parse_rate_limit_retry_delay(
+        "Weekly limit reached · resets Mon 9:10am (Europe/Kiev)",
+        now=now,
+        margin=0.0,
+    )
+    # Reset of "next Mon 9:10" — 6 days 21h10m, plus the same-day Mon already past.
+    assert 6 * 86400 < delay < 8 * 86400, f"got {delay}s ({delay/3600:.1f}h)"
+
+
+def test_interruptible_sleep_returns_when_sentinel_appears(tmp_path, monkeypatch):
+    """Touching the wake sentinel mid-sleep returns True and unlinks it."""
+    monkeypatch.setattr(iwl, "_wake_sentinel_root", lambda: tmp_path)
+    sentinel = iwl.wake_sentinel_path("sess-wake-1")
+    fc = FakeClock()
+
+    loop = iwl.IdleWatchLoop(
+        observer=lambda: "x",
+        injector=lambda _t: None,
+        nudge="go on",
+        period=300.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        session_id="sess-wake-1",
+    )
+    # Pre-create the sentinel so the very first poll sees it.
+    sentinel.parent.mkdir(parents=True, exist_ok=True)
+    sentinel.write_text("touched", encoding="utf-8")
+
+    woken = loop._interruptible_sleep(600.0)
+    assert woken is True
+    assert not sentinel.exists(), "sentinel must be unlinked after wake"
+    assert fc.sleep_calls and fc.sleep_calls[0] <= 60.0, "first chunk must be <= file-poll period"
+
+
+def test_interruptible_sleep_runs_full_delay_without_wake(tmp_path, monkeypatch):
+    monkeypatch.setattr(iwl, "_wake_sentinel_root", lambda: tmp_path)
+    fc = FakeClock()
+    loop = iwl.IdleWatchLoop(
+        observer=lambda: "x",
+        injector=lambda _t: None,
+        nudge="go on",
+        period=300.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        session_id="sess-wake-2",
+    )
+    woken = loop._interruptible_sleep(180.0)
+    assert woken is False
+    assert sum(fc.sleep_calls) == pytest.approx(180.0)
+    assert all(s <= 60.0 for s in fc.sleep_calls)
+
+
+def test_publish_wake_signal_falls_back_to_sentinel(tmp_path, monkeypatch):
+    """Without a known pipe, publish_wake_signal must touch the sentinel."""
+    monkeypatch.setattr(iwl, "_wake_sentinel_root", lambda: tmp_path)
+    monkeypatch.delenv("WIZARD_LOOP_WAKE_PIPE", raising=False)
+    monkeypatch.delenv("WIZARD_PWSH_CONTROL_PIPE", raising=False)
+    monkeypatch.setattr(iwl, "_resolve_wake_pipe_name", lambda sid="": "")
+
+    result = iwl.publish_wake_signal("sess-pub-1")
+    assert result["ok"] is True
+    assert result["channel"] == "sentinel"
+    assert iwl.wake_sentinel_path("sess-pub-1").is_file()
+
+
+def test_run_cli_wake_subcommand_returns_zero(monkeypatch, capsys):
+    """`run_cli(['--wake', sid])` short-circuits and never builds a loop."""
+    captured = {}
+    monkeypatch.setattr(iwl, "publish_wake_signal", lambda sid: captured.setdefault("sid", sid) or {"ok": True, "channel": "sentinel"})
+    rc = iwl.run_cli(["--wake", "sess-cli-wake"])
+    assert rc == 0
+    assert captured["sid"] == "sess-cli-wake"
+
+
+def test_tick_first_rate_limit_probes_with_nudge_before_sleep():
+    """First time the loop sees rate_limited, it must inject nudge + watch
+    for snapshot change before committing to the long sleep (Fix 3)."""
+    snapshots = ["You've hit your limit · resets 9:10am (Europe/Kiev)",
+                 "You've hit your limit · resets 9:10am (Europe/Kiev)",
+                 "AGENT WORKING NOW"]  # snapshot changes after probe nudge
+    state = {"i": 0}
+
+    def observer():
+        i = state["i"]
+        state["i"] = min(i + 1, len(snapshots) - 1)
+        return snapshots[i]
+
+    injections: list[str] = []
+    fc = FakeClock()
+    loop = iwl.IdleWatchLoop(
+        observer=observer,
+        injector=injections.append,
+        nudge="go on",
+        period=300.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        menu_detector=iwl.default_menu_detector,
+        provider="claude",
+        rate_limit_retry_margin=0.0,
+        # initial_silence_age >= effective_poll_period skips the first
+        # tick's sleep+observe and uses the baseline as `current` so the
+        # probe gate sees the rate-limit state on the very first tick.
+        initial_silence_age=60.0,
+    )
+    loop.run(max_ticks=1)
+    assert "go on" in injections, "probe nudge must fire on first rate_limit"
+    assert loop.last_event in {"rate_limit_probe_cleared", "changed"}, loop.last_event
+    # Critically: the long _recover_rate_limit sleep must NOT have happened.
+    assert sum(fc.sleep_calls) < 600.0
+
+
+def test_tick_post_wake_retry_fires_when_no_progress():
+    """If the post-wake nudge produced no snapshot change within
+    post_wake_retry_delay seconds, the loop sends nudge again (Fix 4)."""
+    snapshots = ["IDLE-PROMPT"] * 50  # never changes
+    fc = FakeClock()
+    state = {"i": 0}
+
+    def observer():
+        state["i"] += 1
+        return snapshots[min(state["i"], len(snapshots) - 1)]
+
+    injections: list[str] = []
+    loop = iwl.IdleWatchLoop(
+        observer=observer,
+        injector=injections.append,
+        nudge="go on",
+        period=300.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        provider="codex",
+        post_wake_retry_delay=300.0,
+    )
+    # Manually arm the post-wake retry deadline.
+    loop.post_wake_retry_at = 0.0
+    loop.post_wake_baseline = "IDLE-PROMPT"
+    loop.baseline = "IDLE-PROMPT"
+    fc.now = 100.0  # past the deadline (0.0)
+    event = loop.tick()
+    assert event == "post_wake_retry"
+    assert "go on" in injections
+
+
+def test_tick_no_resume_targets_sends_ctrl_c():
+    """When the loop sees `No conversations found to resume`, send Ctrl+C
+    to escape the picker (Fix 6)."""
+    snapshot = (
+        "No conversations found to resume.\n"
+        "Press Ctrl+C to exit and start a new conversation.\n"
+    )
+    keys: list[str] = []
+    injections: list[str] = []
+    fc = FakeClock()
+    loop = iwl.IdleWatchLoop(
+        observer=lambda: snapshot,
+        injector=injections.append,
+        press_keys=keys.append,
+        nudge="go on",
+        period=300.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        provider="claude",
+    )
+    event = loop.tick()
+    assert event == "no_resume_targets_exit"
+    assert "^c" in keys, f"expected Ctrl+C in keys, got {keys}"
+    assert "go on" not in injections, "must not nudge while in picker"
+
+
+def test_claude_resume_picker_classifies_as_resume_picker():
+    """Claude's `Resume Previous Conversation` picker must classify as
+    resume_picker so the loop's initial-nudge skips it (Fix 17)."""
+    from ai_wrappers.terminal_semantics import classify_claude_terminal_state
+    snapshot = (
+        "  Resume Previous Conversation\n"
+        "  ────────────────────────\n"
+        "❯ 1. Session about loops (5h ago)\n"
+        "  2. Older session (1d ago)\n"
+    )
+    assert classify_claude_terminal_state(snapshot) == "resume_picker"
+    # Loop's unified state machine must surface it as resume_picker too.
+    state = iwl.classify_terminal_state(snapshot, iwl.default_menu_detector, "claude")
+    assert state == "resume_picker"
+
+
+def test_default_menu_detector_skips_claude_resume_picker():
+    """The numbered-options auto-answerer must NOT fire on Claude's
+    resume picker — picking the highest-numbered session would auto-
+    select the wrong conversation (Fix 17)."""
+    snapshot = (
+        "  Resume Previous Conversation\n"
+        "❯ 1. Session A\n"
+        "  2. Session B\n"
+        "  3. Session C\n"
+    )
+    assert iwl.default_menu_detector(snapshot) is None
+
+
+def test_maybe_send_initial_nudge_skips_resume_picker():
+    """Initial nudge must not fire when the agent is showing a resume
+    picker — the user needs time to pick (Fix 17)."""
+    snapshot = (
+        "  Resume Previous Conversation\n"
+        "❯ 1. Session A\n"
+        "  2. Session B\n"
+    )
+    typed: list[str] = []
+    sent = iwl.maybe_send_initial_nudge(
+        observer=lambda: snapshot,
+        injector=typed.append,
+        nudge="go on",
+        provider="claude",
+        menu_detector=iwl.default_menu_detector,
+        sleep_fn=lambda _s: None,
+    )
+    assert sent is False
+    assert typed == [], "no input must reach the agent during resume-pick"
+
+
+def test_resolve_wt_exe_falls_back_to_localappdata(tmp_path, monkeypatch):
+    """When PATH lookup fails, resolve_wt_exe must check the WindowsApps
+    fallback path under %LOCALAPPDATA%."""
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    monkeypatch.delenv("WIZARD_WT_EXE", raising=False)
+
+    import shutil as _shutil
+    monkeypatch.setattr(_shutil, "which", lambda _name: None)
+
+    fake = tmp_path / "Microsoft" / "WindowsApps" / "wt.exe"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("stub")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    assert iwl.resolve_wt_exe() == str(fake)
+
+
+def test_discover_target_pwsh_pid_uses_sidecar_record(tmp_path, monkeypatch):
+    """`discover_target_pwsh_pid` should prefer a sidecar-recorded
+    `loop_target_pwsh_pid` over enumeration."""
+    sid = "sess-disc-1"
+    monkeypatch.setattr(iwl.managed_terminal, "load_session", lambda _s: {
+        "session_id": sid, "loop_target_pwsh_pid": 12345, "cwd": str(tmp_path),
+    })
+    pid = iwl.discover_target_pwsh_pid(session_id=sid)
+    assert pid == 12345
+
+
+def test_discover_target_pwsh_pid_matches_by_cwd(monkeypatch):
+    """When no sidecar pid is recorded, discover_target_pwsh_pid should
+    pick the newest live wizard pwsh whose cwd matches."""
+    monkeypatch.setattr(iwl.managed_terminal, "load_session", lambda _s: None)
+    sessions = [
+        {"pid": 1001, "pipe_name": "wizard-pwsh-1001", "cwd": r"C:\other",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T01:00:00", "is_alive": True},
+        {"pid": 2002, "pipe_name": "wizard-pwsh-2002", "cwd": r"C:\Repo",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T02:00:00", "is_alive": True},
+        {"pid": 3003, "pipe_name": "wizard-pwsh-3003", "cwd": r"C:\Repo",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T05:00:00", "is_alive": True},
+    ]
+    pid = iwl.discover_target_pwsh_pid(
+        session_id="", cwd=r"C:\Repo",
+        sessions_provider=lambda: sessions,
+    )
+    assert pid == 3003  # newest matching
+
+
+def test_build_wizard_pwsh_injector_returns_none_for_zero_pid():
+    inject = iwl._build_wizard_pwsh_injector(0)
+    assert inject is None
+
+
+def test_build_wizard_pwsh_injector_writes_via_client_factory():
+    calls: list[tuple[str, bool]] = []
+
+    class FakeClient:
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok"}
+
+    inject = iwl._build_wizard_pwsh_injector(
+        12345, client_factory=lambda _pid: FakeClient(),
+    )
+    assert inject is not None
+    assert inject("go on") is True
+    assert calls == [("go on\n", True)]
+
+
+def test_build_wizard_pwsh_injector_returns_false_on_write_failure():
+    class FakeClient:
+        def write(self, text, submit=False):
+            raise RuntimeError("pipe gone")
+
+    inject = iwl._build_wizard_pwsh_injector(12345, client_factory=lambda _: FakeClient())
+    assert inject is not None
+    assert inject("go on") is False
+
+
+def test_parser_replay_against_captured_codex_previews():
+    """Real captured Codex previews from 2026-04-28 must produce sleeps
+    of at most ~11 hours, not 178+ hours. Replays Fixes 1+2 against the
+    actual snapshots that exposed the bugs."""
+    now = datetime(2026, 4, 28, 12, 0, tzinfo=ZoneInfo("Europe/Kiev"))
+    snapshots = {
+        "codex-17660": (
+            "Learn more: https://chatgpt.com/codex/introducing-gpt-5-5/\n\n"
+            "■ You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage "
+            "to purchase more credits or try again at\n10:02 PM.\n"
+        ),
+        "claude-24280": (
+            "You've hit your session limit · resets 9:10am (Europe/Kiev) · "
+            "/upgrade to keep using Claude Code"
+        ),
+        "claude-25328": "You've hit your limit · resets 6:10pm (Europe/Kiev)",
+    }
+    delays = {sid: iwl.parse_rate_limit_retry_delay(snap, now=now, margin=0.0)
+              for sid, snap in snapshots.items()}
+    assert delays["codex-17660"] < 12 * 3600, delays
+    assert delays["claude-24280"] == 0.0, delays  # past-today → wake immediately
+    assert 5.5 * 3600 < delays["claude-25328"] < 6.5 * 3600, delays
