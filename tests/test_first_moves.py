@@ -252,6 +252,35 @@ class HookSubprocessTests(unittest.TestCase):
         proc = self._run_first_moves("/help")
         self.assertEqual(proc.stdout.strip(), "")
 
+    def test_secondary_predict_fires_for_mentioned_repo(self):
+        # First fire seeds the canonical prefetch; second (post-marker) prompt
+        # mentioning a different on-disk repo should surface a secondary
+        # prediction without re-doing the once-per-session prefetch.
+        seed = self._run_first_moves("explore the project", session_id="sec-test")
+        self.assertTrue(seed.stdout.strip())
+        # Build a sibling repo to mention in the second prompt.
+        other = Path(self.tmpdir) / "other_repo"
+        other.mkdir()
+        (other / "README.md").write_text("other readme", encoding="utf-8")
+        (other / "CLAUDE.md").write_text("other claude", encoding="utf-8")
+        prompt = f"please study repo at {other} for ideas to borrow"
+        proc = self._run_first_moves(prompt, session_id="sec-test")
+        self.assertTrue(proc.stdout.strip(),
+                        "secondary predict should emit even after first fire")
+        payload = json.loads(proc.stdout)
+        ctx = payload["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("secondary prediction", ctx)
+        self.assertIn(str(other), ctx)
+
+    def test_secondary_predict_silent_on_session_cwd(self):
+        # Second turn that mentions ONLY the session's own cwd should NOT
+        # double-fire — the canonical fire already covered it.
+        seed = self._run_first_moves("explore the project", session_id="sec-skip")
+        self.assertTrue(seed.stdout.strip())
+        prompt = f"refresh memory of {self.project}"
+        proc = self._run_first_moves(prompt, session_id="sec-skip")
+        self.assertEqual(proc.stdout.strip(), "")
+
 
 class ExploreInterceptTests(unittest.TestCase):
     def setUp(self):

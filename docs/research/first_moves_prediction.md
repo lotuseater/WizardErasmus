@@ -373,6 +373,33 @@ embedding-NN entirely. Tools, scripts, and a future warm-embedding
 service can pass an embedding and benefit. Kill-switch at the call
 site (just don't pass `query_embedding`).
 
+## v1.4 update — mid-session secondary repo predictions (2026-04-28)
+
+Original behaviour: the hook fired exactly once per session (idempotency
+flag at `~/.claude/cache/first_moves_fired/<session_id>.flag`). That
+worked for SessionStart but missed the very common case of "now please
+also study repo X" mid-session — the user explicitly flagged this gap.
+
+`first_moves_hook` now runs a *secondary* prediction whenever:
+
+1. the canonical fire has already happened for this session, AND
+2. the prompt's intent is exploratory (`explore`, `research`, `review`,
+   `audit`, `explain`), AND
+3. the prompt mentions an absolute path that resolves to an on-disk
+   directory other than the session's own `cwd`.
+
+For each such mentioned repo (capped at 2 per turn), the predictor runs
+against that path and the hook emits the suggested moves as a hint —
+**NOT** as pre-cached file contents. Pre-caching for unrelated repos
+would mislead later turns that aren't about that repo. Each mentioned
+repo's hint is capped at 4 reads. The secondary fire does NOT mark the
+session "fired" again, so subsequent turns can also surface secondary
+predictions for different repos.
+
+Two new tests cover the path: one asserts a secondary fire emits when a
+sibling repo is mentioned, one asserts the hook stays silent when the
+prompt only mentions the session's own cwd.
+
 ## v1.3 update — warm embedding daemon shipped (2026-04-28)
 
 The embedding-NN layer from v1.2 was opt-in because the model load is

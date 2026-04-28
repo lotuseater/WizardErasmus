@@ -201,6 +201,68 @@ def _emit(payload: dict | None) -> None:
     sys.exit(0)
 
 
+def _maybe_predict_secondary_repo(prompt: str, session_cwd: str) -> dict | None:
+    """When the user prompt mentions an absolute path to a *different* on-disk
+    directory and the intent looks exploratory, run the predictor against that
+    path and emit its suggested moves as a hint. Returns a hookSpecificOutput
+    payload or None when nothing should be added.
+
+    Does NOT pre-execute reads — secondary repos may be unrelated to the
+    session's actual cwd, so writing into tool_cache could mislead later turns.
+    Strict caps: at most 2 secondary repos surfaced, at most 4 moves each.
+    """
+    if move_predictor is None:
+        return None
+    intent = move_predictor.classify_intent(prompt)
+    if intent not in {"explore", "research", "review", "audit", "explain"}:
+        return None
+    paths = move_predictor.extract_paths(prompt)
+    if not paths:
+        return None
+    session_norm = os.path.normcase(os.path.normpath(session_cwd or ""))
+    blocks: list[str] = []
+    for raw in paths[:2]:
+        try:
+            if not os.path.isdir(raw):
+                continue
+        except OSError:
+            continue
+        norm = os.path.normcase(os.path.normpath(raw))
+        if norm == session_norm:
+            continue
+        try:
+            bundle = move_predictor.predict(raw, prompt)
+        except Exception:
+            continue
+        reads = [m for m in bundle.moves if m.kind == "read"][:4]
+        if not reads:
+            continue
+        blocks.append(f"Predictor for `{raw}` (intent={bundle.intent}, "
+                      f"conf={bundle.confidence:.2f}):")
+        for m in reads:
+            blocks.append(
+                f"  - read {m.payload.get('file_path')}  "
+                f"(conf {m.confidence:.2f}; {m.reason})"
+            )
+        blocks.append("")
+    if not blocks:
+        return None
+    header = (
+        "first_moves secondary prediction — the user's prompt mentions a "
+        "different repo than this session's cwd. Suggested reads (NOT "
+        "pre-cached; call Read directly if you decide to follow them):"
+    )
+    context = header + "\n\n" + "\n".join(blocks).rstrip()
+    if len(context) > MAX_CONTEXT_CHARS:
+        context = context[: MAX_CONTEXT_CHARS - 60] + "\n... (truncated)"
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": context,
+        }
+    }
+
+
 def main() -> None:
     if not _enabled():
         sys.exit(0)
@@ -227,10 +289,21 @@ def main() -> None:
     # Skip slash commands (they have their own routing).
     if prompt.lstrip().startswith("/"):
         sys.exit(0)
-    if _already_fired(session_id):
+    if move_predictor is None:
         sys.exit(0)
 
-    if move_predictor is None:
+    # If the canonical session-start fire has already happened but the user is
+    # now asking us to study a *different* repo (mid-session), still emit a
+    # secondary prediction targeted at the mentioned repo. Detected by intent
+    # being "explore" + at least one explicit absolute path that is a real
+    # directory and is NOT the session's own cwd. We do NOT pre-cache file
+    # contents in this path (the user's prompt isn't necessarily about the
+    # session's repo, so writing into tool_cache could mislead later turns);
+    # we just emit the predictor's suggested moves as a hint.
+    if _already_fired(session_id):
+        secondary = _maybe_predict_secondary_repo(prompt, cwd)
+        if secondary:
+            _emit(secondary)
         sys.exit(0)
 
     started = time.time()
