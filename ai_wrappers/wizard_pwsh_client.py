@@ -252,6 +252,19 @@ class WizardPwshClient:
     def status(self) -> dict:
         return self._send({"command": "status"})
 
+    def status_extended(self) -> dict:
+        """Status snapshot with currentCommand, lastCommand, historyCount,
+        lastRequestAt — added in wizard-pwsh γ2.
+
+        Returns the same shape as ``status()`` plus extra fields. Use for
+        no-OCR change detection: ``lastRequestAt`` advances on every
+        runspace activity, ``historyCount`` increments per submitted
+        command. The Python client falls back gracefully on older servers
+        that don't recognise the verb (server returns ``status='error'``
+        with an ``unknown command`` reason).
+        """
+        return self._send({"command": "status.extended"})
+
     def read(self, max_lines: int = 120) -> dict:
         return self._send({"command": "read", "maxLines": max_lines})
 

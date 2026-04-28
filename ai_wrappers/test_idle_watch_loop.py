@@ -2863,6 +2863,41 @@ def test_build_wizard_pwsh_injector_returns_false_on_write_failure():
     assert inject("go on") is False
 
 
+def test_build_wizard_pwsh_observer_returns_none_for_zero_pid():
+    assert iwl._build_wizard_pwsh_observer(0) is None
+
+
+def test_build_wizard_pwsh_observer_returns_buffer_text():
+    class FakeClient:
+        def read(self, max_lines=120):
+            return {"text": "line one\nline two\n"}
+
+    obs = iwl._build_wizard_pwsh_observer(12345, client_factory=lambda _: FakeClient())
+    assert obs is not None
+    assert obs() == "line one\nline two\n"
+
+
+def test_build_wizard_pwsh_observer_handles_lines_shape():
+    """Older pwsh servers may return {lines: [...]} instead of {text: ...}."""
+    class FakeClient:
+        def read(self, max_lines=120):
+            return {"lines": ["one", "two", "three"]}
+
+    obs = iwl._build_wizard_pwsh_observer(99, client_factory=lambda _: FakeClient())
+    assert obs is not None
+    assert obs() == "one\ntwo\nthree"
+
+
+def test_build_wizard_pwsh_observer_returns_empty_on_failure():
+    class FakeClient:
+        def read(self, max_lines=120):
+            raise RuntimeError("pipe gone")
+
+    obs = iwl._build_wizard_pwsh_observer(99, client_factory=lambda _: FakeClient())
+    assert obs is not None
+    assert obs() == ""  # caller layers DAB observer to handle empty
+
+
 def test_parser_replay_against_captured_codex_previews():
     """Real captured Codex previews from 2026-04-28 must produce sleeps
     of at most ~11 hours, not 178+ hours. Replays Fixes 1+2 against the

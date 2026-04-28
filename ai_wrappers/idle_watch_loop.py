@@ -840,6 +840,52 @@ def discover_target_pwsh_pid(
     return int(candidates[0].get("pid") or 0)
 
 
+def _build_wizard_pwsh_observer(
+    pwsh_pid: int,
+    *,
+    max_lines: int = 200,
+    client_factory: Optional[Callable[[int], object]] = None,
+) -> Optional[Callable[[], str]]:
+    """Return an observer that reads the wizard pwsh's console buffer.
+
+    Reads the live buffer via the control pipe's ``read`` verb instead of
+    OCR. Eliminates the OCR-sample-lag class of bug where the snapshot
+    appears unchanged despite real terminal activity (which then trips
+    the silence detector and fires "go on" too often). Returns None when
+    the wizard pwsh client cannot be loaded; caller falls back to DAB.
+    """
+    if pwsh_pid <= 0:
+        return None
+    if client_factory is None:
+        client_cls, _err = _import_wizard_pwsh_client()
+        if client_cls is None:
+            return None
+        client_factory = lambda pid: client_cls(pid=pid)  # type: ignore[misc]
+    try:
+        client = client_factory(pwsh_pid)
+    except Exception:
+        return None
+
+    def observe() -> str:
+        try:
+            resp = client.read(max_lines=max_lines)
+        except Exception:
+            return ""
+        if not isinstance(resp, dict):
+            return ""
+        # The pwsh `read` verb returns either {"text": "..."} or
+        # {"lines": [...]} depending on server version; tolerate both.
+        text = resp.get("text")
+        if isinstance(text, str) and text:
+            return text
+        lines = resp.get("lines")
+        if isinstance(lines, list):
+            return "\n".join(str(line) for line in lines)
+        return ""
+
+    return observe
+
+
 def _build_wizard_pwsh_injector(
     pwsh_pid: int,
     *,
@@ -2750,14 +2796,33 @@ def run_cli(argv: Sequence[str]) -> int:
         plan_prefix = ""
     menu_detector = None if args.no_menu_detect else default_menu_detector
 
-    # Fix 5: layer wizard-pwsh `client.write()` over the DAB injector for
-    # tabs whose pwsh shell is the wizard host. WriteConsoleInput delivers
-    # without stealing focus and bypasses the DAB no-focus failure mode
-    # entirely. Falls back to DAB when no wizard pwsh PID can be
-    # discovered or when the pwsh write fails.
+    # Fix 5 + 18: layer wizard-pwsh `client.write()` and `client.read()`
+    # over the DAB injector/observer for tabs whose pwsh shell is the
+    # wizard host. `client.write()` (WriteConsoleInput) delivers without
+    # stealing focus — bypasses the DAB no-focus failure mode entirely.
+    # `client.read()` returns the live console buffer — bypasses OCR
+    # sampling lag that was tripping silent_wait → injected even when the
+    # agent was actively producing output ("go on too often" bug,
+    # 2026-04-28). Falls back to DAB when no wizard pwsh PID can be
+    # discovered or when the pwsh call fails.
     if args.mode == "dab" and args.session_id:
         target_pwsh_pid = discover_target_pwsh_pid(session_id=args.session_id)
         if target_pwsh_pid:
+            pwsh_observe = _build_wizard_pwsh_observer(target_pwsh_pid)
+            if pwsh_observe is not None:
+                dab_observe = observer
+
+                def layered_observe() -> str:
+                    text = pwsh_observe()
+                    if text:
+                        return text
+                    return dab_observe()
+
+                observer = layered_observe
+                emit_loop_status(
+                    f"Wizard-pwsh observer enabled (target pid={target_pwsh_pid}); "
+                    f"DAB OCR stays as fallback."
+                )
             pwsh_inject = _build_wizard_pwsh_injector(target_pwsh_pid)
             if pwsh_inject is not None:
                 emit_loop_status(
