@@ -293,6 +293,78 @@ def shadow_measurement(prompt: str, project_dir: Path) -> dict:
     }
 
 
+def replay_corpus(corpus_path: Path) -> dict:
+    """Replay mined sessions through the predictor and measure hit rate.
+
+    For every accepted session in the corpus:
+      1. run move_predictor.predict(project_root, first_user_text)
+      2. compare predicted Read paths to the paths that the assistant actually
+         Read in its first 10 tool calls (from the corpus)
+      3. count overlap
+
+    Reports overall hit rate and the per-session win distribution. This is the
+    closest we can get to "how often would the hook have saved a tool call?"
+    without a live A/B.
+    """
+    sys.path.insert(0, str(REPO / "src" / "mcp"))
+    import move_predictor  # type: ignore
+
+    sessions_total = 0
+    sessions_with_pred = 0
+    pred_hits = 0          # # times a predicted file path appeared in observed first-10 reads
+    pred_total = 0         # # total predicted reads emitted
+    obs_total = 0          # # total observed reads in first-10
+    win_buckets = {"0": 0, "1": 0, "2": 0, "3+": 0}
+    intent_hit_rate: dict[str, list[int]] = {}
+
+    with corpus_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                entry = json.loads(line)
+            except Exception:
+                continue
+            sessions_total += 1
+            project_root = entry.get("project_root") or ""
+            prompt = entry.get("first_user_text") or ""
+            observed_reads = {
+                str(c.get("input", {}).get("file_path", "")).casefold()
+                for c in (entry.get("tool_calls") or [])
+                if c.get("name") == "Read" and c.get("input", {}).get("file_path")
+            }
+            obs_total += len(observed_reads)
+            try:
+                bundle = move_predictor.predict(project_root, prompt)
+            except Exception:
+                continue
+            if not bundle.moves:
+                continue
+            sessions_with_pred += 1
+            predicted_reads = {
+                str(m.payload.get("file_path", "")).casefold()
+                for m in bundle.moves if m.kind == "read" and m.payload.get("file_path")
+            }
+            pred_total += len(predicted_reads)
+            wins = len(predicted_reads & observed_reads)
+            pred_hits += wins
+            win_buckets[str(wins) if wins < 3 else "3+"] += 1
+            intent_hit_rate.setdefault(bundle.intent, []).append(wins)
+
+    return {
+        "sessions_total": sessions_total,
+        "sessions_with_predictions": sessions_with_pred,
+        "predicted_reads_total": pred_total,
+        "observed_reads_total": obs_total,
+        "predicted_hits_in_first10": pred_hits,
+        "hit_rate_pred": (pred_hits / pred_total) if pred_total else 0.0,
+        "recall_among_observed": (pred_hits / obs_total) if obs_total else 0.0,
+        "win_buckets_per_session": win_buckets,
+        "avg_wins_per_intent": {
+            intent: round(sum(wins) / len(wins), 3)
+            for intent, wins in intent_hit_rate.items() if wins
+        },
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prompt", default=DEFAULT_PROMPT)
@@ -304,7 +376,17 @@ def main(argv: list[str] | None = None) -> int:
                         help="skip aggressive deny-mode condition C")
     parser.add_argument("--shadow-only", action="store_true",
                         help="skip live A/B, just compute shadow estimate")
+    parser.add_argument("--replay", action="store_true",
+                        help="replay the mined corpus through the predictor and "
+                             "report hit rate. Cheap; no claude calls.")
+    parser.add_argument("--corpus", type=Path,
+                        default=REPO / "data" / "first_moves_corpus.jsonl")
     args = parser.parse_args(argv)
+
+    if args.replay:
+        replay_stats = replay_corpus(args.corpus)
+        print(json.dumps(replay_stats, indent=2))
+        return 0
 
     args.report.parent.mkdir(parents=True, exist_ok=True)
 
