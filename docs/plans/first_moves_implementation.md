@@ -17,6 +17,8 @@ Companion research: `docs/research/first_moves_prediction.md`.
 |---|---|---|
 | Corpus miner | `scripts/build_first_moves_corpus.py` | Walks `~/.claude/projects/*.jsonl` AND `~/.codex/{sessions,archived_sessions}/**/*.jsonl`, emits `data/first_moves_corpus.jsonl` + `data/first_moves_index.json`. |
 | Embedding indexer | `scripts/build_first_moves_embedding_index.py` | Offline; embeds every corpus prompt with sentence-transformers, writes `data/first_moves_embeddings.npy` + `data/first_moves_embedding_meta.json`. |
+| Warm embedding daemon | `src/mcp/embed_service.py` | Long-running TCP service holding `all-MiniLM-L6-v2`. ~50ms/embed warm. |
+| Embed client | `src/mcp/embed_client.py` | `embed_query`, `is_alive`, `ensure_started`. Used by `first_moves_hook` for hot-path NN. |
 | Predictor | `src/mcp/move_predictor.py` | Pure deterministic function: `(project_root, prompt) → moves[]`. |
 | Per-repo DB | `src/mcp/first_moves_db.py` | Auto-created `<repo>/.first_moves.db` for self-tuning. |
 | UserPromptSubmit hook | `src/mcp/hooks/first_moves_hook.py` | Fires once per session; preloads files into `tool_cache`. |
@@ -43,9 +45,18 @@ Kill switches:
 
 ```
 WIZARD_FIRST_MOVES=0                  # disable the prefetch hook entirely
+WIZARD_FIRST_MOVES_EMBED=1            # opt-in: enable embedding-NN + warm daemon
 WIZARD_EXPLORE_INTERCEPT_MODE=off     # disable the Agent intercept
 WIZARD_EXPLORE_INTERCEPT_MODE=hint    # default — passthrough + context
 WIZARD_EXPLORE_INTERCEPT_MODE=deny    # aggressive — short-circuit Agent
+```
+
+Embedding daemon control (only meaningful when `WIZARD_FIRST_MOVES_EMBED=1`):
+
+```
+python src/mcp/embed_client.py ping              # health check
+python src/mcp/embed_client.py ensure-started    # spawn if missing
+python src/mcp/embed_client.py shutdown          # stop the daemon
 ```
 
 ## Per-repo data — `.first_moves.db`

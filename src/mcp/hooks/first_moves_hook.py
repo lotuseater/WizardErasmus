@@ -44,6 +44,10 @@ try:
 except ImportError:
     first_moves_db = None
 try:
+    import embed_client  # type: ignore
+except ImportError:
+    embed_client = None
+try:
     from cache_config import _ttl_for, _agent_from_env  # type: ignore
 except ImportError:
     def _ttl_for(_tool: str) -> int: return 0
@@ -65,6 +69,14 @@ def _enabled() -> bool:
     if val is None:
         return True
     return val.strip() not in ("0", "false", "no", "off", "")
+
+
+def _embedding_enabled() -> bool:
+    """Embedding-NN is opt-in. Default OFF so the hook stays cheap; users
+    who have run the embedding indexer + want hot-path NN flip it via
+    WIZARD_FIRST_MOVES_EMBED=1."""
+    val = (os.environ.get("WIZARD_FIRST_MOVES_EMBED") or "0").strip().lower()
+    return val in ("1", "true", "yes", "on")
 
 
 def _already_fired(session_id: str) -> bool:
@@ -140,6 +152,10 @@ def _build_context_block(bundle, prefetched: list[tuple[str, int]],
         f"confidence={bundle.confidence:.2f}, took {elapsed_ms}ms).",
         "",
     ]
+    for note in (getattr(bundle, "notes", None) or []):
+        lines.append(f"  · {note}")
+    if getattr(bundle, "notes", None):
+        lines.append("")
     if prefetched:
         lines.append("Pre-read into the global tool_cache (any subsequent Read on")
         lines.append("these paths is a free cache hit, including from spawned subagents):")
@@ -215,8 +231,20 @@ def main() -> None:
         sys.exit(0)
 
     started = time.time()
+    # Try the warm embedding daemon for embedding-NN. Strict 250ms budget so
+    # a slow / missing daemon never blocks the hook. None on any failure ->
+    # the predictor falls back to the heuristic-only path.
+    query_embedding = None
+    if embed_client is not None and _embedding_enabled():
+        try:
+            import numpy as np  # type: ignore
+            raw = embed_client.embed_query(prompt, timeout=0.25, auto_spawn=True)
+            if raw and len(raw) >= 4:
+                query_embedding = np.frombuffer(raw, dtype=np.float32)
+        except Exception:
+            query_embedding = None
     try:
-        bundle = move_predictor.predict(cwd, prompt)
+        bundle = move_predictor.predict(cwd, prompt, query_embedding=query_embedding)
     except Exception:
         _mark_fired(session_id)
         sys.exit(0)

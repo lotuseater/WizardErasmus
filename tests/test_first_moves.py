@@ -644,5 +644,133 @@ class HitTrackerTests(unittest.TestCase):
         self.assertEqual(stats.get("total_hits", 0), 0)
 
 
+class EmbedClientTests(unittest.TestCase):
+    """Verify the client gracefully degrades when the daemon isn't running.
+    We do NOT spawn the real daemon (would force a 5-30s model load); we
+    test the failure path which is what hooks actually rely on."""
+
+    def setUp(self):
+        sys.path.insert(0, str(_SRC))
+        import embed_client  # type: ignore
+        self.embed_client = embed_client
+
+    def test_is_alive_returns_none_when_no_discovery(self):
+        # Redirect discovery file to a path that doesn't exist.
+        with tempfile.TemporaryDirectory() as tmp:
+            orig = self.embed_client.DISCOVERY_PATH
+            try:
+                self.embed_client.DISCOVERY_PATH = Path(tmp) / "nope.json"
+                self.assertIsNone(self.embed_client.is_alive(timeout=0.1))
+            finally:
+                self.embed_client.DISCOVERY_PATH = orig
+
+    def test_embed_query_returns_none_when_unreachable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig = self.embed_client.DISCOVERY_PATH
+            try:
+                # Write a discovery file pointing at an unbound port — the
+                # connect should fail fast and return None without raising.
+                discovery = Path(tmp) / "wizard_embed_service.json"
+                discovery.write_text(json.dumps({
+                    "host": "127.0.0.1",
+                    "port": 1,        # privileged port no one's listening on
+                    "pid": 999999,
+                    "started_at": 0,
+                }))
+                self.embed_client.DISCOVERY_PATH = discovery
+                self.assertIsNone(
+                    self.embed_client.embed_query(
+                        "anything", timeout=0.1, auto_spawn=False,
+                    )
+                )
+            finally:
+                self.embed_client.DISCOVERY_PATH = orig
+
+    def test_embed_query_empty_text_returns_none(self):
+        self.assertIsNone(self.embed_client.embed_query("", auto_spawn=False))
+        self.assertIsNone(self.embed_client.embed_query("   ", auto_spawn=False))
+
+
+class EmbedServiceRoundTripTest(unittest.TestCase):
+    """Spin up a tiny in-process server using a stub model so we don't need
+    sentence-transformers at test time. Confirms the request/response framing
+    is correct and the client can decode the embedding bytes."""
+
+    def setUp(self):
+        sys.path.insert(0, str(_SRC))
+        import embed_service, embed_client  # type: ignore
+        import numpy as np
+        self.embed_service = embed_service
+        self.embed_client = embed_client
+        self.np = np
+
+        # Stub model: returns a deterministic 4-dim vector based on text length.
+        class _StubModel:
+            def encode(_self, text, normalize_embeddings=False):
+                v = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+                v = v + np.float32(len(text or "") % 7) * np.array(
+                    [0.0, 1.0, 0.0, 0.0], dtype=np.float32
+                )
+                if normalize_embeddings:
+                    n = np.linalg.norm(v)
+                    if n > 0:
+                        v = v / n
+                return v
+
+        embed_service._model = _StubModel()
+        # Bind on a random port; serve in a daemon thread.
+        self.server = embed_service._ThreadedServer(
+            ("127.0.0.1", 0), embed_service._Handler
+        )
+        self.port = self.server.server_address[1]
+        self._th = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        self._th.start()
+
+        # Sandbox the discovery file so we can't pollute the user's home.
+        self.tmpdir = tempfile.mkdtemp(prefix="embed_rt_")
+        discovery = Path(self.tmpdir) / "wizard_embed_service.json"
+        discovery.write_text(json.dumps({
+            "host": "127.0.0.1", "port": self.port, "pid": os.getpid(),
+            "started_at": int(time.time()),
+        }))
+        self._orig_discovery = embed_client.DISCOVERY_PATH
+        embed_client.DISCOVERY_PATH = discovery
+
+    def tearDown(self):
+        try:
+            self.embed_client.DISCOVERY_PATH = self._orig_discovery
+        except Exception:
+            pass
+        try:
+            self.server.shutdown()
+            self.server.server_close()
+        except Exception:
+            pass
+
+    def test_ping_returns_pong(self):
+        info = self.embed_client.is_alive(timeout=1.0)
+        self.assertIsNotNone(info)
+        self.assertTrue(info.get("pong"))
+
+    def test_embed_returns_float32_bytes(self):
+        vec = self.embed_client.embed_query(
+            "hello world", timeout=2.0, auto_spawn=False,
+        )
+        self.assertIsNotNone(vec)
+        self.assertEqual(len(vec), 4 * 4)
+        arr = self.np.frombuffer(vec, dtype=self.np.float32)
+        # Stub returns a normalized 4-dim vec — magnitude ~= 1.
+        self.assertAlmostEqual(float(self.np.linalg.norm(arr)), 1.0, places=4)
+
+
+# Need threading import for the embed roundtrip test; import once at module
+# scope rather than re-importing inside setUp.
+import threading  # noqa: E402
+
+
 if __name__ == "__main__":
     unittest.main()

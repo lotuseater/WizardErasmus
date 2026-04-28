@@ -373,6 +373,68 @@ embedding-NN entirely. Tools, scripts, and a future warm-embedding
 service can pass an embedding and benefit. Kill-switch at the call
 site (just don't pass `query_embedding`).
 
+## v1.3 update — warm embedding daemon shipped (2026-04-28)
+
+The embedding-NN layer from v1.2 was opt-in because the model load is
+5-30s per call — far over the hook timeout. v1.3 adds a long-running
+daemon (`src/mcp/embed_service.py`) that holds `all-MiniLM-L6-v2` in
+memory and serves embed requests over a localhost TCP socket.
+
+### Components
+
+| File | Role |
+|---|---|
+| `src/mcp/embed_service.py` | Daemon. Binds to 127.0.0.1, kernel-assigned port. Writes PID + port to `~/.claude/cache/wizard_embed_service.json`. Auto-exits after 30 min idle. |
+| `src/mcp/embed_client.py` | Client library + CLI (`ping`, `embed`, `ensure-started`, `shutdown`). `embed_query(text, timeout=0.5)` returns `bytes \| None` — never raises. |
+| `src/mcp/session_start_hook.py` | Spawns the daemon at SessionStart when `WIZARD_FIRST_MOVES_EMBED=1` and it isn't already running. |
+| `src/mcp/hooks/first_moves_hook.py` | When embedding is enabled, calls `embed_client.embed_query` with a 250ms timeout and passes the resulting vector to the predictor as `query_embedding`. Returns to the heuristic-only path on any failure. |
+
+### Protocol
+
+Length-prefixed JSON over TCP. One request per connection.
+
+```json
+request:  {"action": "embed", "text": "<utf8>"}
+response: {"vec_b64": "<base64 float32>", "dim": 384, "ms": 1.2}
+```
+
+Plus `ping` (returns uptime / served counter / idle seconds) and
+`shutdown` (only honoured locally — no auth needed since it's
+loopback-only).
+
+### Latency
+
+Measured on this machine after model load:
+
+| step | first call | subsequent |
+|---|---|---|
+| `embed_client.embed_query` (Python in-process) | 63 ms | 50 ms |
+| Full hook subprocess incl. interpreter startup | 480 ms | (cold) |
+
+The 250ms hook budget for the embed call is generous. Most of the
+remaining hook latency is Python interpreter + numpy + sentence-transformers
+import on every subprocess invocation; that's already paid for hooks
+that aren't using embedding-NN. With the daemon up, embedding-NN
+adds <70ms.
+
+### Lifecycle
+
+- `WIZARD_FIRST_MOVES_EMBED=1` is the gate. With it OFF, the daemon is
+  never spawned and `first_moves_hook` skips embedding-NN.
+- With it ON, the SessionStart hook spawns a detached daemon (no console
+  window on Windows). The model load happens in the background while
+  the user is reading the welcome banner.
+- The daemon auto-exits after 30 min of inactivity.
+  Re-spawn happens automatically on the next request.
+- Manual control: `python src/mcp/embed_client.py {ping|shutdown|ensure-started}`.
+
+### Privacy
+
+The daemon listens on 127.0.0.1 only (loopback), no auth needed because
+no other host can reach it. Discovery file is in the user's home
+directory, world-unreadable on Windows by default. Prompts hit the
+local model only — nothing leaves the machine.
+
 ## What's next (deferred to v2)
 - **Embedding-NN routing.** Use the user-prompt embedding to find the
   k-nearest historical session in the corpus and reuse its first-10
@@ -381,8 +443,4 @@ site (just don't pass `query_embedding`).
 - **(shipped 2026-04-28 v1.2)** Codex transcript ingestion.
 - **(shipped 2026-04-28 v1.2)** Embedding-NN routing as opt-in
   predictor layer.
-- **Warm embedding service.** A long-running background daemon that
-  holds the all-MiniLM-L6-v2 model in memory and exposes
-  `embed(prompt)` over a local pipe so the first_moves_hook can pay
-  ~1ms per query instead of 5-30s, making embedding-NN safe to enable
-  in the hot path.
+- **(shipped 2026-04-28 v1.3)** Warm embedding service. See next section.

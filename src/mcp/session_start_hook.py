@@ -41,6 +41,24 @@ from claude_session_summary import load_latest_project_summary  # noqa: E402
 from hook_utils import get_event_cwd  # noqa: E402
 
 
+def _maybe_warm_embed_service() -> None:
+    """Detach-spawn the warm embedding daemon if first_moves embedding-NN
+    is enabled (WIZARD_FIRST_MOVES_EMBED=1) and the daemon isn't running.
+    Fire-and-forget — the SessionStart hook returns immediately; the
+    model finishes loading in the background while the user is reading
+    the welcome banner. Silent on any error.
+    """
+    val = (os.environ.get("WIZARD_FIRST_MOVES_EMBED") or "0").strip().lower()
+    if val not in ("1", "true", "yes", "on"):
+        return
+    try:
+        import embed_client  # type: ignore
+        if embed_client.is_alive(timeout=0.2) is None:
+            embed_client.ensure_started()
+    except Exception:
+        pass
+
+
 def _safe_dump(obj, max_chars: int = 1200) -> str:
     try:
         text = json.dumps(obj, indent=2, default=str)
@@ -134,6 +152,12 @@ def main() -> None:
         event = {}
 
     started = time.time()
+    # Warm the embedding daemon so first_moves_hook can do hot-path
+    # embedding-NN. Fire-and-forget; never blocks the session start.
+    try:
+        _maybe_warm_embed_service()
+    except Exception:
+        pass
     try:
         results = _run()
     except Exception:
