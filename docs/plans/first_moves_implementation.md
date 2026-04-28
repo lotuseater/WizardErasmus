@@ -45,11 +45,17 @@ Kill switches:
 
 ```
 WIZARD_FIRST_MOVES=0                  # disable the prefetch hook entirely
-WIZARD_FIRST_MOVES_EMBED=1            # opt-in: enable embedding-NN + warm daemon
+WIZARD_FIRST_MOVES_EMBED=0            # disable embedding-NN + warm daemon (default ON)
 WIZARD_EXPLORE_INTERCEPT_MODE=off     # disable the Agent intercept
 WIZARD_EXPLORE_INTERCEPT_MODE=hint    # default — passthrough + context
 WIZARD_EXPLORE_INTERCEPT_MODE=deny    # aggressive — short-circuit Agent
 ```
+
+`WIZARD_FIRST_MOVES_EMBED` defaults ON: SessionStart fires a detached
+daemon spawn, the daemon loads the model in the background, and
+first_moves_hook will use embedding-NN as soon as the daemon is ready.
+The hook fails open if the daemon hasn't finished loading yet — predictor
+just runs the heuristic layers.
 
 Embedding daemon control (only meaningful when `WIZARD_FIRST_MOVES_EMBED=1`):
 

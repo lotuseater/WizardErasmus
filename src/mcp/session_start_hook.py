@@ -43,18 +43,28 @@ from hook_utils import get_event_cwd  # noqa: E402
 
 def _maybe_warm_embed_service() -> None:
     """Detach-spawn the warm embedding daemon if first_moves embedding-NN
-    is enabled (WIZARD_FIRST_MOVES_EMBED=1) and the daemon isn't running.
-    Fire-and-forget — the SessionStart hook returns immediately; the
-    model finishes loading in the background while the user is reading
-    the welcome banner. Silent on any error.
+    is enabled. ON by default — the daemon is loopback-only and idle-exits
+    after 30 min, so the cost when nothing uses it is bounded. Disable
+    via WIZARD_FIRST_MOVES_EMBED=0. Also disabled when first_moves itself
+    is off (WIZARD_FIRST_MOVES=0).
     """
-    val = (os.environ.get("WIZARD_FIRST_MOVES_EMBED") or "0").strip().lower()
-    if val not in ("1", "true", "yes", "on"):
+    if os.environ.get("WIZARD_FIRST_MOVES", "").strip().lower() in (
+        "0", "false", "no", "off"
+    ):
+        return
+    val = os.environ.get("WIZARD_FIRST_MOVES_EMBED")
+    if val is not None and val.strip().lower() in ("0", "false", "no", "off", ""):
         return
     try:
         import embed_client  # type: ignore
-        if embed_client.is_alive(timeout=0.2) is None:
-            embed_client.ensure_started()
+        if embed_client.is_alive(timeout=0.2) is not None:
+            return  # already running — no-op
+        # Fire-and-forget detached spawn; do NOT wait for the daemon to
+        # finish booting (model load is 5-30s). The SessionStart hook
+        # returns immediately; first_moves_hook fails open if the daemon
+        # hasn't finished loading yet.
+        from embed_service import detach_and_serve  # type: ignore
+        detach_and_serve(port=0)
     except Exception:
         pass
 

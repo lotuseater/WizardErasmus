@@ -72,11 +72,14 @@ def _enabled() -> bool:
 
 
 def _embedding_enabled() -> bool:
-    """Embedding-NN is opt-in. Default OFF so the hook stays cheap; users
-    who have run the embedding indexer + want hot-path NN flip it via
-    WIZARD_FIRST_MOVES_EMBED=1."""
-    val = (os.environ.get("WIZARD_FIRST_MOVES_EMBED") or "0").strip().lower()
-    return val in ("1", "true", "yes", "on")
+    """Embedding-NN: ON by default. The hook fails open if the embedding
+    index is missing or the daemon hasn't spawned yet — predictor still
+    runs the heuristic layers and returns a useful bundle. Disable
+    explicitly via WIZARD_FIRST_MOVES_EMBED=0."""
+    val = os.environ.get("WIZARD_FIRST_MOVES_EMBED")
+    if val is None:
+        return True
+    return val.strip().lower() not in ("0", "false", "no", "off", "")
 
 
 def _already_fired(session_id: str) -> bool:
