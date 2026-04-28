@@ -190,11 +190,63 @@ def _retract_discovery() -> None:
         pass
 
 
+def _try_signal_wait(topic: str, since: int, wait_seconds: float) -> tuple[int, bool]:
+    """Best-effort wait on a wizard pwsh signal topic.
+
+    Returns ``(new_since, woken_early)``. Falls back silently to plain
+    sleep when no wizard pwsh control pipe is reachable. Lets external
+    callers wake the idle watchdog by publishing to the topic — useful
+    for "I just submitted an embed request, hold off on shutdown" or
+    "tear it down now" patterns.
+    """
+    try:
+        from ai_wrappers.wizard_pwsh_client import WizardPwshClient
+    except Exception:
+        time.sleep(wait_seconds)
+        return since, False
+    try:
+        client = WizardPwshClient()  # auto-reads WIZARD_PWSH_CONTROL_PIPE
+    except Exception:
+        time.sleep(wait_seconds)
+        return since, False
+    deadline = time.time() + wait_seconds
+    poll = 5.0
+    while time.time() < deadline:
+        chunk = min(poll, max(0.0, deadline - time.time()))
+        time.sleep(chunk)
+        try:
+            resp = client.read_signal(topic, since=since)
+        except Exception:
+            continue
+        if not isinstance(resp, dict):
+            continue
+        events = resp.get("events") if isinstance(resp.get("events"), list) else []
+        if events:
+            last = events[-1]
+            if isinstance(last, dict):
+                try:
+                    since = int(last.get("seq", since) or since)
+                except (TypeError, ValueError):
+                    pass
+            return since, True
+    return since, False
+
+
+_IDLE_WATCHDOG_TOPIC = "wizard.embed.activity"
+
+
 def _idle_watchdog(server: _ThreadedServer) -> None:
     """Periodically check idle time; tear down the server when over the
-    threshold. Runs in a daemon thread so process exit is clean."""
+    threshold. Runs in a daemon thread so process exit is clean.
+
+    Listens for `wizard.embed.activity` signals on the parent wizard
+    pwsh's pipe (when present) so external callers can poke the
+    watchdog without waiting the full 60s sleep. Falls back to plain
+    sleep when no pipe is reachable.
+    """
+    last_seq = 0
     while True:
-        time.sleep(60)
+        last_seq, _woken = _try_signal_wait(_IDLE_WATCHDOG_TOPIC, last_seq, 60.0)
         idle = time.time() - _last_serve_at
         if idle >= IDLE_SHUTDOWN_SECONDS:
             try:

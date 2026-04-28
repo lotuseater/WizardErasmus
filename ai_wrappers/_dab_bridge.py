@@ -139,6 +139,66 @@ def dab_send_keys(hwnd: int, keys: str) -> Dict:
     return run_dab("send_keys", hwnd, keys)
 
 
+# Audit doc `docs/wizard/AUDIT_DAB_LOOP_TEAMAPP_2026-04-28.md` §1.3:
+# "Symbolic shortcut by name — Raw vkey codes (`{F7} = 0x76`) — no
+# 'clear_line' / 'reverse_search' / 'history_menu' abstractions."
+# Map provides a stable name → DAB send_keys string mapping. Skill
+# authors call `dab_send_keyboard_shortcut(hwnd, "clear_line")` instead
+# of memorising the raw key sequence.
+KEYBOARD_SHORTCUT_BY_NAME: dict[str, str] = {
+    # Edit-line basics
+    "clear_line": "^u",                 # Ctrl+U — kill line backward (POSIX/PSReadLine)
+    "clear_line_forward": "^k",         # Ctrl+K — kill line forward
+    "delete_word_back": "^{BS}",        # Ctrl+Backspace
+    "delete_word_forward": "^{DEL}",    # Ctrl+Delete
+    "select_all": "^a",                 # Ctrl+A
+    "copy": "^c",                       # Ctrl+C — note: also SIGINT in REPLs
+    "paste": "^v",                      # Ctrl+V
+    "cut": "^x",                        # Ctrl+X
+    "undo": "^z",                       # Ctrl+Z
+    "redo": "^y",                       # Ctrl+Y
+    # History / search
+    "reverse_search": "^r",             # Ctrl+R — incremental reverse search
+    "forward_search": "^s",             # Ctrl+S
+    "history_menu": "{F7}",             # F7 — Windows console history popup
+    "history_prev": "{UP}",
+    "history_next": "{DOWN}",
+    # Navigation
+    "line_start": "{HOME}",
+    "line_end": "{END}",
+    "page_up": "{PGUP}",
+    "page_down": "{PGDN}",
+    "tab_complete": "{TAB}",
+    "exit_plan_mode": "+{TAB}",         # Shift+Tab — Claude Code plan-mode exit
+    # Cancel / interrupt
+    "cancel": "{ESC}",
+    "interrupt": "^c",                  # Ctrl+C — REPL interrupt
+    "eof": "^d",                        # Ctrl+D — POSIX EOF
+    # Submit
+    "submit": "{ENTER}",
+    "newline": "+{ENTER}",              # Shift+Enter — newline-without-submit in many REPLs
+}
+
+
+def dab_send_keyboard_shortcut(hwnd: int, name: str) -> Dict:
+    """Send a named keyboard shortcut to a window via DAB.
+
+    Resolves the symbolic name through `KEYBOARD_SHORTCUT_BY_NAME` and
+    delegates to `dab_send_keys`. Returns a structured error when the
+    name is unknown so the caller's tool wrapper can surface it instead
+    of typing garbage into the target.
+    """
+    keys = KEYBOARD_SHORTCUT_BY_NAME.get((name or "").strip().lower())
+    if not keys:
+        return {
+            "status": "error",
+            "error": "unknown_shortcut",
+            "message": f"unknown shortcut name: {name!r}",
+            "known": sorted(KEYBOARD_SHORTCUT_BY_NAME.keys()),
+        }
+    return dab_send_keys(hwnd, keys)
+
+
 def dab_screenshot(hwnd: int, path: str) -> Dict:
     return run_dab("screenshot", hwnd, path, timeout=60)
 
