@@ -53,12 +53,16 @@ MAX_CONTEXT_CHARS = 4_000
 
 
 def _mode() -> str:
-    val = (os.environ.get("WIZARD_EXPLORE_INTERCEPT_MODE") or "hint").strip().lower()
+    """Default DENY (2026-04-28): the user explicitly asked us to block
+    Explore agent dispatches and force callers through
+    mcp__wizard__first_moves_predict instead. Set WIZARD_EXPLORE_INTERCEPT_MODE
+    to `hint` for the older additive behaviour or `off` to disable entirely."""
+    val = (os.environ.get("WIZARD_EXPLORE_INTERCEPT_MODE") or "deny").strip().lower()
     if val in ("off", "0", "false", "no", "disabled"):
         return "off"
-    if val == "deny":
-        return "deny"
-    return "hint"
+    if val in ("hint", "warn", "warning"):
+        return "hint"
+    return "deny"
 
 
 def _agent_summary(tool_input: dict) -> tuple[str, str, str]:
@@ -158,17 +162,29 @@ def _build_hint(paths: list[str], subagent_type: str) -> str:
 
 
 def _build_deny_reason(paths: list[str], project_dir: str) -> str:
-    """When mode=deny, return a brief denial reason summarizing what's cached
-    so the caller can act on it without the subagent round trip."""
-    if not paths:
-        return ""
+    """When mode=deny, return a denial reason that explicitly redirects the
+    caller to `mcp__wizard__first_moves_predict` (and warm-cache hits) so the
+    model doesn't burn 70k+ tokens spawning an Explore subagent for an
+    opening-sweep task that the predictor already covers.
+    """
     head = (
-        f"explore_intercept_hook: cache is already warm for this project "
-        f"({project_dir}). Spawning an Explore subagent would mostly re-read "
-        f"these paths — call Read on them directly instead. Files in cache:"
+        "explore_intercept_hook: blocking Explore subagent dispatch.\n"
+        "\n"
+        "Explore agents historically consume 70k–80k tokens just surveying "
+        "the codebase. Use one of these instead:\n"
+        "  1. `mcp__wizard__first_moves_predict(project_root=..., prompt=...)` — "
+        "returns the most-likely-relevant Reads ranked by intent + per-repo "
+        "frequency + embedding-NN over historical sessions.\n"
+        "  2. Call Read directly on the paths the predictor surfaces; for "
+        "anything already in tool_cache.sqlite the call is a free cache hit.\n"
+        "  3. If you genuinely need open-ended exploration that the predictor "
+        "can't cover, set WIZARD_EXPLORE_INTERCEPT_MODE=off in the spawning "
+        "env and retry."
     )
-    body = "\n".join(f"  - {p}" for p in paths[:MAX_CACHED_PATHS_LISTED])
-    return f"{head}\n{body}"
+    if paths:
+        body = "\n".join(f"  - {p}" for p in paths[:MAX_CACHED_PATHS_LISTED])
+        head += f"\n\nAlready warm in tool_cache for `{project_dir}`:\n{body}"
+    return head
 
 
 def main() -> None:
@@ -201,13 +217,16 @@ def main() -> None:
     )
 
     paths = _list_warmed_reads(project_dir)
-    if not paths:
-        sys.exit(0)
-
     agent_text = " ".join(filter(None, [description, prompt]))
-    paths = _relevant(paths, agent_text)
-    if not paths:
-        sys.exit(0)
+    if paths:
+        paths = _relevant(paths, agent_text)
+
+    # DENY mode: block dispatch unconditionally (whether or not the cache is
+    # already warm). The deny reason redirects the caller to
+    # mcp__wizard__first_moves_predict — that's the whole point of the policy.
+    if mode == "hint":
+        if not paths:
+            sys.exit(0)
 
     if mode == "deny":
         payload = {

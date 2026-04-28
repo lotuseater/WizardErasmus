@@ -216,28 +216,37 @@ def _maybe_predict_secondary_repo(prompt: str, session_cwd: str) -> dict | None:
     intent = move_predictor.classify_intent(prompt)
     if intent not in {"explore", "research", "review", "audit", "explain"}:
         return None
-    paths = move_predictor.extract_paths(prompt)
+    # Catch absolute paths AND relative paths that resolve under session cwd.
+    paths = move_predictor.extract_paths(prompt, project_root=session_cwd)
+    # Fall back: if the user said "explore the repo" / "survey both repos" but
+    # didn't name a path, target the session cwd itself (the canonical
+    # once-per-session fire is over, but a fresh exploratory turn deserves a
+    # repeat).
+    if not paths and session_cwd and os.path.isdir(session_cwd):
+        paths = [session_cwd]
     if not paths:
         return None
     session_norm = os.path.normcase(os.path.normpath(session_cwd or ""))
     blocks: list[str] = []
     for raw in paths[:2]:
         try:
-            if not os.path.isdir(raw):
+            target_dir = raw if os.path.isdir(raw) else os.path.dirname(raw)
+            if not target_dir or not os.path.isdir(target_dir):
                 continue
         except OSError:
             continue
-        norm = os.path.normcase(os.path.normpath(raw))
-        if norm == session_norm:
-            continue
+        norm = os.path.normcase(os.path.normpath(target_dir))
+        # Allow re-firing for the session cwd ONLY when the user explicitly
+        # asked to re-explore — i.e. the prompt names the cwd as a path or
+        # we fell back to it because no other paths were found.
         try:
-            bundle = move_predictor.predict(raw, prompt)
+            bundle = move_predictor.predict(target_dir, prompt)
         except Exception:
             continue
         reads = [m for m in bundle.moves if m.kind == "read"][:4]
         if not reads:
             continue
-        blocks.append(f"Predictor for `{raw}` (intent={bundle.intent}, "
+        blocks.append(f"Predictor for `{target_dir}` (intent={bundle.intent}, "
                       f"conf={bundle.confidence:.2f}):")
         for m in reads:
             blocks.append(

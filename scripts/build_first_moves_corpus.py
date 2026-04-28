@@ -334,6 +334,48 @@ def _extract_codex_session(jsonl_path: Path) -> dict | None:
     }
 
 
+def _build_cooccurrence(corpus: list[dict], top_k_per_path: int = 5) -> dict:
+    """For each Read path, find paths that co-occur in the same session's
+    first-10 tool calls. Returns {path: [{partner, count}, ...]}.
+
+    Borrowed from Cognos's `neighbor_support` retrieval signal: when the
+    predictor surfaces path A, A's top co-occurring partners get a confidence
+    boost so the predictor can offer the second-most-relevant file without
+    waiting for the corpus baseline to surface it independently.
+    """
+    pair_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for entry in corpus:
+        proj = _normalize_project_root(entry.get("project_root"))
+        if not proj:
+            continue
+        reads = []
+        for c in (entry.get("tool_calls") or []):
+            if c.get("name") != "Read":
+                continue
+            fp = (c.get("input") or {}).get("file_path")
+            if fp:
+                reads.append(_normalize_project_root(fp) or fp)
+        # Unique within the session — co-reading the same file twice doesn't
+        # mean it's a stronger neighbor of anything.
+        unique = list(dict.fromkeys(reads))
+        for i, a in enumerate(unique):
+            for b in unique[i + 1:]:
+                key = (a, b) if a < b else (b, a)
+                pair_counts[key] += 1
+    # Invert into per-path top partners.
+    by_path: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    for (a, b), n in pair_counts.items():
+        by_path[a].append((b, n))
+        by_path[b].append((a, n))
+    return {
+        path: [
+            {"partner": p, "count": c}
+            for p, c in sorted(partners, key=lambda x: -x[1])[:top_k_per_path]
+        ]
+        for path, partners in by_path.items()
+    }
+
+
 def _build_index(corpus: list[dict]) -> dict:
     """Aggregate per-project rankings + global keyword stats."""
     per_project_reads: dict[str, Counter] = defaultdict(Counter)
@@ -430,6 +472,7 @@ def main(argv: list[str] | None = None) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     corpus_path = args.out_dir / "first_moves_corpus.jsonl"
     index_path = args.out_dir / "first_moves_index.json"
+    cooccur_path = args.out_dir / "first_moves_cooccurrence.json"
     manifest_path = args.out_dir / "first_moves_corpus.manifest.json"
 
     # Build (path, extractor, label) work items so the same loop handles both.
@@ -473,6 +516,10 @@ def main(argv: list[str] | None = None) -> int:
     index = _build_index(accepted)
     with index_path.open("w", encoding="utf-8") as out:
         json.dump(index, out, indent=2, ensure_ascii=False)
+
+    cooccur = _build_cooccurrence(accepted)
+    with cooccur_path.open("w", encoding="utf-8") as out:
+        json.dump(cooccur, out, indent=2, ensure_ascii=False)
 
     manifest = {
         "generated_at": int(time.time()),

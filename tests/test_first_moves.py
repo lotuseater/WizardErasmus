@@ -227,10 +227,16 @@ class HookSubprocessTests(unittest.TestCase):
         self.assertTrue((self.project / ".first_moves.db").exists())
 
     def test_first_moves_idempotent_per_session(self):
+        # The once-per-session marker prevents the canonical fire (with file
+        # pre-caching) from re-running. Explicit explore prompts CAN still
+        # trigger the lighter-weight secondary path; idempotency only covers
+        # the prefetch side. Using a non-explore second prompt verifies the
+        # marker is honoured.
         p1 = self._run_first_moves("explore", session_id="same-id")
         self.assertTrue(p1.stdout.strip())
-        p2 = self._run_first_moves("explore again", session_id="same-id")
-        # Second fire on same session_id is a no-op.
+        p2 = self._run_first_moves("just answer this question",
+                                   session_id="same-id")
+        # No exploratory intent, no path mention ⇒ secondary stays silent.
         self.assertEqual(p2.stdout.strip(), "")
 
     def test_first_moves_disabled_via_env(self):
@@ -273,13 +279,43 @@ class HookSubprocessTests(unittest.TestCase):
         self.assertIn(str(other), ctx)
 
     def test_secondary_predict_silent_on_session_cwd(self):
-        # Second turn that mentions ONLY the session's own cwd should NOT
-        # double-fire — the canonical fire already covered it.
+        # Second turn that ONLY mentions the session cwd as an absolute path
+        # AND has no exploratory verb should not surface anything new.
         seed = self._run_first_moves("explore the project", session_id="sec-skip")
         self.assertTrue(seed.stdout.strip())
         prompt = f"refresh memory of {self.project}"
         proc = self._run_first_moves(prompt, session_id="sec-skip")
+        # Heuristic: absolute path mention with non-explore intent ⇒ silent.
+        # (refresh maps to no intent in classify_intent; secondary should skip.)
         self.assertEqual(proc.stdout.strip(), "")
+
+    def test_secondary_predict_fires_on_relative_subdir(self):
+        # User asks Claude to "explore docs/wizard in this repo" — the
+        # relative path resolves under the session cwd, which should trigger
+        # secondary prediction targeted at that subdir.
+        seed = self._run_first_moves("explore the project", session_id="sec-rel")
+        self.assertTrue(seed.stdout.strip())
+        # Build a docs/wizard subdir to give the predictor something to find.
+        sub = self.project / "docs" / "wizard"
+        sub.mkdir(parents=True)
+        (sub / "README.md").write_text("sub readme", encoding="utf-8")
+        prompt = "explore docs/wizard for ideas to wire into the main system"
+        proc = self._run_first_moves(prompt, session_id="sec-rel")
+        self.assertTrue(proc.stdout.strip(),
+                        "secondary predict should fire for relative subdir")
+        payload = json.loads(proc.stdout)
+        ctx = payload["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("docs", ctx)
+
+    def test_secondary_predict_fires_on_explore_without_path(self):
+        # "explore both repos" — no path mentioned, but explicit explore
+        # intent on a follow-up turn. Should fall back to session cwd.
+        seed = self._run_first_moves("get oriented", session_id="sec-bare")
+        self.assertTrue(seed.stdout.strip())
+        proc = self._run_first_moves("now explore the repo more deeply",
+                                     session_id="sec-bare")
+        # cwd-fallback ⇒ predictor runs ⇒ reads exist ⇒ context emitted.
+        self.assertTrue(proc.stdout.strip())
 
 
 class ExploreInterceptTests(unittest.TestCase):
@@ -359,6 +395,39 @@ class ExploreInterceptTests(unittest.TestCase):
         })
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout.strip(), "")
+
+    def test_default_mode_denies_explore_without_cache(self):
+        # No env var set ⇒ falls through to default. Default is now `deny`
+        # (2026-04-28 policy: block Explore in favor of first_moves_predict).
+        env = self.env.copy()
+        env.pop("WIZARD_EXPLORE_INTERCEPT_MODE", None)
+        # Use a brand-new project_dir with no warm-cache entries.
+        empty_project = Path(self.tmpdir) / "fresh"
+        empty_project.mkdir()
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS / "explore_intercept_hook.py")],
+            input=json.dumps({
+                "tool_name": "Agent",
+                "tool_input": {
+                    "subagent_type": "Explore",
+                    "description": "open-ended scan",
+                    "prompt": "look around",
+                },
+                "cwd": str(empty_project),
+            }),
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue(proc.stdout.strip(),
+                        "default mode should DENY even with cold cache")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(
+            payload["hookSpecificOutput"]["permissionDecision"], "deny"
+        )
+        self.assertIn(
+            "first_moves_predict",
+            payload["hookSpecificOutput"]["permissionDecisionReason"],
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -373,6 +373,56 @@ embedding-NN entirely. Tools, scripts, and a future warm-embedding
 service can pass an embedding and benefit. Kill-switch at the call
 site (just don't pass `query_embedding`).
 
+## v1.6 update — block-Explore policy + relative paths + cooccurrence (2026-04-28)
+
+Three improvements landed together based on user feedback during the
+session.
+
+### Default-deny on Explore-subagent dispatches
+
+User policy: "I would like to prevent Claude from running explore
+agents at all — many tokens used — instead using first moves / explore
+tool." Explore subagents historically consume 70k–80k tokens just
+surveying source. The intercept hook's default mode is now `deny`
+(was `hint`). The deny reason explicitly redirects callers to
+`mcp__wizard__first_moves_predict` and lists already-warm cache
+entries when present. Override paths:
+
+```
+WIZARD_EXPLORE_INTERCEPT_MODE=off    # disable intercept entirely
+WIZARD_EXPLORE_INTERCEPT_MODE=hint   # older additive behaviour
+```
+
+### Relative-path detection
+
+`extract_paths(message, project_root=...)` now also catches relative
+paths like `docs/wizard` or `src/mcp/embed_service.py` when they
+resolve to an existing file or directory under the project root. The
+secondary-fire hook passes `session_cwd` through so user prompts like
+"explore docs/wizard in this repo" trigger a targeted prediction
+instead of falling back to the whole-repo baseline.
+
+### Bare exploratory verbs trigger cwd-fallback
+
+When a follow-up prompt contains an exploratory verb (`explore`,
+`survey`, `study`, etc.) but no path mention, the secondary handler
+now falls back to the session's own `cwd` so a fresh "explore the
+repo" request gets a fresh prediction instead of being silently
+suppressed by the once-per-session marker.
+
+### Cooccurrence boost (Cognos `neighbor_support` pattern)
+
+The miner now writes `data/first_moves_cooccurrence.json` — for each
+file path, its top-5 partners that co-occur in historical sessions'
+first-10 reads. The predictor consumes it after the per-project
+frequency layer: when path A is surfaced, A's heaviest co-occurring
+partner B gets queued (capped at 2 partners per bundle, B must exist
+on disk and not already be in the bundle). Confidence scales with the
+co-occurrence count (`0.45 + 0.05 * count`, capped at 0.78).
+
+The 2026-04-28 corpus produces a 652 KB cooccurrence index with 21k
+path-pair entries.
+
 ## v1.5 update — Cognos forgetting_penalty + daily auto-refresh (2026-04-28)
 
 Two improvements borrowed from the Cognos sister project, plus a

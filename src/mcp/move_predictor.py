@@ -33,6 +33,9 @@ from typing import Iterable
 DEFAULT_INDEX_PATH = (
     Path(__file__).resolve().parent.parent.parent / "data" / "first_moves_index.json"
 )
+DEFAULT_COOCCURRENCE_PATH = (
+    Path(__file__).resolve().parent.parent.parent / "data" / "first_moves_cooccurrence.json"
+)
 DEFAULT_EMBEDDING_MATRIX = (
     Path(__file__).resolve().parent.parent.parent / "data" / "first_moves_embeddings.npy"
 )
@@ -112,8 +115,23 @@ _PATH_REGEX = re.compile(
     re.VERBOSE,
 )
 
+# Relative paths the user often types when "in that repo" context applies:
+# `docs/wizard`, `src/mcp`, `tests/foo.py`, etc. Must contain a slash so we
+# don't pick up every word in the prompt.
+_RELATIVE_PATH_REGEX = re.compile(
+    r"(?<![\w\\/])(?P<path>[A-Za-z0-9_.\-]+(?:[\\/][A-Za-z0-9_.\-]+){1,4})"
+)
 
-def extract_paths(message: str) -> list[str]:
+
+def extract_paths(message: str, project_root: str | None = None) -> list[str]:
+    """Extract path mentions from a prompt.
+
+    Always finds absolute paths (Windows drive-letter, Unix root, ~/...).
+    When `project_root` is provided, also catches *relative* paths (with at
+    least one slash) that resolve to an existing file or directory under
+    `project_root`. This handles common patterns like "see docs/wizard in
+    that repo" or "look at src/mcp/embed_service.py".
+    """
     if not message:
         return []
     seen: list[str] = []
@@ -121,6 +139,21 @@ def extract_paths(message: str) -> list[str]:
         p = m.group("path").strip(' "\'`,;:')
         if p and p not in seen:
             seen.append(p)
+    if project_root:
+        for m in _RELATIVE_PATH_REGEX.finditer(message):
+            rel = m.group("path").strip(' "\'`,;:')
+            if not rel or rel in seen or "/" not in rel and "\\" not in rel:
+                continue
+            # Skip URLs (got past the absolute regex via http:// pattern).
+            if rel.lower().startswith(("http:", "https:", "git:", "ssh:")):
+                continue
+            try:
+                full = os.path.join(project_root, rel)
+                if os.path.exists(full):
+                    if full not in seen:
+                        seen.append(full)
+            except OSError:
+                continue
     return seen
 
 
@@ -151,6 +184,32 @@ def _existing(path: str | Path) -> str | None:
 _INDEX_CACHE: dict | None = None
 _INDEX_MTIME: float | None = None
 _LOCAL_CACHE: dict[str, tuple[float, dict]] = {}
+_COOCCUR_CACHE: dict | None = None
+_COOCCUR_MTIME: float | None = None
+
+
+def load_cooccurrence(path: Path | None = None) -> dict:
+    """Load `data/first_moves_cooccurrence.json` if present. Cached by mtime.
+    Returns an empty dict when the file is missing — predictor falls back
+    gracefully to its other layers."""
+    global _COOCCUR_CACHE, _COOCCUR_MTIME
+    p = Path(path or DEFAULT_COOCCURRENCE_PATH)
+    try:
+        mtime = p.stat().st_mtime
+    except OSError:
+        return {}
+    if _COOCCUR_CACHE is not None and _COOCCUR_MTIME == mtime:
+        return _COOCCUR_CACHE
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    _COOCCUR_CACHE = data
+    _COOCCUR_MTIME = mtime
+    return data
 
 # Embedding-NN state. Loaded once per process.
 _EMBED_MATRIX = None     # numpy.ndarray, shape (N, dim)
@@ -332,6 +391,9 @@ def predict(
     bundle = PredictionBundle(intent=classify_intent(first_user_message))
     seen_paths: set[str] = set()
     local = load_local_overrides(project_root)
+    # Resolve relative path mentions (e.g. "docs/wizard") against project_root
+    # so they get the same first-class treatment as absolute paths.
+    mentioned_paths = extract_paths(first_user_message, project_root=project_root)
 
     # 0. Per-repo overrides (.first_moves.json) — strongest signal because
     # the project owner declared them. Applies BEFORE everything else so
@@ -362,7 +424,7 @@ def predict(
         )
 
     # 1. Explicit path mentions in the user message — highest precision.
-    for p in extract_paths(first_user_message):
+    for p in mentioned_paths:
         # If the user mentions a directory, queue Glob + read its README/CLAUDE.md
         # If they mention a file, just queue a Read.
         try:
@@ -520,6 +582,51 @@ def predict(
                 f"embedding-NN: {len(neighbors)} historical match(es) "
                 f"(top sim {neighbors[0]['similarity']:.2f})"
             )
+
+    # 3d. Co-occurrence boost (Cognos `neighbor_support` pattern).
+    # For every Read move surfaced so far, look up its top co-occurring
+    # partners in the corpus-mined cooccurrence map and queue the heaviest
+    # ones if they're not already in the bundle. Bounded so a chatty path
+    # can't fill the bundle alone.
+    cooccur = load_cooccurrence()
+    if cooccur:
+        partners_added = 0
+        max_partners_total = 2
+        # Iterate over a snapshot of current reads so newly-appended ones
+        # don't recursively trigger more partner lookups in this pass.
+        snapshot_reads = [m for m in bundle.moves if m.kind == "read"]
+        for parent_move in snapshot_reads:
+            parent_path = (parent_move.payload or {}).get("file_path")
+            if not parent_path:
+                continue
+            # The cooccurrence map is keyed on the same casefold/normpath
+            # form the corpus miner used, so look up via _normalize.
+            try:
+                key = os.path.normcase(os.path.normpath(parent_path))
+            except OSError:
+                key = parent_path
+            partners = cooccur.get(key) or cooccur.get(parent_path) or []
+            for entry in partners:
+                if partners_added >= max_partners_total:
+                    break
+                partner = entry.get("partner") if isinstance(entry, dict) else None
+                count = int(entry.get("count") or 0) if isinstance(entry, dict) else 0
+                if not partner or count < 2:
+                    continue
+                real = _existing(partner)
+                if not real or real in seen_paths:
+                    continue
+                seen_paths.add(real)
+                bundle.moves.append(Move(
+                    kind="read",
+                    payload={"file_path": real},
+                    confidence=min(0.78, 0.45 + 0.05 * count),
+                    reason=f"co-occurs with {os.path.basename(parent_path)} "
+                           f"in {count} historical session(s)",
+                ))
+                partners_added += 1
+            if partners_added >= max_partners_total:
+                break
 
     # 4. Intent-driven Bash/Grep hints.
     intent = bundle.intent
