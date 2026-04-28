@@ -58,10 +58,34 @@ DEFAULT_EMBEDDING_META = (
 # Paths can be absolute or relative to the project root.
 LOCAL_OVERRIDE_FILENAMES = (".first_moves.json", ".first_moves.local.json")
 
-MAX_FILE_READS = 5
+MAX_FILE_READS = 8
 MAX_SEARCH_HINTS = 3
 MAX_BASH_HINTS = 3
 MAX_BYTES_PER_FILE = 64_000   # cap pre-read size (≈ 1k lines of 64 chars)
+
+# Source-file extensions the lexical / subsystem layers consider when looking
+# for implementation files. Ordered so that header files / public APIs are
+# surfaced before implementations.
+SOURCE_EXTENSIONS = (".h", ".hpp", ".pyi", ".rs", ".go", ".ts", ".py", ".cpp", ".c")
+
+# Common English stopwords to drop before taking distinctive prompt tokens for
+# lexical matching. Conservative list — undershooting is fine because we cap
+# the number of tokens used downstream.
+_STOPWORDS = {
+    "the", "a", "an", "and", "or", "of", "in", "on", "at", "to", "for", "from",
+    "by", "with", "is", "are", "was", "were", "be", "been", "being", "have",
+    "has", "had", "do", "does", "did", "will", "would", "should", "could",
+    "may", "might", "must", "can", "this", "that", "these", "those", "i", "you",
+    "we", "they", "he", "she", "it", "what", "how", "why", "when", "where",
+    "which", "who", "whom", "find", "study", "look", "explore", "show", "see",
+    "make", "use", "using", "used", "their", "ideas", "applicable", "work",
+    "works", "any", "some", "all", "more", "less", "if", "but", "not", "no",
+    "yes", "also", "than", "then", "so", "very", "much", "many", "few",
+}
+
+# Subsystems we recognize as top-level subdirs under common project layouts.
+_SUBSYS_PARENTS = ("src", "source", "lib", "libs", "pkg", "internal", "tools",
+                   "modules", "packages")
 
 
 @dataclass
@@ -177,6 +201,27 @@ def _existing(path: str | Path) -> str | None:
     except OSError:
         return None
     return None
+
+
+def _distinctive_tokens(message: str, limit: int = 6) -> list[str]:
+    """Lowercase, alpha-only, stopword-stripped tokens of length >= 3 from the
+    user prompt. Preserves first-occurrence order so the most prominent
+    nouns surface first. Used by the lexical-Grep fallback and the
+    subsystem-directory router."""
+    if not message:
+        return []
+    raw = re.findall(r"[A-Za-z][A-Za-z0-9_]{2,}", message)
+    seen: list[str] = []
+    for tok in raw:
+        low = tok.lower()
+        if low in _STOPWORDS:
+            continue
+        if low in seen:
+            continue
+        seen.append(low)
+        if len(seen) >= limit:
+            break
+    return seen
 
 
 # --- index loading -----------------------------------------------------------
@@ -473,6 +518,65 @@ def predict(
                     reason=f"project baseline ({fname})",
                 ))
 
+    # 2b. Subsystem-directory routing (moved up from 3e because an explicit
+    # prompt mention of a subsystem is a stronger signal than generic per-repo
+    # frequency or co-occurrence). Looks for top-level subdirs matching
+    # distinctive prompt tokens, surfaces source files whose filename matches
+    # the most prompt tokens.
+    if project_root and bundle.intent in {"explore", "research", "explain", "audit"}:
+        prompt_tokens_2b = _distinctive_tokens(first_user_message, limit=8)
+        for token in prompt_tokens_2b:
+            if sum(1 for m in bundle.moves if m.kind == "read") >= MAX_FILE_READS:
+                break
+            for parent_subdir in (".",) + _SUBSYS_PARENTS:
+                candidate = (
+                    Path(project_root) / token
+                    if parent_subdir == "."
+                    else Path(project_root) / parent_subdir / token
+                )
+                if not candidate.is_dir():
+                    continue
+                source_files_2b: list[tuple[Path, int, int]] = []
+                try:
+                    for ext in SOURCE_EXTENSIONS:
+                        for f in candidate.rglob(f"*{ext}"):
+                            if not f.is_file():
+                                continue
+                            try:
+                                size = f.stat().st_size
+                            except OSError:
+                                continue
+                            score = sum(1 for t in prompt_tokens_2b
+                                        if t in f.name.lower())
+                            source_files_2b.append((f, -score, size))
+                            if len(source_files_2b) > 80:
+                                break
+                        if len(source_files_2b) > 80:
+                            break
+                except OSError:
+                    continue
+                source_files_2b.sort(key=lambda kv: (kv[1], kv[2]))
+                added = 0
+                for f, neg_score, _sz in source_files_2b:
+                    real = _existing(str(f))
+                    if not real or real in seen_paths:
+                        continue
+                    seen_paths.add(real)
+                    score = -neg_score
+                    bundle.moves.append(Move(
+                        kind="read",
+                        payload={"file_path": real},
+                        confidence=min(0.78, 0.55 + 0.06 * score),
+                        reason=f"subsystem `{parent_subdir}/{token}` matches "
+                               f"prompt; filename matches {score} prompt token(s)",
+                    ))
+                    added += 1
+                    if added >= 3 or sum(
+                        1 for m in bundle.moves if m.kind == "read"
+                    ) >= MAX_FILE_READS:
+                        break
+                break  # only the first matching parent for this token
+
     # 3. Per-project frequency baseline from the corpus index.
     index = load_index(index_path)
     for entry in _project_top_reads(index, project_root):
@@ -627,6 +731,75 @@ def predict(
                 partners_added += 1
             if partners_added >= max_partners_total:
                 break
+
+    # 3f. Lexical Grep fallback. When fewer than 3 high-confidence (>0.70)
+    # reads have been surfaced, run a bounded Grep against project source
+    # files for distinctive prompt tokens and add files that match ≥ 2
+    # tokens. Closes the gap when the prompt is general but the project
+    # has plenty of relevant source.
+    high_conf_reads = sum(
+        1 for m in bundle.moves
+        if m.kind == "read" and m.confidence >= 0.70
+    )
+    if (project_root and high_conf_reads < 3
+            and bundle.intent in {"explore", "research", "explain", "audit", "review"}):
+        try:
+            from collections import Counter
+            tokens = _distinctive_tokens(first_user_message, limit=4)
+            if tokens:
+                token_pattern = re.compile(
+                    r"\b(?:" + "|".join(re.escape(t) for t in tokens) + r")\b",
+                    re.IGNORECASE,
+                )
+                hits_per_file: Counter[str] = Counter()
+                root = Path(project_root)
+                files_scanned = 0
+                # Hard cap: stop after MAX_LEXICAL_FILES source files visited
+                # so a giant repo (Wizard_Erasmus has 5000+ files) doesn't blow
+                # past the hook's 8s budget. Surfaces the heaviest matches it
+                # found before bailing.
+                MAX_LEXICAL_FILES = 1500
+                for ext in SOURCE_EXTENSIONS:
+                    if files_scanned >= MAX_LEXICAL_FILES:
+                        break
+                    for f in root.rglob(f"*{ext}"):
+                        if files_scanned >= MAX_LEXICAL_FILES:
+                            break
+                        if not f.is_file():
+                            continue
+                        files_scanned += 1
+                        # Skip large generated files.
+                        try:
+                            if f.stat().st_size > 500_000:
+                                continue
+                        except OSError:
+                            continue
+                        try:
+                            with f.open("r", encoding="utf-8", errors="ignore") as fh:
+                                # Read at most ~32KB; that's plenty to detect
+                                # token presence on most non-generated files.
+                                content = fh.read(32_000)
+                        except OSError:
+                            continue
+                        matches = {m.group(0).lower() for m in token_pattern.finditer(content)}
+                        if len(matches) >= 2:
+                            hits_per_file[str(f)] = len(matches)
+                # Add up to 2 best lexical matches.
+                for path, n in hits_per_file.most_common(4):
+                    if sum(1 for m in bundle.moves if m.kind == "read") >= MAX_FILE_READS:
+                        break
+                    real = _existing(path)
+                    if not real or real in seen_paths:
+                        continue
+                    seen_paths.add(real)
+                    bundle.moves.append(Move(
+                        kind="read",
+                        payload={"file_path": real},
+                        confidence=min(0.72, 0.45 + 0.08 * n),
+                        reason=f"lexical match on {n} prompt tokens",
+                    ))
+        except Exception:
+            pass
 
     # 4. Intent-driven Bash/Grep hints.
     intent = bundle.intent
