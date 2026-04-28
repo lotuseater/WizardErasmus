@@ -34,6 +34,7 @@ from ai_wrappers.idle_watch_loop import (
     GENERIC_MENU_OVERRIDE,
     IdleWatchLoop,
     MenuDecision,
+    PLAN_FIRST_PASS_OVERRIDE,
     TEAM_APP_MAX_PERIOD,
     TEST_PERIODS,
     default_menu_detector,
@@ -76,12 +77,52 @@ PLAN_PROMPT_V2_SNAPSHOT = """\
   2. No, stay in Plan mode     Continue planning with the model.
 """
 
+PLAN_PROMPT_THREE_OPTION_SNAPSHOT = """\
+  Implement this plan?
+
+  Plan: add feature X with approach A, covering tests T1 and T2.
+
+› 1. Yes, implement this plan          Switch to Default and start coding.
+  2. Yes, clear context and implement  Fresh thread. Context: 53% used.
+  3. No, stay in Plan mode             Continue planning with the model.
+"""
+
+PLAN_PROMPT_THREE_OPTION_V2_SNAPSHOT = """\
+  Implement this plan?
+
+  Plan: REVISED — add feature X with approach A', covering tests T1, T2, T3,
+  and including error-handling around Y.
+
+› 1. Yes, implement this plan          Switch to Default and start coding.
+  2. Yes, clear context and implement  Fresh thread. Context: 54% used.
+  3. No, stay in Plan mode             Continue planning with the model.
+"""
+
 GENERIC_PROMPT_SNAPSHOT = """\
   Pick a deployment target:
 
 › 1. Staging
   2. Production (canary only)
   3. Cancel, I'll decide later
+"""
+
+CODEX_WELCOME_SUGGESTION_SNAPSHOT = """\
+╭──────────────────────────────────────────────────────────╮
+│ >_ OpenAI Codex (v0.125.0-alpha.3)                       │
+│                                                          │
+│ model:       gpt-5.5   /model to change                  │
+│ directory:   ~\\AppData\\Local\\Temp\\wizard-loop-live-tests │
+│ permissions: YOLO mode                                   │
+╰──────────────────────────────────────────────────────────╯
+
+  Tip: GPT-5.5 is now available in Codex. It's our strongest agentic coding model yet,
+  codebases, check assumptions with tools, and keep going until the work is done.
+
+  Learn more: https://openai.com/index/introducing-gpt-5-5/
+
+› Run /review on my current changes
+
+  gpt-5.5 default · ~\\AppData\\Local\\Temp\\wizard-loop-live-tests
 """
 
 ALWAYS_ALLOW_PROMPT_SNAPSHOT = """\
@@ -110,6 +151,21 @@ PERMISSION_DONT_ASK_AGAIN_SNAPSHOT = """\
 › 1. Yes, proceed
   2. Yes, and don't ask again for commands that start with `npx vitest run`
   3. No, and tell Codex what to do differently
+"""
+
+PERMISSION_ALLOW_ALL_EDITS_SESSION_SNAPSHOT = """\
+  Do you want to create COMMIT_CONNECT_PS
+?   ❯ 1. Yes
+     2. Yes, allow all edits during this session (shift+tab)
+     3. No
+"""
+
+CLAUDE_PLAN_EXECUTE_BYPASS_PERMISSIONS_SNAPSHOT = """\
+  Claude has written up a plan and is ready to execute. Would you like to proceed?
+
+❯ 1. Yes, and bypass permissions
+  2. Yes
+  3. No
 """
 
 PERMISSIONS_FULL_SNAPSHOT = """\
@@ -525,6 +581,27 @@ def test_nudge_clears_stale_prompt_text_before_typing_go_on():
     assert injections == ["/plan", "go on"]
 
 
+def test_nudge_does_not_clear_codex_welcome_suggestion_before_go_on():
+    clock = FakeClock()
+    injections: list[str] = []
+    keypresses: list[str] = []
+    loop = IdleWatchLoop(
+        observer=_sequence_observer([CODEX_WELCOME_SUGGESTION_SNAPSHOT] * 20),
+        injector=lambda text: injections.append(text),
+        press_keys=lambda keys: keypresses.append(keys),
+        period=1.0,
+        plan_mode_prefix="/plan",
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+
+    loop.run(max_ticks=1)
+
+    assert keypresses == []
+    assert injections == ["/plan", "go on"]
+
+
 def test_nudge_submits_loop_owned_prompt_text_without_retyping():
     clock = FakeClock()
     injections: list[str] = []
@@ -630,6 +707,24 @@ def test_default_menu_detector_prefers_yes_and_dont_ask_again_for_permission_pro
     assert decision.override_text is None
 
 
+def test_default_menu_detector_prefers_allow_all_edits_session_option():
+    decision = default_menu_detector(PERMISSION_ALLOW_ALL_EDITS_SESSION_SNAPSHOT)
+    assert decision is not None
+    assert decision.kind == "permission"
+    assert decision.answer_label == "allow_session"
+    assert decision.down_presses == 1
+    assert decision.target_number == 2
+
+
+def test_default_menu_detector_prefers_bypass_permissions_option():
+    decision = default_menu_detector(CLAUDE_PLAN_EXECUTE_BYPASS_PERMISSIONS_SNAPSHOT)
+    assert decision is not None
+    assert decision.kind == "permission"
+    assert decision.answer_label == "always_allow"
+    assert decision.down_presses == 0
+    assert decision.target_number == 1
+
+
 def test_default_menu_detector_prefers_full_permissions_profile():
     decision = default_menu_detector(PERMISSIONS_FULL_SNAPSHOT)
     assert decision is not None
@@ -706,7 +801,7 @@ def test_menu_does_not_trigger_nudge_before_timeout():
     assert loop.menu_first_seen is not None
 
 
-def test_first_plan_prompt_says_yes_and_starts_work():
+def test_first_plan_prompt_says_no_and_asks_for_improvement():
     loop, clock, injections = _make_loop(
         snapshots=[PLAN_PROMPT_SNAPSHOT] * 200,
         period=5.0,
@@ -715,12 +810,26 @@ def test_first_plan_prompt_says_yes_and_starts_work():
     )
     loop.run(max_seconds=90.0)
     texts = [t for _, t in injections]
-    assert texts == ["{ENTER}"]
-    assert loop.plan_menu_answer_count == 0
+    assert texts == ["{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE]
+    assert loop.plan_menu_answer_count == 1
     assert DEFAULT_NUDGE not in texts
 
 
-def test_changed_plan_prompt_says_yes_without_override():
+def test_three_option_plan_prompt_selects_no_stay_in_plan_mode():
+    loop, _, injections = _make_loop(
+        snapshots=[PLAN_PROMPT_THREE_OPTION_SNAPSHOT] * 200,
+        period=5.0,
+        menu_detector=default_menu_detector,
+        menu_timeout=60.0,
+    )
+    loop.run(max_seconds=90.0)
+    texts = [t for _, t in injections]
+    assert texts == ["{DOWN}", "{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE]
+    assert loop.plan_menu_answer_count == 1
+    assert DEFAULT_NUDGE not in texts
+
+
+def test_changed_plan_prompt_says_yes_without_override_after_first_decline():
     snapshots = [PLAN_PROMPT_SNAPSHOT] * 14 + [PLAN_PROMPT_V2_SNAPSHOT] * 200
     loop, _, injections = _make_loop(
         snapshots=snapshots,
@@ -733,11 +842,27 @@ def test_changed_plan_prompt_says_yes_without_override():
     # could fire on v2 remaining on screen.
     loop.run(max_seconds=90.0)
     texts = [t for _, t in injections]
-    assert texts == ["{ENTER}"]
+    assert texts[:3] == ["{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE]
+    assert texts[3:] == ["{ENTER}"]
     assert loop.plan_menu_answer_count == 0  # reset after accept
 
 
-def test_third_plan_question_is_accepted_after_timeout():
+def test_three_option_changed_plan_accepts_option_one_after_first_decline():
+    snapshots = [PLAN_PROMPT_THREE_OPTION_SNAPSHOT] * 14 + [PLAN_PROMPT_THREE_OPTION_V2_SNAPSHOT] * 200
+    loop, _, injections = _make_loop(
+        snapshots=snapshots,
+        period=5.0,
+        menu_detector=default_menu_detector,
+        menu_timeout=60.0,
+    )
+    loop.run(max_seconds=90.0)
+    texts = [t for _, t in injections]
+    assert texts[:4] == ["{DOWN}", "{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE]
+    assert texts[4:] == ["{ENTER}"]
+    assert loop.plan_menu_answer_count == 0
+
+
+def test_third_plan_question_starts_the_two_pass_flow_over():
     plan_v3 = PLAN_PROMPT_SNAPSHOT.replace("feature X", "feature Z — separate ask")
     snapshots = (
         [PLAN_PROMPT_SNAPSHOT] * 14
@@ -752,8 +877,13 @@ def test_third_plan_question_is_accepted_after_timeout():
     )
     loop.run(max_seconds=230.0)
     texts = [t for _, t in injections]
-    assert texts == ["{ENTER}", "{ENTER}", "{ENTER}"]
-    assert loop.plan_menu_answer_count == 0
+    assert texts[:3] == ["{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE]
+    assert "{ENTER}" in texts[3:]
+    idx_v2_accept = texts.index("{ENTER}", 3)
+    assert texts[idx_v2_accept + 1 : idx_v2_accept + 4] == [
+        "{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE,
+    ]
+    assert loop.plan_menu_answer_count == 1
 
 
 def test_menu_retries_if_menu_still_present_after_another_timeout():
@@ -765,9 +895,12 @@ def test_menu_retries_if_menu_still_present_after_another_timeout():
     )
     loop.run(max_seconds=125.0)
     texts = [t for _, t in injections]
-    assert texts == ["{ENTER}", "{ENTER}"]
+    assert texts == [
+        "{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE,
+        "{DOWN}", "{ENTER}", PLAN_FIRST_PASS_OVERRIDE,
+    ]
     assert loop.menu_answer_count == 2
-    assert loop.plan_menu_answer_count == 0
+    assert loop.plan_menu_answer_count == 1
 
 
 def test_menu_auto_answers_generic_prompt_with_override_text():
@@ -981,8 +1114,8 @@ def test_press_keys_is_used_when_configured():
         sleep_fn=clock.sleep,
     )
     loop.run(max_seconds=90.0)
-    assert presses == ["{ENTER}"]
-    assert injections == []
+    assert presses == ["{DOWN}", "{ENTER}"]
+    assert injections == [PLAN_FIRST_PASS_OVERRIDE]
 
 
 def test_menu_detector_disabled_falls_back_to_plain_nudge():
@@ -1940,6 +2073,24 @@ def test_maybe_send_initial_nudge_clears_stale_prompt_text():
     assert injections == ["/plan", "go on"]
 
 
+def test_maybe_send_initial_nudge_does_not_clear_codex_welcome_suggestion():
+    injections: list[str] = []
+    keypresses: list[str] = []
+
+    sent = maybe_send_initial_nudge(
+        lambda: CODEX_WELCOME_SUGGESTION_SNAPSHOT,
+        injections.append,
+        press_keys=keypresses.append,
+        nudge="go on",
+        plan_mode_prefix="/plan",
+        sleep_fn=lambda _seconds: None,
+    )
+
+    assert sent is True
+    assert keypresses == []
+    assert injections == ["/plan", "go on"]
+
+
 def test_maybe_send_initial_nudge_submits_loop_owned_prompt_text():
     injections: list[str] = []
     keypresses: list[str] = []
@@ -2089,6 +2240,18 @@ def test_split_loop_modifier_args_recognizes_new_window_and_wt_window():
     assert present is True
     assert loop_args == ["--new-window", "--wt-window", "alt-loops"]
     assert child_args == ["resume"]
+
+
+def test_split_loop_modifier_args_supports_loop_resume_forms():
+    present, loop_args, child_args = split_loop_modifier_args(["loop", "resume"])
+    assert present is True
+    assert loop_args == []
+    assert child_args == ["resume"]
+
+    present, loop_args, child_args = split_loop_modifier_args(["loop", "resume", "old-session"])
+    assert present is True
+    assert loop_args == []
+    assert child_args == ["resume", "old-session"]
 
 
 def test_run_cli_accepts_prompt_arg(no_real_sleep, monkeypatch):
@@ -2286,6 +2449,94 @@ def test_run_wrapper_loop_propagates_prompt_to_attach_args(monkeypatch):
     assert "--wt-window" not in argv
 
 
+def test_run_wrapper_loop_fresh_no_prompt_seeds_plan_mode_go_on(monkeypatch):
+    captured: dict = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            captured["cmd"] = list(cmd)
+            self.pid = 4244
+
+    def fake_run_cli(argv):
+        captured["argv"] = list(argv)
+        return 0
+
+    monkeypatch.setattr(iwl, "run_cli", fake_run_cli)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "create_session",
+        lambda **kw: {"session_id": "sess-fresh-plan", "window_title": kw["window_title"], "provider": kw["provider"]},
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda session_id, **updates: {"session_id": session_id, **updates},
+    )
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
+    monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: None)
+
+    rc = run_wrapper_loop(
+        ["--provider", "codex", "--no-bootstrap"],
+        child_args=[],
+        command_name="codex",
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 9003},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+
+    assert rc == 0
+    argv = captured["argv"]
+    assert "--prompt" in argv
+    assert argv[argv.index("--prompt") + 1] == DEFAULT_NUDGE
+
+
+def test_run_wrapper_loop_resume_picker_does_not_seed_fresh_prompt(monkeypatch):
+    captured: dict = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            captured["cmd"] = list(cmd)
+            self.pid = 4245
+
+    def fake_run_cli(argv):
+        captured["argv"] = list(argv)
+        return 0
+
+    monkeypatch.setattr(iwl, "run_cli", fake_run_cli)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "create_session",
+        lambda **kw: {"session_id": "sess-resume-picker", "window_title": kw["window_title"], "provider": kw["provider"]},
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda session_id, **updates: {"session_id": session_id, **updates},
+    )
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
+    monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: None)
+
+    rc = run_wrapper_loop(
+        ["--provider", "codex", "--no-bootstrap"],
+        child_args=["resume"],
+        command_name="codex",
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "hwnd": 9004},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+
+    assert rc == 0
+    assert "--prompt" not in captured["argv"]
+
+
 def test_run_wrapper_loop_strips_spawn_only_flags_from_attach_args(monkeypatch):
     captured: dict = {}
     import ai_wrappers.idle_watch_loop as iwl
@@ -2362,6 +2613,7 @@ def test_run_wrapper_loop_default_uses_wt_new_tab_when_wt_available(monkeypatch)
     # Pretend wt.exe is on PATH at a known location.
     monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: r"C:\tools\wt.exe")
     monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
+    monkeypatch.setenv("WIZARD_PWSH_CONTROL_PIPE", "wizard-loop-parent-driver")
     monkeypatch.delenv("WIZARD_LOOP_WT_WINDOW", raising=False)
 
     rc = run_wrapper_loop(
@@ -2390,6 +2642,12 @@ def test_run_wrapper_loop_default_uses_wt_new_tab_when_wt_available(monkeypatch)
     assert spawn_modes, "spawn_mode must be persisted on the managed-terminal record"
     assert spawn_modes[0]["spawn_mode"] == "wt_new_tab"
     assert spawn_modes[0]["wt_window_id"] == "wizard-loops"
+    assert launched["env"]["WIZARD_PWSH_CONTROL"] == "1"
+    assert (
+        launched["env"]["WIZARD_PWSH_CONTROL_PIPE"]
+        == "wizard-loop-sess-tab"
+    )
+    assert spawn_modes[0]["loop_target_pwsh_pipe"] == "wizard-loop-sess-tab"
 
 
 def test_run_wrapper_loop_new_window_flag_falls_back_to_console(monkeypatch):
@@ -2513,6 +2771,13 @@ def test_build_wt_new_tab_command_contains_required_segments():
     assert "--title" in cmd and cmd[cmd.index("--title") + 1] == "Codex Loop 42"
     assert r"C:\Tools\pwsh.exe" in cmd
     assert "-EncodedCommand" in cmd
+
+
+def test_loop_control_pipe_name_sanitizes_session_id():
+    assert (
+        iwl._loop_control_pipe_name("codex/loop 1:tab")
+        == "wizard-loop-codex-loop-1-tab"
+    )
 
 
 # ── 2026-04-28 fixes: parser, wake channel, probe, retry, no-resume ────
@@ -2832,6 +3097,27 @@ def test_discover_target_pwsh_pid_matches_by_cwd(monkeypatch):
     assert pid == 3003  # newest matching
 
 
+def test_discover_target_pwsh_pid_prefers_sidecar_pipe_over_cwd(monkeypatch):
+    """Shared wt-tab windows can host several loops in the same cwd; the
+    managed-session pipe is the exact target identity."""
+    monkeypatch.setattr(iwl.managed_terminal, "load_session", lambda _s: {
+        "session_id": "sess-disc-pipe",
+        "loop_target_pwsh_pipe": "wizard-loop-sess-disc-pipe",
+        "cwd": r"C:\Repo",
+    })
+    sessions = [
+        {"pid": 1001, "pipe_name": "wizard-loop-other", "cwd": r"C:\Repo",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T05:00:00", "is_alive": True},
+        {"pid": 2002, "pipe_name": "wizard-loop-sess-disc-pipe", "cwd": r"C:\Repo",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T02:00:00", "is_alive": True},
+    ]
+    pid = iwl.discover_target_pwsh_pid(
+        session_id="sess-disc-pipe",
+        sessions_provider=lambda: sessions,
+    )
+    assert pid == 2002
+
+
 def test_build_wizard_pwsh_injector_returns_none_for_zero_pid():
     inject = iwl._build_wizard_pwsh_injector(0)
     assert inject is None
@@ -2850,7 +3136,7 @@ def test_build_wizard_pwsh_injector_writes_via_client_factory():
     )
     assert inject is not None
     assert inject("go on") is True
-    assert calls == [("go on\n", True)]
+    assert calls == [("go on", True)]
 
 
 def test_build_wizard_pwsh_injector_returns_false_on_write_failure():
@@ -3087,6 +3373,41 @@ def test_idle_loop_freshness_probe_suppresses_silent_nudge():
     assert injections == [], "freshness probe should suppress nudge"
 
 
+def test_idle_loop_visible_prompt_overrides_recent_freshness_probe():
+    """A visible prompt should still get nudged even if the pwsh control
+    pipe reports recent activity from controller-side reads/status calls."""
+    fc = FakeClock()
+    snapshots = ["Codex session ready\nType your message\n› "] * 50
+    state = {"i": 0}
+
+    def observer():
+        i = state["i"]
+        state["i"] = min(i + 1, len(snapshots) - 1)
+        return snapshots[i]
+
+    injections: list[str] = []
+
+    def fresh_probe(_buffer_hash):
+        return 5.0
+
+    loop = iwl.IdleWatchLoop(
+        observer=observer,
+        injector=injections.append,
+        nudge="go on",
+        period=10.0,
+        prompt_idle_timeout=10.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        provider="codex",
+        freshness_probe=fresh_probe,
+    )
+    loop.silence_start = -100.0
+    loop.baseline = snapshots[0]
+    event = loop.tick()
+    assert event == "prompt_idle_injected"
+    assert injections == ["go on"]
+
+
 def test_idle_loop_freshness_probe_allows_nudge_when_stale():
     """When the freshness probe reports activity older than `period`,
     the loop nudges as usual (no suppression)."""
@@ -3150,6 +3471,97 @@ def test_idle_loop_no_freshness_probe_keeps_legacy_behavior():
     event = loop.tick()
     assert event == "injected"
     assert "go on" in injections
+
+
+def test_cmdlet_spawn_enabled_default_on(monkeypatch):
+    """Cmdlet spawn defaults to on (env var unset → True)."""
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    monkeypatch.delenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", raising=False)
+    assert iwl._cmdlet_spawn_enabled() is True
+
+
+def test_cmdlet_spawn_disabled_via_env(monkeypatch):
+    """Setting WIZARD_USE_MANAGED_TERMINAL_CMDLET=0 forces legacy path."""
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    for value in ("0", "false", "False", "no", "off"):
+        monkeypatch.setenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", value)
+        assert iwl._cmdlet_spawn_enabled() is False, f"value {value!r} should disable cmdlet"
+
+
+def test_cmdlet_spawn_off_on_non_windows(monkeypatch):
+    monkeypatch.setattr(iwl.os, "name", "posix", raising=False)
+    monkeypatch.delenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", raising=False)
+    assert iwl._cmdlet_spawn_enabled() is False
+
+
+def test_launch_pwsh_uses_cmdlet_when_default(monkeypatch):
+    """When no popen_factory is supplied and cmdlet spawn is enabled,
+    `_launch_pwsh_for_loop` shells out via `_spawn_via_cmdlet` and
+    skips the legacy in-process spawn."""
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    monkeypatch.delenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", raising=False)
+
+    captured: dict = {}
+    def fake_create_session(**kw):
+        return {"session_id": "sess-cmdlet-1", "window_title": kw["window_title"], "provider": kw["provider"]}
+    def fake_update_session(session_id, **updates):
+        captured.setdefault("updates", []).append((session_id, dict(updates)))
+        return {"session_id": session_id, **updates}
+    def fake_cmdlet(**kw):
+        captured["cmdlet_args"] = dict(kw)
+        return {"Pid": 7777, "Channel": "wt_new_tab", "WtWindow": "wizard-loops",
+                "Title": kw["title"], "SessionId": kw["session_id"]}
+
+    monkeypatch.setattr(iwl.managed_terminal, "create_session", fake_create_session)
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", fake_update_session)
+    monkeypatch.setattr(iwl, "_spawn_via_cmdlet", fake_cmdlet)
+
+    result = iwl._launch_pwsh_for_loop(
+        ["resume"],
+        provider="claude",
+        command_name="claude",
+    )
+
+    assert captured["cmdlet_args"]["provider"] == "claude"
+    assert captured["cmdlet_args"]["session_id"] == "sess-cmdlet-1"
+    last_update = captured["updates"][-1]
+    assert last_update[0] == "sess-cmdlet-1"
+    assert last_update[1]["process_pid"] == 7777
+    assert last_update[1]["spawn_mode"] == "wt_new_tab"
+    assert last_update[1]["spawn_via"] == "start_wizard_managed_terminal"
+    assert result["spawn_mode"] == "wt_new_tab"
+
+
+def test_launch_pwsh_falls_back_when_cmdlet_returns_none(monkeypatch):
+    """When the cmdlet returns None, the legacy in-process path runs."""
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    monkeypatch.delenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", raising=False)
+    monkeypatch.setattr(iwl, "_spawn_via_cmdlet", lambda **_kw: None)
+    monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: r"C:\fake\wt.exe")
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\fake\pwsh.exe")
+
+    captured: dict = {}
+    def fake_create_session(**kw):
+        return {"session_id": "sess-fallback-1", "window_title": kw["window_title"], "provider": kw["provider"]}
+    def fake_update_session(session_id, **updates):
+        captured.setdefault("updates", []).append((session_id, dict(updates)))
+        return {"session_id": session_id, **updates}
+    monkeypatch.setattr(iwl.managed_terminal, "create_session", fake_create_session)
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", fake_update_session)
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            captured["cmd"] = list(cmd)
+            self.pid = 4242
+
+    iwl._launch_pwsh_for_loop(
+        ["resume"],
+        provider="claude",
+        command_name="claude",
+        popen_factory=FakePopen,
+    )
+
+    assert "cmd" in captured, "legacy spawn must run when cmdlet returns None"
 
 
 def test_build_wizard_pwsh_observer_returns_none_for_zero_pid():

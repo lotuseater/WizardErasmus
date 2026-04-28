@@ -183,6 +183,14 @@ _PLAN_YES = re.compile(
     r"1\.\s*yes[^\n]*(?:implement|plan|switch\s+to\s+default)",
     re.IGNORECASE,
 )
+_PLAN_ACCEPT_OPTION = re.compile(
+    r"\byes\b[^\n]*(?:implement\s+this\s+plan|switch\s+to\s+default)",
+    re.IGNORECASE,
+)
+_PLAN_DECLINE_OPTION = re.compile(
+    r"\bno\b[^\n]*(?:stay\s+in\s+plan\s+mode|continue\s+planning)",
+    re.IGNORECASE,
+)
 _NUMBERED_OPTION = re.compile(
     r"(?:^|\n)[^\n]{0,6}?(\d+)\.\s+\S",
     re.MULTILINE,
@@ -212,9 +220,15 @@ _PERMISSION_PROMPT_MARKER = re.compile(
     re.IGNORECASE,
 )
 _FULL_OPTION = re.compile(r"\bfull\b", re.IGNORECASE)
-_ALWAYS_ALLOW_LABEL = re.compile(r"\balways\s+allow\b", re.IGNORECASE)
+_ALWAYS_ALLOW_LABEL = re.compile(
+    r"(?:\balways\s+allow\b|\bbypass\s+permissions\b)",
+    re.IGNORECASE,
+)
 _DONT_ASK_AGAIN_LABEL = re.compile(r"\b(?:yes[^\n]*don't\s+ask\s+again|don't\s+ask\s+again)\b", re.IGNORECASE)
-_ALLOW_SESSION_LABEL = re.compile(r"\ballow\s+for\s+this\s+session\b", re.IGNORECASE)
+_ALLOW_SESSION_LABEL = re.compile(
+    r"\b(?:allow\s+for\s+this\s+session|allow\s+all\s+edits\s+during\s+this\s+session)\b",
+    re.IGNORECASE,
+)
 _POSITIVE_ALLOW_LABEL = re.compile(r"\b(?:allow(?:\s+once)?|yes|proceed)\b", re.IGNORECASE)
 # Trust-prompt marker. Originally only matched Codex phrasing
 # ("trust the contents of this project|folder|directory"). Broadened on 2026-04-27 to
@@ -252,7 +266,7 @@ _CODEX_READY_MARKER = re.compile(
 def _parse_numbered_options(snapshot: str) -> list[tuple[int, str]]:
     options: list[tuple[int, str]] = []
     for raw_line in snapshot.splitlines():
-        match = re.match(r"^\s*[>›]?\s*(\d+)\.\s+(.+?)\s*$", raw_line)
+        match = re.match(r"^\s*(?:[?›>❯]\s*){0,3}(\d+)\.\s+(.+?)\s*$", raw_line)
         if match:
             options.append((int(match.group(1)), match.group(2).strip()))
     return options
@@ -423,7 +437,7 @@ def menu_snapshot_signature(snapshot: str, decision: MenuDecision) -> str:
 
 def _highlighted_option_number(snapshot: str) -> Optional[int]:
     for raw_line in snapshot.splitlines():
-        match = re.match(r"^\s*[>›]\s*(\d+)\.\s+\S", raw_line)
+        match = re.match(r"^\s*(?:[?›>❯]\s*)+(\d+)\.\s+\S", raw_line)
         if match:
             return int(match.group(1))
     return None
@@ -442,6 +456,34 @@ def active_prompt_text(snapshot: str) -> str:
         if re.match(r"^\s*[›>]\s*$", line):
             return ""
     return ""
+
+
+_CODEX_WELCOME_SUGGESTION = re.compile(
+    r"^(?:run\s+/review\s+on\s+my\s+current\s+changes|"
+    r"improve\s+documentation\s+in\s+@filename|"
+    r"find\s+and\s+fix\s+a\s+bug\s+in\s+@filename)$",
+    re.IGNORECASE,
+)
+
+
+def effective_active_prompt_text(snapshot: str) -> str:
+    """Return queued prompt text, excluding Codex welcome suggestions.
+
+    New Codex builds render rotating examples after the prompt marker (for
+    example "Run /review on my current changes"). They look like typed input
+    to simple text extraction, but they are placeholders; clearing them can
+    stall background key delivery and prevent the loop's first "go on".
+    """
+    value = active_prompt_text(snapshot)
+    if not value:
+        return ""
+    if (
+        _CODEX_WELCOME_SUGGESTION.match(value)
+        and re.search(r"OpenAI\s+Codex|>\_\s+OpenAI\s+Codex", snapshot, re.IGNORECASE)
+        and re.search(r"\bTip:\s+GPT|Learn\s+more:\s+https://openai", snapshot, re.IGNORECASE)
+    ):
+        return ""
+    return value
 
 
 def _is_loop_owned_prompt_text(value: str, nudge: str) -> bool:
@@ -818,6 +860,13 @@ def discover_target_pwsh_pid(
             recorded = int(sidecar.get("loop_target_pwsh_pid") or 0)
             if recorded:
                 return recorded
+            recorded_pipe = str(sidecar.get("loop_target_pwsh_pipe") or "").strip()
+            if recorded_pipe:
+                for info in sessions_provider():
+                    if not info.get("is_alive"):
+                        continue
+                    if str(info.get("pipe_name") or "") == recorded_pipe:
+                        return int(info.get("pid") or 0)
             if not cwd:
                 cwd = str(sidecar.get("cwd") or "")
     if not cwd:
@@ -1017,11 +1066,10 @@ def _build_wizard_pwsh_injector(
         if not text:
             return True
         try:
-            # Append newline + submit so the agent receives it as a full
-            # line. claude.exe and codex both consume console-line input
-            # via WriteConsoleInput, which doesn't need focus.
-            payload = text if text.endswith("\n") else text + "\n"
-            resp = client.write(payload, submit=True)
+            # Let the wizard-pwsh control verb synthesize submission. Passing
+            # text that already ends in a newline can leave normal Codex TUI
+            # prompts queued instead of submitted in recent builds.
+            resp = client.write(text.rstrip("\r\n"), submit=True)
             ok = isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
             return bool(ok)
         except Exception:
@@ -1042,6 +1090,28 @@ def _menu_navigation_keys(snapshot: str, decision: MenuDecision) -> list[str]:
     if diff < 0:
         return ["{UP}"] * (-diff)
     return []
+
+
+def _plan_menu_target_number(snapshot: str, *, accept: bool) -> int:
+    """Return the option number for accepting or revising a plan menu.
+
+    Codex has used both a 2-option plan prompt and a 3-option prompt where
+    "No, stay in Plan mode" moved to option 3. Select by option text so the
+    first-pass improvement request does not accidentally choose "clear
+    context and implement".
+    """
+    options = _parse_numbered_options(snapshot)
+    if accept:
+        for number, text in options:
+            if _PLAN_ACCEPT_OPTION.search(text):
+                return number
+        return 1
+    for number, text in options:
+        if _PLAN_DECLINE_OPTION.search(text):
+            return number
+    if options:
+        return options[-1][0]
+    return 2
 
 
 @dataclass
@@ -1207,11 +1277,33 @@ class IdleWatchLoop:
             + (f" -> {decision.answer_label}" if decision.answer_label else "")
         )
         if decision.kind == "plan":
-            down_presses = 0            # "Yes" is already highlighted
-            override = None
-            self.plan_menu_answer_count = 0
-            self._declined_plan_snapshot = None
-            navigation = ["{DOWN}"] * down_presses
+            current_signature = menu_snapshot_signature(current_snapshot, decision)
+            decline_first_pass = (
+                self.plan_menu_answer_count == 0
+                or current_signature == self._declined_plan_snapshot
+            )
+            if decline_first_pass:
+                target_number = _plan_menu_target_number(current_snapshot, accept=False)
+                override = PLAN_FIRST_PASS_OVERRIDE
+                self.plan_menu_answer_count = 1
+                # Remember what we declined so a different revised plan can
+                # be accepted immediately, while a redelivery of the same
+                # snapshot triggers another improvement request after timeout.
+                self._declined_plan_snapshot = current_signature
+            else:
+                target_number = _plan_menu_target_number(current_snapshot, accept=True)
+                override = None
+                self.plan_menu_answer_count = 0
+                self._declined_plan_snapshot = None
+            navigation = _menu_navigation_keys(
+                current_snapshot,
+                MenuDecision(
+                    kind="plan",
+                    down_presses=max(0, target_number - 1),
+                    answer_label="accept" if override is None else "revise",
+                    target_number=target_number,
+                ),
+            )
         else:
             override = decision.override_text
             navigation = _menu_navigation_keys(current_snapshot, decision)
@@ -1248,7 +1340,7 @@ class IdleWatchLoop:
             return
         if self.menu_type_gap:
             self.sleep_fn(self.menu_type_gap)
-        prompt_text = active_prompt_text(latest_snapshot)
+        prompt_text = effective_active_prompt_text(latest_snapshot)
         if prompt_text and not _is_loop_owned_prompt_text(prompt_text, self.nudge) and self.prompt_clear_keys:
             self._status("Clear stale prompt text")
             self._send_keys(self.prompt_clear_keys)
@@ -1370,14 +1462,14 @@ class IdleWatchLoop:
 
     def _looks_like_idle_prompt(self, snapshot: str) -> bool:
         text = current_prompt_region(snapshot)
-        if not re.search(r"(?:^|\n)\s*›\s+\S", text):
+        if not re.search(r"(?:^|\n)\s*›(?:\s+\S|\s*$)", text):
             return False
         if re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", text, re.IGNORECASE):
             return False
         return True
 
     def _inject_nudge(self) -> None:
-        prompt_text = active_prompt_text(self.observer())
+        prompt_text = effective_active_prompt_text(self.observer())
         if prompt_text and _is_loop_owned_prompt_text(prompt_text, self.nudge):
             self._status(f"Type {self.nudge!r} by submitting queued prompt")
             self._send_keys("{ENTER}")
@@ -1615,6 +1707,12 @@ class IdleWatchLoop:
         wired or when pwsh says the runspace has been idle longer.
         """
         if self.freshness_probe is None:
+            return False
+        if self._looks_like_idle_prompt(current_snapshot):
+            # A visible idle agent prompt is stronger evidence than the
+            # wizard-pwsh control pipe's lastRequestAt timestamp. Control
+            # reads/status probes can be recent while the agent itself is
+            # stale and waiting for input.
             return False
         # Hash a stable suffix of the snapshot — last 4KB is enough to
         # detect output growth without sensitivity to scrollback drift.
@@ -2075,6 +2173,15 @@ def _build_pwsh_launch_script(
     return "; ".join(bootstrap)
 
 
+def _loop_control_pipe_name(session_id: str) -> str:
+    """Deterministic wizard-pwsh pipe name for a managed loop session."""
+    safe = "".join(
+        ch if ch.isalnum() or ch in {"-", "_"} else "-"
+        for ch in str(session_id or "").strip()
+    ).strip("-")
+    return f"wizard-loop-{safe or 'session'}"
+
+
 def _powershell_encoded_command(script: str) -> str:
     return base64.b64encode(script.encode("utf-16le")).decode("ascii")
 
@@ -2202,6 +2309,86 @@ def _permissions_bootstrap_detector(snapshot: str) -> Optional[MenuDecision]:
     return None
 
 
+def _cmdlet_spawn_enabled() -> bool:
+    """Default-on gate for `Start-WizardManagedTerminal` shell-out.
+
+    Returns True unless `WIZARD_USE_MANAGED_TERMINAL_CMDLET=0` is set
+    explicitly. On any cmdlet failure the caller silently falls back
+    to the legacy in-process spawn path so loops keep working even on
+    hosts that haven't pulled the new wizard PowerShell module.
+    """
+    if os.name != "nt":
+        return False  # cmdlet ships only on Windows
+    raw = (os.environ.get("WIZARD_USE_MANAGED_TERMINAL_CMDLET") or "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def _spawn_via_cmdlet(
+    *,
+    provider: str,
+    child_args: Sequence[str],
+    session_id: str,
+    title: str,
+    cwd: str,
+    wt_window: str,
+    new_window: bool,
+    extra_env: dict[str, str],
+) -> Optional[dict[str, object]]:
+    """Shell out to `Start-WizardManagedTerminal` for the spawn.
+
+    Returns the parsed cmdlet result on success, None on any failure
+    (cmdlet missing, pwsh not on PATH, JSON parse error, non-zero
+    exit). Caller falls through to the legacy spawn path on None.
+    """
+    pwsh_exe = _default_wizard_pwsh_exe()
+    if not pwsh_exe:
+        return None
+    quoted_args = ", ".join(_powershell_single_quote(arg) for arg in child_args)
+    args_expr = f"@({quoted_args})" if quoted_args else "@()"
+    parts = [
+        "Start-WizardManagedTerminal",
+        f"-Provider {_powershell_single_quote(provider)}",
+        f"-ChildArgs {args_expr}",
+        f"-SessionId {_powershell_single_quote(session_id)}",
+        f"-Title {_powershell_single_quote(title)}",
+        f"-Cwd {_powershell_single_quote(cwd)}",
+    ]
+    if new_window:
+        parts.append("-NewWindow")
+    else:
+        parts.append(f"-WtWindow {_powershell_single_quote(wt_window)}")
+    if extra_env:
+        env_pairs = "; ".join(
+            f"{_powershell_single_quote(k)} = {_powershell_single_quote(v)}"
+            for k, v in extra_env.items()
+        )
+        parts.append(f"-Env @{{{env_pairs}}}")
+    invoke = " ".join(parts) + " | ConvertTo-Json -Compress -Depth 6"
+    try:
+        completed = subprocess.run(
+            [pwsh_exe, "-NoLogo", "-NoProfile", "-Command", invoke],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return None
+    if completed.returncode != 0:
+        return None
+    raw = (completed.stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
 def _launch_pwsh_for_loop(
     child_args: Sequence[str],
     *,
@@ -2236,6 +2423,42 @@ def _launch_pwsh_for_loop(
         capabilities=["read_text", "write_input", "send_keys", f"semantic_{provider}"],
         semantic_adapter=provider,
     )
+    # Default path 2026-04-29: shell out to `Start-WizardManagedTerminal`
+    # in the wizard PowerShell module. Replaces the in-process base64-
+    # encoded spawn dance with one cmdlet call. Kill-switch:
+    # `WIZARD_USE_MANAGED_TERMINAL_CMDLET=0`. On any cmdlet failure
+    # (cmdlet missing, JSON parse error, non-zero exit, etc.) we fall
+    # through to the legacy spawn path so loops keep working on hosts
+    # that haven't pulled the new wizard PowerShell module yet.
+    if popen_factory is None and _cmdlet_spawn_enabled():
+        cmdlet_result = _spawn_via_cmdlet(
+            provider=provider,
+            child_args=list(child_args),
+            session_id=str(session["session_id"]),
+            title=launch_title,
+            cwd=os.getcwd(),
+            wt_window=wt_window,
+            new_window=new_window,
+            extra_env=dict(env) if env else {},
+        )
+        if cmdlet_result is not None:
+            cmdlet_pid = int(cmdlet_result.get("Pid") or cmdlet_result.get("pid") or 0)
+            cmdlet_channel = str(cmdlet_result.get("Channel") or cmdlet_result.get("channel") or "")
+            cmdlet_window = str(cmdlet_result.get("WtWindow") or cmdlet_result.get("wtWindow") or "")
+            updated = managed_terminal.update_session(
+                str(session["session_id"]),
+                process_pid=cmdlet_pid,
+                state="launch_requested",
+                spawn_mode=cmdlet_channel or "wt_new_tab",
+                wt_window_id=cmdlet_window,
+                spawn_via="start_wizard_managed_terminal",
+            )
+            if isinstance(updated, dict):
+                merged = dict(session)
+                merged.update(updated)
+                return merged
+            return session
+
     launch_script = _build_pwsh_launch_script(
         command_name,
         child_args,
@@ -2249,6 +2472,11 @@ def _launch_pwsh_for_loop(
         launch_env.update(env)
     if os.name == "nt":
         launch_env.setdefault("WIZARD_PWSH_CONTROL", "1")
+        # A loop driver may itself run inside a wizard-controlled pwsh and
+        # inherit that shell's pipe. The spawned target must get a fresh pipe
+        # tied to its managed session, otherwise observer/delivery calls read
+        # and write the parent loop instead of the new Codex/Claude window.
+        launch_env["WIZARD_PWSH_CONTROL_PIPE"] = _loop_control_pipe_name(str(session["session_id"]))
     popen_kwargs = {"env": launch_env}
     pwsh_exe = _default_wizard_pwsh_exe()
     wt_exe = (wt_exe_resolver or resolve_wt_exe)() if not new_window else None
@@ -2288,6 +2516,7 @@ def _launch_pwsh_for_loop(
         state="launch_requested",
         spawn_mode=spawn_mode,
         wt_window_id=spawned_wt_window,
+        loop_target_pwsh_pipe=launch_env.get("WIZARD_PWSH_CONTROL_PIPE", ""),
     )
     if isinstance(updated, dict):
         merged = dict(session)
@@ -2514,6 +2743,7 @@ def run_wrapper_loop(
         arg for arg in loop_args
         if arg != "--allow-focus-fallback"
     ]
+    wrapper_child_args = list(child_args)
     normalized_child_args = list(child_args)
     if loop_wants_direct_cli(normalized_loop_args):
         if normalized_child_args:
@@ -2604,6 +2834,12 @@ def run_wrapper_loop(
     # the pwsh tab was created, not how the attached loop behaves.
     attach_loop_args = [arg for arg in normalized_loop_args if arg != "--new-window"]
     attach_loop_args = _strip_loop_option(attach_loop_args, "--wt-window")
+    fresh_new_session = not wrapper_child_args
+    if fresh_new_session and _loop_option_value(attach_loop_args, "--prompt") is None:
+        attach_loop_args.extend([
+            "--prompt",
+            _loop_option_value(attach_loop_args, "--text") or DEFAULT_NUDGE,
+        ])
     attach_args = [
         *attach_loop_args,
         "--initial-nudge",
@@ -2915,7 +3151,7 @@ def maybe_send_initial_nudge(
     seed_text = (initial_prompt or "").strip()
     type_text = seed_text or nudge
     use_provider_plan_mode = bool(seed_text) and initial_prompt_in_plan_mode
-    prompt_text = active_prompt_text(snapshot)
+    prompt_text = effective_active_prompt_text(snapshot)
     if (
         not seed_text
         and prompt_text
