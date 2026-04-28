@@ -6,6 +6,9 @@
 
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #include <process.h>
@@ -234,12 +237,26 @@ TEST_F(GovernorTest, AllowsHtnListMethodsWithoutApproval) {
 }
 
 TEST_F(GovernorTest, AllowsGovernedCodexProxyToolsWithoutApproval) {
-    ToolCall call{
-        .tool_name = "cognitive_pulse",
-        .raw_json = R"({"user_input":"fix the build error","action_type":"debug"})"
+    const std::vector<std::pair<std::string, std::string>> calls = {
+        {"cognitive_pulse", R"({"user_input":"fix the build error","action_type":"debug"})"},
+        {"prepare_context", R"({"task_description":"fix the build error"})"},
+        {"error_diagnosis", R"({"error_text":"build failed"})"},
+        {"tool_usage_stats", R"({})"},
+        {"project_detect", R"({"project_root":"C:/Users/Test/Projects"})"},
+        {"codex_history_report", R"({"history_path":"C:/Users/Test/.codex/history.jsonl"})"},
+        {"memory_hygiene_report", R"({})"},
+        {"cache_hotspots", R"({"since_days":7})"},
+        {"cache_stats", R"({})"},
+        {"codex_preflight", R"({"prompt":"study this repo"})"},
+        {"first_moves_predict", R"({"project_root":"C:/Users/Test/Projects","prompt":"study this repo"})"},
+        {"first_moves_stats", R"({"project_root":"C:/Users/Test/Projects"})"},
     };
-    auto result = governor_->check(call);
-    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
+
+    for (const auto& [tool_name, raw_json] : calls) {
+        ToolCall call{.tool_name = tool_name, .raw_json = raw_json};
+        auto result = governor_->check(call);
+        EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged) << tool_name;
+    }
 }
 
 TEST_F(GovernorTest, AuditLogWritten) {

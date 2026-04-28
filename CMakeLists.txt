@@ -156,6 +156,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             src/team_app/console_shell.cpp
             src/team_app/console_shell_internal.cpp
             src/team_app/console_shell_snapshots.cpp
+            src/team_app/console_shell_failure_recovery.cpp
             src/team_app/validation_helpers.cpp
             tests/unit/team_app_automation_controller_test.cpp
             tests/unit/console_shell_test.cpp
