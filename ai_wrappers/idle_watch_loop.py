@@ -2583,6 +2583,37 @@ def _loop_uses_wt_tabs(loop_args: Sequence[str]) -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def _console_window_class_name() -> str:
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if not hwnd:
+            return ""
+        buf = ctypes.create_unicode_buffer(256)
+        ctypes.windll.user32.GetClassNameW(hwnd, buf, len(buf))
+        return str(buf.value or "")
+    except Exception:
+        return ""
+
+
+def _running_inside_windows_terminal_tab() -> bool:
+    """Return True only for a real Windows Terminal-hosted console tab.
+
+    A standalone PowerShell launched from Windows Terminal can inherit
+    WT_SESSION, but `wt -w 0` from that process targets the parent/current WT
+    window, not the standalone console. Windows Terminal-hosted shells expose a
+    PseudoConsoleWindow; conhost/new-console shells do not.
+    """
+    if os.name != "nt":
+        return False
+    if not os.environ.get("WT_SESSION"):
+        return False
+    return _console_window_class_name() == "PseudoConsoleWindow"
+
+
 def _loop_uses_current_wt_window(loop_args: Sequence[str]) -> bool:
     """Return whether launch should target the controller's WT window."""
     if os.name != "nt":
@@ -2596,7 +2627,7 @@ def _loop_uses_current_wt_window(loop_args: Sequence[str]) -> bool:
         return False
     if raw in {"1", "true", "yes", "on"}:
         return True
-    return _loop_has_flag(loop_args, "--same-window")
+    return _running_inside_windows_terminal_tab() or _loop_has_flag(loop_args, "--same-window")
 
 
 def _build_wt_new_tab_command(
@@ -2627,6 +2658,89 @@ def _build_wt_new_tab_command(
         title,
         *inner,
     ]
+
+
+def _build_loop_controller_rehost_command(
+    *,
+    command_name: str,
+    child_args: Sequence[str],
+    loop_args: Sequence[str],
+    cwd: str,
+    wt_window: str,
+    wt_exe: str,
+    pwsh_exe: str,
+    title: str,
+) -> list[str]:
+    argv = [str(command_name), *[str(arg) for arg in child_args], "loop", *[str(arg) for arg in loop_args]]
+    quoted_args = ", ".join(_powershell_single_quote(arg) for arg in argv[1:])
+    invoke = f"& {_powershell_single_quote(argv[0])}"
+    if quoted_args:
+        invoke += f" @({quoted_args})"
+    script = "; ".join([
+        f"Set-Location -LiteralPath {_powershell_single_quote(cwd or os.getcwd())}",
+        invoke,
+    ])
+    return [
+        wt_exe,
+        "-w",
+        wt_window,
+        "new-tab",
+        "-d",
+        cwd or os.getcwd(),
+        "--title",
+        title,
+        pwsh_exe,
+        "-NoLogo",
+        "-NoExit",
+        "-Command",
+        script,
+    ]
+
+
+def _should_rehost_loop_controller(loop_args: Sequence[str]) -> bool:
+    if os.name != "nt":
+        return False
+    if os.environ.get("WIZARD_LOOP_REHOSTED") == "1":
+        return False
+    if _loop_has_flag(loop_args, "--new-window"):
+        return False
+    return not _running_inside_windows_terminal_tab()
+
+
+def _rehost_loop_controller_in_wt(
+    *,
+    command_name: str,
+    child_args: Sequence[str],
+    loop_args: Sequence[str],
+    env: Optional[dict[str, str]],
+    wt_window: str,
+    wt_exe: str,
+    popen_factory: Optional[Callable[..., subprocess.Popen]] = None,
+) -> bool:
+    launch_env = dict(os.environ)
+    if env:
+        launch_env.update(env)
+    launch_env["WIZARD_LOOP_REHOSTED"] = "1"
+    launch_env["WIZARD_LOOP_USE_CURRENT_WT"] = "1"
+    launch_env.setdefault("WIZARD_PWSH_CONTROL", "1")
+    launch_env.pop("WIZARD_PWSH_CONTROL_PIPE", None)
+    command = _build_loop_controller_rehost_command(
+        command_name=command_name,
+        child_args=child_args,
+        loop_args=loop_args,
+        cwd=os.getcwd(),
+        wt_window=wt_window,
+        wt_exe=wt_exe,
+        pwsh_exe=_default_wizard_pwsh_exe(),
+        title=f"{_loop_title_prefix(_provider_from_loop_args(loop_args, command_name))} Controller",
+    )
+    try:
+        launcher = popen_factory or subprocess.Popen
+        launcher(command, env=launch_env)
+        return True
+    except Exception as exc:
+        emit_loop_status(f"Unable to rehost loop controller in Windows Terminal: {exc!r}")
+        return False
 
 
 def _loop_title_prefix(provider: str = "codex") -> str:
@@ -3268,6 +3382,27 @@ def run_wrapper_loop(
         return run_cli(_loop_args_with_default_attach_mode(normalized_loop_args))
 
     provider = _provider_from_loop_args(normalized_loop_args, command_name)
+    wt_window = _resolve_wt_window_name(normalized_loop_args)
+    wt_exe = resolve_wt_exe()
+    if (
+        popen_factory is None
+        and wt_exe is not None
+        and _should_rehost_loop_controller(normalized_loop_args)
+    ):
+        emit_loop_status(
+            f"Rehosting loop controller in Windows Terminal window {wt_window!r}; "
+            "controlled session will open as a sibling tab."
+        )
+        if _rehost_loop_controller_in_wt(
+            command_name=command_name,
+            child_args=wrapper_child_args,
+            loop_args=normalized_loop_args,
+            env=env,
+            wt_window=wt_window,
+            wt_exe=wt_exe,
+        ):
+            return 0
+
     if provider == "codex":
         ensure_project_trust(os.getcwd())
     normalized_child_args = _child_args_with_loop_defaults(normalized_child_args, provider=provider)
@@ -3283,7 +3418,6 @@ def run_wrapper_loop(
         or _loop_uses_wt_tabs(normalized_loop_args)
     )
     new_window = _loop_has_flag(normalized_loop_args, "--new-window") or not use_wt_tabs
-    wt_window = _resolve_wt_window_name(normalized_loop_args)
     pre_spawn_terminal_hwnds = set(_visible_windows_terminal_hwnds()) if os.name == "nt" else set()
     controller_hwnd = _foreground_windows_terminal_hwnd() if current_wt_window else None
     if not new_window and resolve_wt_exe() is not None:

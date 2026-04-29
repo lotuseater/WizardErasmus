@@ -2395,10 +2395,16 @@ def test_run_cli_no_plan_mode_prompt_disables_plan_entry(no_real_sleep, monkeypa
     assert captured["initial_in_plan"] is False
 
 
-def test_loop_uses_current_wt_window_requires_explicit_request(monkeypatch):
+def test_loop_uses_current_wt_window_only_for_real_wt_tab(monkeypatch):
     monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
     monkeypatch.delenv("WIZARD_LOOP_USE_CURRENT_WT", raising=False)
     monkeypatch.setenv("WT_SESSION", "controller-tab")
+    monkeypatch.setattr(iwl, "_console_window_class_name", lambda: "PseudoConsoleWindow")
+    assert iwl._loop_uses_current_wt_window([]) is True
+    assert iwl._loop_uses_current_wt_window(["--new-window"]) is False
+    assert iwl._loop_uses_current_wt_window(["--wt-window", "wizard-loops"]) is False
+
+    monkeypatch.setattr(iwl, "_console_window_class_name", lambda: "ConsoleWindowClass")
     assert iwl._loop_uses_current_wt_window([]) is False
     assert iwl._loop_uses_current_wt_window(["--new-window"]) is False
     assert iwl._loop_uses_current_wt_window(["--wt-window", "wizard-loops"]) is False
@@ -2753,6 +2759,43 @@ def test_run_wrapper_loop_default_uses_new_console_even_when_wt_available(monkey
     assert spawn_modes[0]["loop_target_pwsh_pipe"] == "wizard-loop-sess-tab"
 
 
+def test_run_wrapper_loop_rehosts_controller_before_launching_target(monkeypatch):
+    captured: dict = {}
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, **_kwargs):
+            captured["cmd"] = list(cmd)
+            captured["env"] = dict(env or {})
+            self.pid = 7788
+
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    monkeypatch.delenv("WIZARD_LOOP_REHOSTED", raising=False)
+    monkeypatch.delenv("WT_SESSION", raising=False)
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
+    monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: r"C:\tools\wt.exe")
+    monkeypatch.setattr(iwl.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: (_ for _ in ()).throw(AssertionError("rehost parent should not launch target")))
+    monkeypatch.setattr(iwl, "run_cli", lambda _argv: (_ for _ in ()).throw(AssertionError("rehost parent should not attach")))
+
+    rc = run_wrapper_loop(
+        ["--period", "20", "--prompt-idle-timeout", "5"],
+        child_args=["resume"],
+        command_name="codex",
+    )
+
+    assert rc == 0
+    assert captured["cmd"][:4] == [r"C:\tools\wt.exe", "-w", "wizard-loops", "new-tab"]
+    assert captured["cmd"][captured["cmd"].index("--title") + 1] == "Codex Loop Controller"
+    assert captured["cmd"][-2:] == [
+        "-Command",
+        "Set-Location -LiteralPath '" + str(Path.cwd()).replace("'", "''") + "'; & 'codex' @('resume', 'loop', '--period', '20', '--prompt-idle-timeout', '5')",
+    ]
+    assert captured["env"]["WIZARD_LOOP_REHOSTED"] == "1"
+    assert captured["env"]["WIZARD_LOOP_USE_CURRENT_WT"] == "1"
+    assert "WIZARD_PWSH_CONTROL_PIPE" not in captured["env"]
+
+
 def test_run_wrapper_loop_uses_current_wt_window_when_requested(monkeypatch):
     launched: dict = {}
     session_updates: list = []
@@ -2771,6 +2814,7 @@ def test_run_wrapper_loop_uses_current_wt_window_when_requested(monkeypatch):
 
     monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
     monkeypatch.setenv("WT_SESSION", "controller-tab")
+    monkeypatch.setattr(iwl, "_console_window_class_name", lambda: "PseudoConsoleWindow")
     monkeypatch.delenv("WIZARD_LOOP_USE_CURRENT_WT", raising=False)
     monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
     monkeypatch.setenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", "0")
