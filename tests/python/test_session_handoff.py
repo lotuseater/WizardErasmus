@@ -8,6 +8,14 @@ import pytest
 from scripts import session_handoff
 
 
+@pytest.fixture(autouse=True)
+def isolated_session_roots(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / ".claude"))
+    monkeypatch.setenv("WIZARD_PWSH_SESSION_ROOT", str(tmp_path / "pwsh-sessions-empty"))
+    monkeypatch.delenv("WIZARD_MANAGED_TERMINAL_HOME", raising=False)
+
+
 def _write_codex_session(root: Path, *, session_id: str, cwd: str, user: str, assistant: str = "") -> Path:
     path = root / "sessions" / "2026" / "04" / "26" / f"rollout-2026-04-26T12-00-00-{session_id}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -456,6 +464,67 @@ def test_guarded_close_tab_errors_when_required_text_remains(monkeypatch):
     assert result["required_text_still_visible"] == ["Wizard transcript"]
     assert "do not fall back" in result["msg"]
     assert any("send_keys" in call for call in calls)
+
+
+def test_guarded_close_tab_uses_ctrl_d_for_exited_terminal_hint(monkeypatch):
+    calls: list[tuple[str, ...]] = []
+    closed = {"value": False}
+    exited_text = "old Wizard transcript [process exited with code 1] You can now close this terminal with Ctrl+D"
+    monkeypatch.setattr(session_handoff, "_managed_by_hwnd", lambda: {})
+    monkeypatch.setattr(session_handoff.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(session_handoff, "_window_text", lambda hwnd: "" if closed["value"] else exited_text)
+    monkeypatch.setattr(session_handoff, "_window_exists", lambda hwnd: not closed["value"])
+
+    def fake_run(args, *, timeout=10.0):
+        calls.append(tuple(args))
+        if args[-1] == "^d":
+            closed["value"] = True
+        return {"status": "ok"}
+
+    monkeypatch.setattr(session_handoff, "_run_json_command", fake_run)
+
+    result = session_handoff.guarded_close_tab(
+        hwnd=123,
+        require_text=["Wizard transcript"],
+        confirm=True,
+    )
+
+    assert result["status"] == "ok"
+    assert result["required_text_still_visible"] == []
+    assert result["exists_after"] is False
+    assert [call[-1] for call in calls if "send_keys" in call] == ["^+w", "^d"]
+
+
+def test_guarded_close_tab_uses_selected_tab_close_after_exited_shortcuts(monkeypatch):
+    calls: list[tuple[str, ...]] = []
+    closed = {"value": False}
+    exited_text = "old Wizard transcript [process exited with code 1] You can now close this terminal with Ctrl+D"
+    monkeypatch.setattr(session_handoff, "_managed_by_hwnd", lambda: {})
+    monkeypatch.setattr(session_handoff.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(session_handoff, "_window_text", lambda hwnd: "" if closed["value"] else exited_text)
+    monkeypatch.setattr(session_handoff, "_window_exists", lambda hwnd: not closed["value"])
+
+    def fake_run(args, *, timeout=10.0):
+        calls.append(tuple(args))
+        return {"status": "ok"}
+
+    def fake_uia_close(hwnd):
+        closed["value"] = True
+        return {"status": "ok", "method": "uia_selected_tab_close"}
+
+    monkeypatch.setattr(session_handoff, "_run_json_command", fake_run)
+    monkeypatch.setattr(session_handoff, "_click_selected_terminal_tab_close", fake_uia_close)
+
+    result = session_handoff.guarded_close_tab(
+        hwnd=123,
+        require_text=["Wizard transcript"],
+        confirm=True,
+    )
+
+    assert result["status"] == "ok"
+    assert result["uia_close_result"]["method"] == "uia_selected_tab_close"
+    assert result["required_text_still_visible"] == []
+    assert [call[-1] for call in calls if "send_keys" in call] == ["^+w", "^d"]
 
 
 def test_cli_discover_json_without_windows(tmp_path, monkeypatch, capsys):

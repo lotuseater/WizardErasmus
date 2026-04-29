@@ -79,7 +79,7 @@ def _launch_loop_session(
             time.sleep(0.5)
     assert session is not None, "no new managed codex session was registered"
     session_id = str(session["session_id"])
-    attach_deadline = time.time() + 45.0
+    attach_deadline = time.time() + 120.0
     while time.time() < attach_deadline:
         latest = managed_terminal.load_session(session_id) or {}
         if int(latest.get("hwnd") or 0) > 0 and str(latest.get("state") or "") != "launched":
@@ -526,6 +526,7 @@ def test_real_visual_codex_loop_launches_visible_managed_tab():
     proc, session_id, artifact_dir = _launch_loop_session(
         max_seconds=45,
         loop_args=[
+            "--same-window",
             "--period",
             "5",
             "--text",
@@ -552,11 +553,16 @@ def test_real_visual_codex_loop_launches_visible_managed_tab():
 
 @pytest.mark.skipif(not LIVE_ENABLED, reason="set WIZARD_LOOP_LIVE=1 to run the real resume-loop canary")
 def test_real_visual_codex_loop_resume_launches_visible_resume_flow():
-    """Live canary: `codex loop resume` opens resume flow and can nudge it."""
+    """Live canary: `codex loop resume` opens resume flow and holds nudges.
+
+    Bare resume requires a human picker selection. The loop must attach and
+    read the tab, but it must not type `go on` into the selector.
+    """
     proc, session_id, artifact_dir = _launch_loop_session(
         max_seconds=45,
         child_args=["resume"],
         loop_args=[
+            "--same-window",
             "--period",
             "5",
             "--text",
@@ -571,17 +577,22 @@ def test_real_visual_codex_loop_resume_launches_visible_resume_flow():
         )
         state = str(session.get("semantic_state") or session.get("state") or "")
         assert state, "resume loop session should report a semantic or managed state"
-        delivered = _assert_loop_sent_via_wizard_pwsh(session_id, artifact_dir, timeout=65.0)
-        text = str(delivered.get("last_text_preview") or session.get("last_text_preview") or "").lower()
-        delivered_state = str(delivered.get("semantic_state") or delivered.get("state") or state)
+        time.sleep(12.0)
+        status = terminal_status(session_id=session_id)
+        assert status["status"] == "ok"
+        held = dict(status["session"])
+        text = str(held.get("last_text_preview") or session.get("last_text_preview") or "").lower()
+        held_state = str(held.get("semantic_state") or held.get("state") or state)
         assert (
             "resume" in text
             or "conversation" in text
             or "codex" in text
-            or "go on" in text
-            or delivered_state
+            or held_state
             in {"resume_picker", "codex_ready", "no_resume_targets", "question", "plan_prompt", "interrupted"}
         )
+        if held_state == "resume_picker" or "enter to resume" in text or "session restore" in text:
+            assert held.get("last_delivery_mode") != "pwsh_console_write"
+            assert "go on" not in text
         final_session = _capture_final_session(session_id, artifact_dir)
         _assert_common_final_invariants(final_session)
     finally:

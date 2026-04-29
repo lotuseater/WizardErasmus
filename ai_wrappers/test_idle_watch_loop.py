@@ -226,6 +226,17 @@ Type a number to select, `/text` to filter, `n`/`p` for pages, `q` to cancel.
 >
 """
 
+LIVE_CODEX_RESUME_PICKER_SNAPSHOT = """\
+Loading older sessions ...
+
+Session restore selection
+
+› 1. Improve loop controller | 2026-04-29T13:42:15Z | C:\\Repo | local
+  2. PowerShell tab work     | 2026-04-29T13:15:00Z | C:\\Repo | local
+
+enter to resume     esc to start new     ctrl + c to quit     tab to toggle sort     ↑/↓ to browse
+"""
+
 
 class FakeClock:
     def __init__(self) -> None:
@@ -766,6 +777,7 @@ def test_classify_terminal_state_distinguishes_codex_shell_and_questions():
     assert classify_terminal_state(TRUST_DIRECTORY_CONTENTS_SNAPSHOT) == "question"
     assert classify_terminal_state(PLAN_MODE_SNAPSHOT) == "plan_mode"
     assert classify_terminal_state(FAST_RESUME_PICKER_SNAPSHOT) == "resume_picker"
+    assert classify_terminal_state(LIVE_CODEX_RESUME_PICKER_SNAPSHOT) == "resume_picker"
     assert classify_terminal_state("Codex session ready\nType your message") == "codex"
 
 
@@ -780,6 +792,7 @@ def test_default_menu_detector_ignores_non_menu_text():
     assert default_menu_detector("Just some running codex output here.") is None
     assert default_menu_detector("1. First item of a to-do list.") is None
     assert default_menu_detector(FAST_RESUME_PICKER_SNAPSHOT) is None
+    assert default_menu_detector(LIVE_CODEX_RESUME_PICKER_SNAPSHOT) is None
 
 
 def test_default_menu_detector_ignores_non_contiguous_numbers():
@@ -1949,6 +1962,7 @@ def test_run_wrapper_loop_leaves_bare_resume_picker_even_with_active_session(mon
     script = _decoded_encoded_command(launched["cmd"])
     assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume')" in script
     assert "sess-current" not in script
+    assert "--initial-nudge" not in run_cli_calls["args"]
     assert run_cli_calls["args"][-4:] == ["--hwnd", "777", "--session-id", "sess-1"]
 
 
@@ -1985,6 +1999,7 @@ def test_run_wrapper_loop_leaves_bare_resume_picker_when_no_active_session(monke
     script = _decoded_encoded_command(launched["cmd"])
     assert "& codex @('--ask-for-approval', 'never', '--sandbox', 'danger-full-access', 'resume')" in script
     assert "sess-current" not in script
+    assert "--initial-nudge" not in run_cli_calls["args"]
     assert run_cli_calls["args"][-4:] == ["--hwnd", "777", "--session-id", "sess-1"]
 
 
@@ -2009,6 +2024,18 @@ def test_run_wrapper_loop_preserves_explicit_resume_target(monkeypatch):
 
     assert rc == 0
     assert "'resume', 'old-session-123'" in _decoded_encoded_command(launched["cmd"])
+
+
+def test_opens_manual_resume_picker_only_for_unresolved_resume_targets():
+    assert iwl._opens_manual_resume_picker(["resume"]) is True
+    assert iwl._opens_manual_resume_picker(["--sandbox", "danger-full-access", "resume"]) is True
+    assert iwl._opens_manual_resume_picker(["resume", "--latest"]) is True
+    assert iwl._opens_manual_resume_picker(["--resume"]) is True
+    assert iwl._opens_manual_resume_picker(["-r"]) is True
+
+    assert iwl._opens_manual_resume_picker(["resume", "019d-target"]) is False
+    assert iwl._opens_manual_resume_picker(["--resume", "019d-target"]) is False
+    assert iwl._opens_manual_resume_picker(["-r", "019d-target"]) is False
 
 
 def test_run_wrapper_loop_does_not_duplicate_user_permission_args(monkeypatch):
@@ -2236,10 +2263,10 @@ def test_split_loop_modifier_args_recognizes_prompt_option():
 
 def test_split_loop_modifier_args_recognizes_new_window_and_wt_window():
     present, loop_args, child_args = split_loop_modifier_args(
-        ["resume", "loop", "--new-window", "--wt-window", "alt-loops"]
+        ["resume", "loop", "--new-window", "--same-window", "--wt-window", "alt-loops"]
     )
     assert present is True
-    assert loop_args == ["--new-window", "--wt-window", "alt-loops"]
+    assert loop_args == ["--new-window", "--same-window", "--wt-window", "alt-loops"]
     assert child_args == ["resume"]
 
 
@@ -2309,6 +2336,26 @@ def test_run_cli_no_plan_mode_prompt_disables_plan_entry(no_real_sleep, monkeypa
     ])
     assert rc == 0
     assert captured["initial_in_plan"] is False
+
+
+def test_loop_uses_current_wt_window_defaults_inside_windows_terminal(monkeypatch):
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    monkeypatch.delenv("WIZARD_LOOP_USE_CURRENT_WT", raising=False)
+    monkeypatch.setenv("WT_SESSION", "controller-tab")
+    assert iwl._loop_uses_current_wt_window([]) is True
+    assert iwl._loop_uses_current_wt_window(["--new-window"]) is False
+    assert iwl._loop_uses_current_wt_window(["--wt-window", "wizard-loops"]) is False
+
+    monkeypatch.delenv("WT_SESSION", raising=False)
+    assert iwl._loop_uses_current_wt_window([]) is False
+    assert iwl._loop_uses_current_wt_window(["--same-window"]) is True
+
+
+def test_loop_uses_current_wt_window_honors_env_opt_out(monkeypatch):
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    monkeypatch.setenv("WT_SESSION", "controller-tab")
+    monkeypatch.setenv("WIZARD_LOOP_USE_CURRENT_WT", "0")
+    assert iwl._loop_uses_current_wt_window([]) is False
 
 
 def test_maybe_send_initial_nudge_uses_prompt_in_plan_mode():
@@ -2644,6 +2691,61 @@ def test_run_wrapper_loop_default_uses_new_console_even_when_wt_available(monkey
     assert spawn_modes[0]["loop_target_pwsh_pipe"] == "wizard-loop-sess-tab"
 
 
+def test_run_wrapper_loop_uses_current_wt_window_when_launched_inside_wt(monkeypatch):
+    launched: dict = {}
+    session_updates: list = []
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            launched["cmd"] = list(cmd)
+            launched["env"] = dict(env or {})
+            launched["creationflags"] = creationflags
+            self.pid = 7779
+
+    def fake_update_session(session_id, **updates):
+        session_updates.append((session_id, dict(updates)))
+        return {"session_id": session_id, **updates}
+
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    monkeypatch.setenv("WT_SESSION", "controller-tab")
+    monkeypatch.delenv("WIZARD_LOOP_USE_CURRENT_WT", raising=False)
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "create_session",
+        lambda **kw: {"session_id": "sess-current-wt", "window_title": kw["window_title"], "provider": kw["provider"]},
+    )
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", fake_update_session)
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
+    monkeypatch.setattr(iwl, "_foreground_windows_terminal_hwnd", lambda: 4266)
+    monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: r"C:\tools\wt.exe")
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
+
+    rc = run_wrapper_loop(
+        ["--provider", "claude", "--no-bootstrap"],
+        child_args=[],
+        command_name="claude",
+        popen_factory=FakePopen,
+        find_window=lambda _r: {"status": "ok", "matches": []},
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+
+    assert rc == 0
+    cmd = launched["cmd"]
+    assert cmd[0] == r"C:\tools\wt.exe"
+    assert cmd[1:4] == ["-w", "0", "new-tab"]
+    spawn_modes = [up for _sid, up in session_updates if up.get("spawn_mode")]
+    assert spawn_modes
+    assert spawn_modes[0]["spawn_mode"] == "wt_current_tab"
+    assert spawn_modes[0]["wt_window_id"] == "0"
+    assert spawn_modes[0]["same_window"] is True
+    assert launched["env"]["WIZARD_PWSH_CONTROL_PIPE"] == "wizard-loop-sess-current-wt"
+
+
 def test_run_wrapper_loop_wt_window_opt_in_accepts_shared_wt_window_title(monkeypatch):
     """WT tabs remain opt-in for callers that explicitly request them."""
     import ai_wrappers.idle_watch_loop as iwl
@@ -2901,6 +3003,59 @@ def test_loop_control_pipe_name_sanitizes_session_id():
         iwl._loop_control_pipe_name("codex/loop 1:tab")
         == "wizard-loop-codex-loop-1-tab"
     )
+
+
+def test_wait_for_wizard_pwsh_pipe_matches_exact_live_pipe(monkeypatch):
+    updates: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        iwl,
+        "_list_wizard_pwsh_sessions",
+        lambda: [
+            {"pid": 1111, "pipe_name": "wizard-loop-other", "is_alive": True},
+            {"pid": 2222, "pipe_name": "wizard-loop-target", "is_alive": True},
+        ],
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda session_id, **payload: updates.append((session_id, dict(payload))) or payload,
+    )
+
+    pid = iwl._wait_for_wizard_pwsh_pipe(
+        "wizard-loop-target",
+        session_id="sess-pipe-target",
+        timeout=1.0,
+        poll_interval=0.5,
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+
+    assert pid == 2222
+    assert updates == [
+        (
+            "sess-pipe-target",
+            {
+                "loop_target_pwsh_pid": 2222,
+                "loop_target_pwsh_pipe": "wizard-loop-target",
+            },
+        )
+    ]
+
+
+def test_wait_for_wizard_pwsh_pipe_is_attempt_bounded_with_static_clock(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(iwl, "_list_wizard_pwsh_sessions", lambda: [])
+
+    pid = iwl._wait_for_wizard_pwsh_pipe(
+        "wizard-loop-missing",
+        timeout=1.0,
+        poll_interval=0.5,
+        sleep_fn=sleeps.append,
+        clock=lambda: 0.0,
+    )
+
+    assert pid is None
+    assert sleeps == [0.5, 0.5]
 
 
 # ── 2026-04-28 fixes: parser, wake channel, probe, retry, no-resume ────
@@ -3787,6 +3942,48 @@ def test_launch_pwsh_uses_cmdlet_when_default(monkeypatch):
     assert result["spawn_mode"] == "wt_new_tab"
 
 
+def test_launch_pwsh_uses_cmdlet_current_window_and_exact_pipe(monkeypatch):
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    monkeypatch.delenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", raising=False)
+
+    captured: dict = {}
+
+    def fake_create_session(**kw):
+        return {"session_id": "sess-cmdlet-current", "window_title": kw["window_title"], "provider": kw["provider"]}
+
+    def fake_update_session(session_id, **updates):
+        captured.setdefault("updates", []).append((session_id, dict(updates)))
+        return {"session_id": session_id, **updates}
+
+    def fake_cmdlet(**kw):
+        captured["cmdlet_args"] = dict(kw)
+        return {
+            "Pid": 8888,
+            "Channel": "wt_current_tab",
+            "WtWindow": "0",
+            "Pipe": "wizard-loop-from-cmdlet",
+            "Title": kw["title"],
+            "SessionId": kw["session_id"],
+        }
+
+    monkeypatch.setattr(iwl.managed_terminal, "create_session", fake_create_session)
+    monkeypatch.setattr(iwl.managed_terminal, "update_session", fake_update_session)
+    monkeypatch.setattr(iwl, "_spawn_via_cmdlet", fake_cmdlet)
+
+    result = iwl._launch_pwsh_for_loop(
+        ["resume"],
+        provider="codex",
+        command_name="codex",
+        current_window=True,
+    )
+
+    assert captured["cmdlet_args"]["current_window"] is True
+    assert result["spawn_mode"] == "wt_current_tab"
+    assert result["wt_window_id"] == "0"
+    assert result["same_window"] is True
+    assert result["loop_target_pwsh_pipe"] == "wizard-loop-from-cmdlet"
+
+
 def test_spawn_via_cmdlet_passes_resolved_pwsh_exe(monkeypatch):
     captured: dict = {}
 
@@ -3816,6 +4013,39 @@ def test_spawn_via_cmdlet_passes_resolved_pwsh_exe(monkeypatch):
     assert result is not None
     invoke = captured["cmd"][-1]
     assert "-PwshExe 'C:\\Tools\\pwsh.exe'" in invoke
+
+
+def test_spawn_via_cmdlet_passes_current_window(monkeypatch):
+    captured: dict = {}
+
+    class Completed:
+        returncode = 0
+        stdout = '{"Pid":7777,"Channel":"wt_current_tab","WtWindow":"0","Pipe":"wizard-loop-current"}'
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return Completed()
+
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
+    monkeypatch.setattr(iwl.subprocess, "run", fake_run)
+
+    result = iwl._spawn_via_cmdlet(
+        provider="codex",
+        child_args=["resume"],
+        session_id="sess-cmdlet-current",
+        title="Codex Loop Test",
+        cwd=r"C:\Repo",
+        wt_window="wizard-loops",
+        new_window=False,
+        extra_env={"WIZARD_PWSH_CONTROL_PIPE": "wizard-loop-current"},
+        current_window=True,
+    )
+
+    assert result is not None
+    invoke = captured["cmd"][-1]
+    assert "-CurrentWindow" in invoke
+    assert "-WtWindow" not in invoke
 
 
 def test_spawn_via_cmdlet_serializes_env_keys_with_parentheses(monkeypatch):

@@ -102,11 +102,9 @@ WAKE_CHECK_PERIOD_FILE: float = 60.0
 WAKE_SIGNAL_TOPIC_PREFIX: str = "wizard.loop.wake"
 # Default delay for the post-wake retry after _recover_rate_limit (Fix 4).
 DEFAULT_POST_WAKE_RETRY_DELAY: float = 300.0
-# Default Windows Terminal target window for `wt.exe new-tab`. Both `codex
-# loop` and `claude loop` reuse the same wt window so all loops live as
-# tabs in one place. Override with `--wt-window <name>` or
-# WIZARD_LOOP_WT_WINDOW env var. See docs/loop_session_control_antipatterns.md
-# anti-pattern #5 ("Window pollution").
+# Default named Windows Terminal target for explicit `--wt-window` launches.
+# Normal loop launches from inside Windows Terminal prefer `-w 0` so the
+# controlled session lands beside the controller as a sibling tab.
 DEFAULT_LOOP_WT_WINDOW: str = "wizard-loops"
 # Plan-mode entry keystrokes per provider. Sent before the optional
 # --prompt initial text so the first user message lands in plan mode.
@@ -149,6 +147,7 @@ _LOOP_OPTION_ARITY: dict[str, int] = {
     "--rate-limit-retry-margin": 1,
     "--rate-limit-fallback-period": 1,
     "--new-window": 0,
+    "--same-window": 0,
     "--wt-window": 1,
     "--help": 0,
     "-h": 0,
@@ -198,6 +197,18 @@ _NUMBERED_OPTION = re.compile(
 _FAST_RESUME_PICKER_MARKER = re.compile(
     r"\bFast\s+(?:resume|fork)\s+picker:\s+\d+\s+session\(s\)",
     re.IGNORECASE,
+)
+_CODEX_RESUME_PICKER_MENU_MARKER = re.compile(
+    r"\b(?:"
+    r"Fast\s+(?:resume|fork)\s+picker:\s+\d+\s+session\(s\)"
+    r"|(?:choose|select)\s+a\s+(?:previous\s+)?(?:conversation|session)\s+to\s+resume"
+    r"|(?:session\s+restore\s+selection|restore\s+session|previous\s+sessions)"
+    r"|Loading\s+older\s+sessions"
+    r"|enter\s+to\s+resume\s+.*esc\s+to\s+start\s+new"
+    r"|tab\s+to\s+toggle\s+sort"
+    r"|(?:up|down|browse|↑|↓).{0,24}browse"
+    r")",
+    re.IGNORECASE | re.DOTALL,
 )
 # Claude Code's resume picker — see ai_wrappers/terminal_semantics.py
 # `_CLAUDE_RESUME_PICKER_MARKER` for the user-reported bug. Mirror it
@@ -346,7 +357,7 @@ def default_menu_detector(snapshot: str) -> Optional[MenuDecision]:
     """
     if not snapshot:
         return None
-    if _FAST_RESUME_PICKER_MARKER.search(snapshot):
+    if _CODEX_RESUME_PICKER_MENU_MARKER.search(snapshot):
         return None
     if _CLAUDE_RESUME_PICKER_MENU_MARKER.search(snapshot):
         return None
@@ -831,11 +842,55 @@ def _list_wizard_pwsh_sessions() -> list[dict]:
                 "cwd": str(getattr(info, "cwd", "") or ""),
                 "executable": str(getattr(info, "executable", "") or ""),
                 "started_at": str(getattr(info, "started_at", "") or ""),
+                "updated_at": str(getattr(info, "updated_at", "") or ""),
+                "session_path": str(getattr(info, "session_path", "") or ""),
                 "is_alive": bool(getattr(info, "is_alive", False)),
+                "protocol": int(getattr(info, "protocol", 0) or 0),
             })
     except Exception:
         return out
     return out
+
+
+def _wait_for_wizard_pwsh_pipe(
+    pipe_name: str,
+    *,
+    session_id: str = "",
+    timeout: float = 35.0,
+    poll_interval: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> Optional[int]:
+    """Wait until the exact target wizard-pwsh pipe is live."""
+    wanted = str(pipe_name or "").strip()
+    if not wanted:
+        return None
+    deadline = clock() + max(0.0, timeout)
+    # Also bound by attempts so unit tests with a fake non-advancing clock and
+    # no-op sleep cannot hang forever.
+    attempts = max(1, int(max(0.0, timeout) / max(0.001, poll_interval)) + 1)
+    for attempt in range(attempts):
+        for info in _list_wizard_pwsh_sessions():
+            if not info.get("is_alive"):
+                continue
+            if str(info.get("pipe_name") or "") != wanted:
+                continue
+            pid = int(info.get("pid") or 0)
+            if pid > 0:
+                if session_id:
+                    try:
+                        managed_terminal.update_session(
+                            session_id,
+                            loop_target_pwsh_pid=pid,
+                            loop_target_pwsh_pipe=wanted,
+                        )
+                    except Exception:
+                        pass
+                return pid
+        if clock() >= deadline or attempt == attempts - 1:
+            return None
+        sleep_fn(poll_interval)
+    return None
 
 
 def discover_target_pwsh_pid(
@@ -2382,16 +2437,33 @@ def _resolve_wt_window_name(loop_args: Sequence[str]) -> str:
 def _loop_uses_wt_tabs(loop_args: Sequence[str]) -> bool:
     """Return whether wrapper-level loop launch should use WT tabs.
 
-    The default is a separate visible console window. Reusing a shared
-    Windows Terminal top-level HWND is ambiguous because DAB/UIA cannot
-    reliably target one tab by HWND; attaching to the wrong tab caused loop
-    nudges to miss the new session. WT tabs remain opt-in via --wt-window or
-    WIZARD_LOOP_USE_WT_TABS=1.
+    This covers explicit named-window tabs. The normal in-Windows-Terminal
+    default is handled by _loop_uses_current_wt_window(), which targets `-w 0`
+    and then writes through the exact wizard-pwsh pipe instead of relying on a
+    tab-level HWND.
     """
     if _loop_option_value(loop_args, "--wt-window") is not None:
         return True
     raw = (os.environ.get("WIZARD_LOOP_USE_WT_TABS") or "").strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+def _loop_uses_current_wt_window(loop_args: Sequence[str]) -> bool:
+    """Return whether launch should target the controller's WT window."""
+    if os.name != "nt":
+        return False
+    if _loop_has_flag(loop_args, "--new-window"):
+        return False
+    if _loop_has_flag(loop_args, "--same-window"):
+        return True
+    if _loop_option_value(loop_args, "--wt-window") is not None:
+        return False
+    raw = (os.environ.get("WIZARD_LOOP_USE_CURRENT_WT") or "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    return bool(os.environ.get("WT_SESSION"))
 
 
 def _build_wt_new_tab_command(
@@ -2441,6 +2513,23 @@ def _provider_from_loop_args(loop_args: Sequence[str], command_name: str) -> str
     return "codex"
 
 
+def _opens_manual_resume_picker(child_args: Sequence[str]) -> bool:
+    """Return True when argv opens a resume picker that needs user choice."""
+    args = [str(item) for item in child_args]
+    for index, token in enumerate(args):
+        if token == "resume":
+            if index + 1 >= len(args):
+                return True
+            target = args[index + 1]
+            return target == "loop" or target.startswith("-")
+        if token in {"--resume", "-r"}:
+            if index + 1 >= len(args):
+                return True
+            target = args[index + 1]
+            return target.startswith("-")
+    return False
+
+
 def _permissions_bootstrap_detector(snapshot: str) -> Optional[MenuDecision]:
     decision = default_menu_detector(snapshot)
     if decision is None:
@@ -2476,6 +2565,7 @@ def _spawn_via_cmdlet(
     wt_window: str,
     new_window: bool,
     extra_env: dict[str, str],
+    current_window: bool = False,
 ) -> Optional[dict[str, object]]:
     """Shell out to `Start-WizardManagedTerminal` for the spawn.
 
@@ -2499,6 +2589,8 @@ def _spawn_via_cmdlet(
     ]
     if new_window:
         parts.append("-NewWindow")
+    elif current_window:
+        parts.append("-CurrentWindow")
     else:
         parts.append(f"-WtWindow {_powershell_single_quote(wt_window)}")
     if extra_env:
@@ -2541,17 +2633,18 @@ def _launch_pwsh_for_loop(
     visible_terminal: bool = False,
     popen_factory: Optional[Callable[..., subprocess.Popen]] = None,
     new_window: bool = False,
+    current_window: bool = False,
     wt_window: str = DEFAULT_LOOP_WT_WINDOW,
     wt_exe_resolver: Optional[Callable[[], Optional[str]]] = None,
 ) -> dict[str, object]:
     """Launch a fresh pwsh+agent session, preferring a Windows Terminal tab.
 
-    Default path on Windows is `wt.exe -w <wt_window> new-tab` so each loop
-    spawns as a new tab inside one shared wt window — see
-    docs/loop_session_control_antipatterns.md anti-pattern #5. Caller can
-    force the legacy single-window CREATE_NEW_CONSOLE path with
-    ``new_window=True`` (or the loop CLI's ``--new-window`` flag), and
-    non-Windows platforms always use the legacy path.
+    When launched from Windows Terminal the wrapper targets `wt.exe -w 0
+    new-tab`, placing the controlled session beside the loop controller. Named
+    WT windows remain available through ``--wt-window``. Caller can force the
+    legacy single-window CREATE_NEW_CONSOLE path with ``new_window=True`` (or
+    the loop CLI's ``--new-window`` flag), and non-Windows platforms always use
+    the legacy path.
     """
     provider = str(provider or "codex").casefold()
     launch_title = title or _default_window_title(provider)
@@ -2586,21 +2679,24 @@ def _launch_pwsh_for_loop(
             wt_window=wt_window,
             new_window=new_window,
             extra_env=cmdlet_env,
+            current_window=current_window,
         )
         if cmdlet_result is not None:
             cmdlet_pid = int(cmdlet_result.get("Pid") or cmdlet_result.get("pid") or 0)
             cmdlet_channel = str(cmdlet_result.get("Channel") or cmdlet_result.get("channel") or "")
             cmdlet_window = str(cmdlet_result.get("WtWindow") or cmdlet_result.get("wtWindow") or "")
             cmdlet_hwnd = cmdlet_result.get("Hwnd") or cmdlet_result.get("hwnd") or cmdlet_result.get("WindowHwnd")
+            cmdlet_pipe = str(cmdlet_result.get("Pipe") or cmdlet_result.get("pipe") or "").strip()
             session_updates: dict[str, object] = {
                 "process_pid": cmdlet_pid,
                 "state": "launch_requested",
                 "spawn_mode": cmdlet_channel or "wt_new_tab",
                 "wt_window_id": cmdlet_window,
                 "spawn_via": "start_wizard_managed_terminal",
+                "same_window": bool(current_window),
             }
             if os.name == "nt":
-                session_updates["loop_target_pwsh_pipe"] = cmdlet_env.get("WIZARD_PWSH_CONTROL_PIPE", "")
+                session_updates["loop_target_pwsh_pipe"] = cmdlet_pipe or cmdlet_env.get("WIZARD_PWSH_CONTROL_PIPE", "")
             if cmdlet_hwnd is not None:
                 session_updates["hwnd"] = int(cmdlet_hwnd)
             updated = managed_terminal.update_session(
@@ -2642,11 +2738,11 @@ def _launch_pwsh_for_loop(
             launch_script=launch_script,
             title=launch_title,
             cwd=os.getcwd(),
-            wt_window=wt_window,
+            wt_window="0" if current_window else wt_window,
             wt_exe=wt_exe,
         )
-        spawn_mode = "wt_new_tab"
-        spawned_wt_window = wt_window
+        spawn_mode = "wt_current_tab" if current_window else "wt_new_tab"
+        spawned_wt_window = "0" if current_window else wt_window
         # wt.exe is fire-and-forget; its own pid is the launcher, the real
         # pwsh child runs under the WindowsTerminal.exe process tree.
     elif os.name == "nt" and visible_terminal:
@@ -2671,6 +2767,7 @@ def _launch_pwsh_for_loop(
         spawn_mode=spawn_mode,
         wt_window_id=spawned_wt_window,
         loop_target_pwsh_pipe=launch_env.get("WIZARD_PWSH_CONTROL_PIPE", ""),
+        same_window=bool(current_window),
     )
     if isinstance(updated, dict):
         merged = dict(session)
@@ -2758,6 +2855,23 @@ def _visible_windows_terminal_windows() -> list[dict[str, object]]:
 
 def _visible_windows_terminal_hwnds() -> list[int]:
     return [int(item["hwnd"]) for item in _visible_windows_terminal_windows()]
+
+
+def _foreground_windows_terminal_hwnd() -> Optional[int]:
+    if os.name != "nt":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(user32.GetForegroundWindow())
+        if not hwnd:
+            return None
+        class_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, class_buf, 256)
+        if class_buf.value != "CASCADIA_HOSTING_WINDOW_CLASS":
+            return None
+        return hwnd
+    except Exception:
+        return None
 
 
 def _fallback_wt_tab_hwnd(session: dict[str, object]) -> Optional[int]:
@@ -3007,15 +3121,20 @@ def run_wrapper_loop(
         ensure_project_trust(os.getcwd())
     normalized_child_args = _child_args_with_loop_defaults(normalized_child_args, provider=provider)
 
-    use_wt_tabs = _loop_uses_wt_tabs(normalized_loop_args)
+    current_wt_window = _loop_uses_current_wt_window(normalized_loop_args)
+    use_wt_tabs = current_wt_window or _loop_uses_wt_tabs(normalized_loop_args)
     new_window = _loop_has_flag(normalized_loop_args, "--new-window") or not use_wt_tabs
     wt_window = _resolve_wt_window_name(normalized_loop_args)
     pre_spawn_terminal_hwnds = set(_visible_windows_terminal_hwnds()) if os.name == "nt" else set()
+    controller_hwnd = _foreground_windows_terminal_hwnd() if current_wt_window else None
     if not new_window and resolve_wt_exe() is not None:
-        emit_loop_status(
-            f"Spawning loop tab in Windows Terminal window {wt_window!r} "
-            f"(default is a separate console; --wt-window opted into tabs)."
-        )
+        if current_wt_window:
+            emit_loop_status("Spawning loop tab in the current Windows Terminal window.")
+        else:
+            emit_loop_status(
+                f"Spawning loop tab in Windows Terminal window {wt_window!r} "
+                f"(explicit --wt-window opted into named tabs)."
+            )
     elif new_window:
         emit_loop_status("Spawning loop in a new console window.")
     else:
@@ -3031,17 +3150,30 @@ def run_wrapper_loop(
         visible_terminal=provider == "claude",
         popen_factory=popen_factory,
         new_window=new_window,
+        current_window=current_wt_window,
         wt_window=wt_window,
     )
     title = str(session["window_title"])
+    target_pipe = str(session.get("loop_target_pwsh_pipe") or "").strip()
+    if target_pipe and popen_factory is None:
+        target_pid = _wait_for_wizard_pwsh_pipe(
+            target_pipe,
+            session_id=str(session["session_id"]),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        )
+        if target_pid:
+            emit_loop_status(f"Attached exact wizard-pwsh target pipe {target_pipe!r} (pid={target_pid}).")
     session_hwnd = session.get("hwnd") or session.get("Hwnd") or session.get("window_hwnd")
     if session_hwnd is not None:
         hwnd = int(session_hwnd)
+    elif current_wt_window and controller_hwnd:
+        hwnd = int(controller_hwnd)
     else:
         fallback_titles: list[str] = []
-        if str(session.get("spawn_mode") or "") == "wt_new_tab":
+        if str(session.get("spawn_mode") or "") in {"wt_new_tab", "wt_current_tab"}:
             wt_window = str(session.get("wt_window_id") or "").strip()
-            if wt_window:
+            if wt_window and wt_window != "0":
                 fallback_titles.append(wt_window)
         try:
             hwnd = wait_for_window_hwnd(
@@ -3052,14 +3184,20 @@ def run_wrapper_loop(
                 clock=clock,
             )
         except RuntimeError:
-            fallback_hwnd = (
-                _fallback_new_window_hwnd(
-                    before_hwnds=pre_spawn_terminal_hwnds,
-                    provider=provider,
+            if current_wt_window:
+                visible_wt = _visible_windows_terminal_windows()
+                fallback_hwnd = controller_hwnd or (
+                    int(visible_wt[0]["hwnd"]) if visible_wt else None
                 )
-                if str(session.get("spawn_mode") or "") == "new_console"
-                else _fallback_wt_tab_hwnd(session)
-            )
+            else:
+                fallback_hwnd = (
+                    _fallback_new_window_hwnd(
+                        before_hwnds=pre_spawn_terminal_hwnds,
+                        provider=provider,
+                    )
+                    if str(session.get("spawn_mode") or "") == "new_console"
+                    else _fallback_wt_tab_hwnd(session)
+                )
             if fallback_hwnd is None:
                 raise
             hwnd = fallback_hwnd
@@ -3105,7 +3243,10 @@ def run_wrapper_loop(
         managed_terminal.update_session(str(session["session_id"]), state="waiting_for_codex")
     # Drop spawn-only flags before handing off to run_cli; they shape how
     # the pwsh tab was created, not how the attached loop behaves.
-    attach_loop_args = [arg for arg in normalized_loop_args if arg != "--new-window"]
+    attach_loop_args = [
+        arg for arg in normalized_loop_args
+        if arg not in {"--new-window", "--same-window"}
+    ]
     attach_loop_args = _strip_loop_option(attach_loop_args, "--wt-window")
     fresh_new_session = not wrapper_child_args
     if fresh_new_session and _loop_option_value(attach_loop_args, "--prompt") is None:
@@ -3113,16 +3254,20 @@ def run_wrapper_loop(
             "--prompt",
             _loop_option_value(attach_loop_args, "--text") or DEFAULT_NUDGE,
         ])
-    attach_args = [
-        *attach_loop_args,
-        "--initial-nudge",
+    manual_resume_picker = _opens_manual_resume_picker(normalized_child_args)
+    if manual_resume_picker:
+        emit_loop_status("Bare resume picker detected; holding initial nudge until manual selection.")
+    attach_args = [*attach_loop_args]
+    if not manual_resume_picker:
+        attach_args.append("--initial-nudge")
+    attach_args.extend([
         "--mode",
         "dab",
         "--hwnd",
         str(hwnd),
         "--session-id",
         str(session["session_id"]),
-    ]
+    ])
     return run_cli(attach_args)
 
 
@@ -3228,11 +3373,14 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
                    help="Skip the provider plan-mode entry keystroke before "
                         "typing --prompt. Default: enter plan mode first.")
     p.add_argument("--new-window", action="store_true",
-                   help="Force the loop to spawn the controlled session in "
-                        "its own console window instead of a Windows Terminal "
-                        "tab. Default: open as a tab in the wizard-loops wt "
-                        "window. Honored only at launch time; ignored when "
-                        "the loop is attached to an existing session.")
+                    help="Force the loop to spawn the controlled session in "
+                         "its own console window instead of a same-window "
+                         "Windows Terminal tab. Honored only at launch time; ignored when "
+                         "the loop is attached to an existing session.")
+    p.add_argument("--same-window", action="store_true",
+                   help="Force the controlled session to open as a sibling tab "
+                        "in the current Windows Terminal window. This is the "
+                        "default when the loop is launched from Windows Terminal.")
     p.add_argument("--wt-window", type=str, default=DEFAULT_LOOP_WT_WINDOW,
                    help=f"Windows Terminal window name to spawn loop tabs in "
                         f"(default {DEFAULT_LOOP_WT_WINDOW!r}). All loops in "

@@ -27,6 +27,18 @@ _CODEX_FAST_RESUME_PICKER = re.compile(
     r"\bFast\s+(?:resume|fork)\s+picker:\s+\d+\s+session\(s\)",
     re.IGNORECASE,
 )
+_CODEX_RESUME_PICKER_MARKER = re.compile(
+    r"\b(?:"
+    r"Fast\s+(?:resume|fork)\s+picker:\s+\d+\s+session\(s\)"
+    r"|(?:choose|select)\s+a\s+(?:previous\s+)?(?:conversation|session)\s+to\s+resume"
+    r"|(?:session\s+restore\s+selection|restore\s+session|previous\s+sessions)"
+    r"|Loading\s+older\s+sessions"
+    r"|enter\s+to\s+resume\s+.*esc\s+to\s+start\s+new"
+    r"|tab\s+to\s+toggle\s+sort"
+    r"|(?:up|down|browse|↑|↓).{0,24}browse"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
 _CODEX_INTERRUPTED_MARKER = re.compile(
     r"\bConversation interrupted\b",
     re.IGNORECASE,
@@ -153,7 +165,7 @@ def classify_codex_terminal_state(snapshot: str) -> str:
         return "plan_prompt"
     if _NO_RESUME_TARGETS_MARKER.search(text):
         return "no_resume_targets"
-    if _CODEX_FAST_RESUME_PICKER.search(text):
+    if _CODEX_RESUME_PICKER_MARKER.search(text):
         return "resume_picker"
     if _CODEX_PERMISSION_MARKER.search(text) and _CODEX_NUMBERED_OPTION.search(text):
         return "permissions_prompt"

@@ -56,9 +56,11 @@ class WizardSessionInfo:
     started_at: str
     is_alive: bool
     protocol: int = 0
+    updated_at: str = ""
+    session_path: str = ""
 
     @classmethod
-    def from_record(cls, record: dict) -> "WizardSessionInfo":
+    def from_record(cls, record: dict, *, session_path: str = "") -> "WizardSessionInfo":
         return cls(
             pid=int(record.get("pid", 0)),
             pipe_name=str(record.get("pipe", "")),
@@ -67,6 +69,8 @@ class WizardSessionInfo:
             started_at=str(record.get("startedAt", "")),
             is_alive=False,  # filled in by list_sessions()
             protocol=int(record.get("protocol", 0) or 0),
+            updated_at=str(record.get("updatedAt", "")),
+            session_path=str(session_path or ""),
         )
 
 
@@ -130,7 +134,7 @@ def list_sessions(
             # OSError covers TOCTOU races where the wizard pwsh exits between glob
             # and read; ValueError covers JSON decode failures.
             continue
-        info = WizardSessionInfo.from_record(record)
+        info = WizardSessionInfo.from_record(record, session_path=str(entry))
         info.is_alive = _is_pid_alive(info.pid)
         if not info.is_alive and not include_stale:
             continue

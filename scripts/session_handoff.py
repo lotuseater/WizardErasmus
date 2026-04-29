@@ -23,6 +23,51 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
+def _has_exited_terminal_ctrl_d_hint(text: str) -> bool:
+    folded = text.casefold()
+    return "process exited" in folded and "ctrl+d" in folded
+
+
+def _click_selected_terminal_tab_close(hwnd: int) -> dict[str, Any]:
+    try:
+        from pywinauto import Desktop
+    except Exception as exc:
+        return {"status": "error", "msg": f"pywinauto unavailable: {exc}"}
+    try:
+        window = Desktop(backend="uia").window(handle=int(hwnd))
+        tab_items = window.descendants(control_type="TabItem")
+        selected_tab = None
+        for tab in tab_items:
+            selected = False
+            try:
+                selected = bool(tab.iface_selection_item.CurrentIsSelected)
+            except Exception:
+                try:
+                    selected = bool(tab.is_selected())
+                except Exception:
+                    selected = False
+            if selected:
+                selected_tab = tab
+                break
+        if selected_tab is None and len(tab_items) == 1:
+            selected_tab = tab_items[0]
+        if selected_tab is None:
+            return {"status": "error", "msg": "selected terminal tab was not found"}
+        for child in selected_tab.children():
+            name = child.window_text() or ""
+            if re.search(r"(close tab|закрити вкладку)", name, re.IGNORECASE):
+                child.click_input()
+                return {
+                    "status": "ok",
+                    "method": "uia_selected_tab_close",
+                    "tab": selected_tab.window_text() or "",
+                    "button": name,
+                }
+        return {"status": "error", "msg": "selected terminal tab close button was not found"}
+    except Exception as exc:
+        return {"status": "error", "msg": str(exc)}
+
+
 @dataclass
 class SessionCandidate:
     provider: str
@@ -568,14 +613,22 @@ def _discover_native_powershell() -> list[dict[str, Any]]:
         return []
     rows: list[dict[str, Any]] = []
     try:
-        for info in list_sessions():
+        session_root = os.environ.get("WIZARD_PWSH_SESSION_ROOT", "").strip()
+        kwargs: dict[str, Any] = {}
+        if session_root:
+            kwargs["session_root"] = Path(session_root)
+            kwargs["include_stale"] = True
+        for info in list_sessions(**kwargs):
             rows.append({
                 "pid": int(getattr(info, "pid", 0) or 0),
                 "pipe": str(getattr(info, "pipe_name", "") or ""),
                 "cwd": str(getattr(info, "cwd", "") or ""),
                 "executable": str(getattr(info, "executable", "") or ""),
                 "started_at": str(getattr(info, "started_at", "") or ""),
+                "updated_at": str(getattr(info, "updated_at", "") or ""),
+                "session_path": str(getattr(info, "session_path", "") or ""),
                 "is_alive": bool(getattr(info, "is_alive", False)),
+                "protocol": int(getattr(info, "protocol", 0) or 0),
             })
     except Exception:
         return rows
@@ -688,7 +741,7 @@ def terminal_inventory(*, include_text: bool = False) -> dict[str, Any]:
                 "cwd": native.get("cwd") or "",
                 "executable": native.get("executable") or "",
                 "updated_at": native.get("updated_at") or "",
-                "started_at": native.get("startedAt") or "",
+                "started_at": native.get("started_at") or "",
                 "process_live": bool(process_index.get(pid)) if pid else False,
                 "session_path": native.get("session_path") or "",
             }
@@ -723,6 +776,7 @@ def guarded_close_tab(
     forbid_text: Sequence[str] = (),
     dry_run: bool = False,
     confirm: bool = False,
+    allow_managed_loop: bool = False,
 ) -> dict[str, Any]:
     if not confirm:
         return {"status": "refused", "msg": "pass --confirm-close-tab after reviewing the preview"}
@@ -739,7 +793,7 @@ def guarded_close_tab(
         "missing_required_text": missing,
         "matched_forbidden_text": forbidden,
     }
-    if hwnd in managed:
+    if hwnd in managed and not allow_managed_loop:
         payload["status"] = "refused"
         payload["msg"] = "refusing to close a managed loop replacement"
         return payload
@@ -770,6 +824,32 @@ def guarded_close_tab(
     payload["exists_after"] = _window_exists(hwnd)
     payload["required_text_still_visible"] = required_still_visible
     payload["text_changed"] = before_text != after_text
+    if closed.get("status") == "ok" and required_still_visible and _has_exited_terminal_ctrl_d_hint(after_text):
+        ctrl_d_closed = _run_json_command([sys.executable, str(dab), "send_keys", str(hwnd), "^d"], timeout=10)
+        time.sleep(1.0)
+        after_text = _window_text(hwnd) if _window_exists(hwnd) else ""
+        required_still_visible = [item for item in require_text if item and item.casefold() in after_text.casefold()]
+        payload["ctrl_d_close_result"] = ctrl_d_closed
+        payload["exists_after"] = _window_exists(hwnd)
+        payload["required_text_still_visible"] = required_still_visible
+        payload["text_changed"] = before_text != after_text
+        if ctrl_d_closed.get("status") != "ok":
+            payload["status"] = "error"
+            payload["msg"] = "exited-terminal Ctrl+D close shortcut failed; do not fall back to terminal window close or coordinate clicks"
+            return payload
+        if required_still_visible and _has_exited_terminal_ctrl_d_hint(after_text):
+            uia_closed = _click_selected_terminal_tab_close(hwnd)
+            time.sleep(1.0)
+            after_text = _window_text(hwnd) if _window_exists(hwnd) else ""
+            required_still_visible = [item for item in require_text if item and item.casefold() in after_text.casefold()]
+            payload["uia_close_result"] = uia_closed
+            payload["exists_after"] = _window_exists(hwnd)
+            payload["required_text_still_visible"] = required_still_visible
+            payload["text_changed"] = before_text != after_text
+            if uia_closed.get("status") != "ok":
+                payload["status"] = "error"
+                payload["msg"] = "selected-tab UI close failed; do not fall back to terminal window close or unguarded coordinate clicks"
+                return payload
     if closed.get("status") != "ok":
         payload["status"] = "error"
         payload["msg"] = "tab close shortcut failed; do not fall back to terminal window close or coordinate clicks"
@@ -1297,6 +1377,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--forbid-text", action="append", default=[])
             p.add_argument("--dry-run", action="store_true")
             p.add_argument("--confirm-close-tab", action="store_true")
+            p.add_argument("--allow-managed-loop", action="store_true")
         if name in {"resume", "resume-loop", "handoff", "attach-loop"}:
             p.add_argument("--dry-run", action="store_true")
             p.add_argument("--period", type=float, default=None, help="Loop period seconds; omit to use the wrapper default")
@@ -1339,6 +1420,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             forbid_text=args.forbid_text,
             dry_run=args.dry_run,
             confirm=args.confirm_close_tab,
+            allow_managed_loop=args.allow_managed_loop,
         )
         _print(payload, json_mode=args.json)
         return 0 if payload.get("status") in {"ok", "dry_run"} else 2
