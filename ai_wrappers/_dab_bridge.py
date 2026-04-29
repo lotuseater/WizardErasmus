@@ -529,6 +529,13 @@ def _native_pwsh_write_submit(pipe: str, text: str) -> bool:
     return _native_pwsh_verify_submitted_or_submit_queued(pipe, text)
 
 
+def _native_pwsh_submit_prompt(pipe: str) -> Dict:
+    result = _native_pwsh_write(pipe, "", submit=True)
+    if _console_write_ok(result):
+        return result
+    return _native_pwsh_write(pipe, "\r", submit=False)
+
+
 def _native_pwsh_prompt_still_contains(pipe: str, text: str) -> bool:
     value = (text or "").strip()
     if not value:
@@ -572,7 +579,7 @@ def _native_pwsh_verify_submitted_or_submit_queued(pipe: str, text: str) -> bool
         if not isinstance(snapshot, str):
             snapshot = _native_pwsh_text_from_response(result)
         if _native_pwsh_snapshot_prompt_contains(snapshot or "", text):
-            enter_result = _native_pwsh_write(pipe, "\r", submit=False)
+            enter_result = _native_pwsh_submit_prompt(pipe)
             if not _console_write_ok(enter_result):
                 return False
             for _ in range(8):
@@ -690,7 +697,7 @@ def build_dab_press_keys(
                 normalized = (keys or "").strip().lower()
                 payload = ""
                 if normalized in {"{enter}", "enter"}:
-                    payload = "\r"
+                    payload = ""
                 elif normalized in {"ctrl+u", "^u"}:
                     payload = "\x15"
                 elif normalized in {"^c", "ctrl+c"}:
@@ -702,11 +709,19 @@ def build_dab_press_keys(
                 if payload:
                     verify_prompt_change = normalized in {"{enter}", "enter", "ctrl+u", "^u"}
                     before_prompt = _native_pwsh_active_prompt(pipe) if verify_prompt_change else ""
-                    result = _native_pwsh_write(pipe, payload, submit=False)
+                    result = (
+                        _native_pwsh_submit_prompt(pipe)
+                        if normalized in {"{enter}", "enter"}
+                        else _native_pwsh_write(pipe, payload, submit=False)
+                    )
                     ok = _console_write_ok(result)
                     if ok and verify_prompt_change:
-                        time.sleep(0.15)
-                        ok = _native_pwsh_active_prompt(pipe).strip() != before_prompt.strip()
+                        ok = False
+                        for _ in range(8):
+                            time.sleep(0.15)
+                            if _native_pwsh_active_prompt(pipe).strip() != before_prompt.strip():
+                                ok = True
+                                break
                     if ok:
                         managed_terminal.update_session(
                             session_id,
@@ -906,7 +921,7 @@ def terminal_send_keys(
         normalized = (keys or "").strip().lower()
         payload = ""
         if normalized in {"{enter}", "enter"}:
-            payload = "\r"
+            payload = ""
         elif normalized in {"ctrl+u", "^u"}:
             payload = "\x15"
         elif normalized in {"^c", "ctrl+c"}:
@@ -915,8 +930,12 @@ def terminal_send_keys(
             payload = "\x1b[B"
         elif normalized in {"{up}", "up"}:
             payload = "\x1b[A"
-        if payload:
-            result = _native_pwsh_write(pipe, payload, submit=False)
+        if payload or normalized in {"{enter}", "enter"}:
+            result = (
+                _native_pwsh_submit_prompt(pipe)
+                if normalized in {"{enter}", "enter"}
+                else _native_pwsh_write(pipe, payload, submit=False)
+            )
             if _console_write_ok(result):
                 managed_terminal.update_session(
                     str(session["session_id"]),

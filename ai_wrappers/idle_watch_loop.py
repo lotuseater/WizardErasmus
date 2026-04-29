@@ -447,6 +447,15 @@ def menu_snapshot_signature(snapshot: str, decision: MenuDecision) -> str:
 
 
 _RIGHT_MARGIN_ARTIFACT = re.compile(r"[ \t]{8,}\S{1,3}$")
+_RIGHT_EDGE_PRIVATE_USE_ARTIFACT = re.compile(r"[\ue000-\uf8ff]+\s*$")
+
+
+def _strip_right_edge_artifact(line: str) -> str:
+    stripped = _RIGHT_MARGIN_ARTIFACT.sub("", line.rstrip()).rstrip()
+    stripped = _RIGHT_EDGE_PRIVATE_USE_ARTIFACT.sub("", stripped).rstrip()
+    while len(stripped) >= 100 and stripped and ord(stripped[-1]) > 127:
+        stripped = stripped[:-1].rstrip()
+    return stripped
 
 
 def _normalize_snapshot_for_change_detection(snapshot: str) -> str:
@@ -459,9 +468,7 @@ def _normalize_snapshot_for_change_detection(snapshot: str) -> str:
     """
     normalized: list[str] = []
     for raw_line in (snapshot or "").splitlines():
-        line = raw_line.rstrip()
-        line = _RIGHT_MARGIN_ARTIFACT.sub("", line).rstrip()
-        normalized.append(line)
+        normalized.append(_strip_right_edge_artifact(raw_line))
     return "\n".join(normalized).strip()
 
 
@@ -477,6 +484,7 @@ def active_prompt_text(snapshot: str) -> str:
     """Return text already queued at the active prompt, if visible."""
     text = current_prompt_region(snapshot)
     for line in reversed(text.splitlines()):
+        line = _strip_right_edge_artifact(line)
         match = re.match(r"^\s*[›>]\s+(.+?)\s*$", line)
         if match:
             value = match.group(1).strip()
@@ -873,14 +881,32 @@ def _wait_for_wizard_pwsh_pipe(
                 continue
             pid = int(info.get("pid") or 0)
             if pid > 0:
+                executable = str(info.get("executable") or "").strip()
+                if executable and not _is_wizard_pwsh_executable(executable):
+                    if session_id:
+                        try:
+                            managed_terminal.update_session(
+                                session_id,
+                                state="launch_failed",
+                                loop_target_pwsh_pipe=wanted,
+                                shell_executable=executable,
+                                shell_is_wizard_pwsh=False,
+                                launch_error="Exact target pipe belongs to non-Wizard PowerShell",
+                            )
+                        except Exception:
+                            pass
+                    return None
                 if session_id:
                     try:
-                        managed_terminal.update_session(
-                            session_id,
-                            process_pid=pid,
-                            loop_target_pwsh_pid=pid,
-                            loop_target_pwsh_pipe=wanted,
-                        )
+                        updates: dict[str, object] = {
+                            "process_pid": pid,
+                            "loop_target_pwsh_pid": pid,
+                            "loop_target_pwsh_pipe": wanted,
+                        }
+                        if executable:
+                            updates["shell_executable"] = executable
+                            updates["shell_is_wizard_pwsh"] = _is_wizard_pwsh_executable(executable)
+                        managed_terminal.update_session(session_id, **updates)
                     except Exception:
                         pass
                 return pid
@@ -1221,6 +1247,24 @@ def _build_wizard_pwsh_injector(
             return False
         return bool(re.search(r"(?:^|\n)\s*[›>](?:\s+\S|\s*$)", region))
 
+    def _write_ok(resp: object) -> bool:
+        return isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
+
+    def _submit_prompt() -> bool:
+        # The wizard-pwsh submit verb emits the Enter key events expected by
+        # TUIs. A raw "\r" can become prompt text/newline and leave "go on"
+        # visibly queued.
+        try:
+            resp = client.write("", submit=True)
+        except Exception:
+            return False
+        if _write_ok(resp):
+            return True
+        try:
+            return _write_ok(client.write("\r", submit=False))
+        except Exception:
+            return False
+
     def _verify_submitted_or_submit_queued(payload: str) -> bool:
         for _ in range(8):
             snapshot = _read_text()
@@ -1228,11 +1272,7 @@ def _build_wizard_pwsh_injector(
                 post_submit_sleep(0.15)
                 continue
             if _snapshot_prompt_contains(snapshot, payload):
-                enter_resp = client.write("\r", submit=False)
-                if not (
-                    isinstance(enter_resp, dict)
-                    and enter_resp.get("status") in (None, "ok", "success")
-                ):
+                if not _submit_prompt():
                     return False
                 for _ in range(8):
                     post_submit_sleep(0.15)
@@ -1306,11 +1346,28 @@ def _build_wizard_pwsh_key_sender(
 
     def send(keys: str) -> bool:
         normalized = (keys or "").strip().lower()
-        verify_prompt_change = False
         if normalized in {"{enter}", "enter"}:
-            payload = "\r"
-            verify_prompt_change = True
-        elif normalized in {"ctrl+u", "^u"}:
+            before_prompt = _active_prompt_text()
+            try:
+                resp = client.write("", submit=True)
+            except Exception:
+                return False
+            ok = isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
+            if not ok:
+                try:
+                    resp = client.write("\r", submit=False)
+                except Exception:
+                    return False
+                ok = isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
+            if not ok:
+                return False
+            for _ in range(8):
+                time.sleep(0.15)
+                if _active_prompt_text().strip() != before_prompt.strip():
+                    return True
+            return False
+        verify_prompt_change = False
+        if normalized in {"ctrl+u", "^u"}:
             payload = "\x15"
             verify_prompt_change = True
         elif normalized in {"^c", "ctrl+c"}:
@@ -2502,16 +2559,81 @@ def _powershell_encoded_command(script: str) -> str:
     return base64.b64encode(script.encode("utf-16le")).decode("ascii")
 
 
-def _default_wizard_pwsh_exe() -> str:
+def _wizard_pwsh_candidate_paths() -> list[Path]:
+    candidates: list[Path] = []
     explicit = os.environ.get("WIZARD_PWSH_EXE", "").strip()
     if explicit:
-        return explicit
+        candidates.append(Path(explicit).expanduser())
     userprofile = os.environ.get("USERPROFILE", "")
     if userprofile:
-        candidate = Path(userprofile) / "bin" / "pwsh.exe"
-        if candidate.is_file():
+        home = Path(userprofile)
+        candidates.extend(
+            [
+                home
+                / "Documents"
+                / "GitHub"
+                / "PowerShell"
+                / "src"
+                / "powershell-win-core"
+                / "bin"
+                / "Release"
+                / "net11.0"
+                / "win7-x64"
+                / "publish"
+                / "pwsh.exe",
+                home
+                / "Documents"
+                / "GitHub"
+                / "PowerShell"
+                / "src"
+                / "powershell-win-core"
+                / "bin"
+                / "Debug"
+                / "net11.0"
+                / "win7-x64"
+                / "publish"
+                / "pwsh.exe",
+                home / "bin" / "pwsh.exe",
+            ]
+        )
+    return candidates
+
+
+def _is_wizard_pwsh_executable(path_text: str) -> bool:
+    raw = str(path_text or "").strip()
+    if not raw:
+        return False
+    try:
+        normalized = os.path.normcase(os.path.normpath(str(Path(raw).expanduser())))
+    except (OSError, ValueError):
+        normalized = os.path.normcase(os.path.normpath(raw))
+    userprofile = os.environ.get("USERPROFILE", "")
+    if userprofile:
+        user_bin = os.path.normcase(os.path.normpath(str(Path(userprofile) / "bin" / "pwsh.exe")))
+        if normalized == user_bin:
+            return True
+    marker = os.path.normcase(os.path.normpath(r"Documents\GitHub\PowerShell"))
+    return marker in normalized and normalized.endswith(os.path.normcase(os.path.normpath(r"pwsh.exe")))
+
+
+def _default_wizard_pwsh_exe() -> str:
+    explicit = os.environ.get("WIZARD_PWSH_EXE", "").strip()
+    explicit_path = Path(explicit).expanduser() if explicit else None
+    if explicit_path is not None:
+        explicit_text = str(explicit_path)
+        try:
+            explicit_exists = explicit_path.is_file()
+        except OSError:
+            explicit_exists = False
+        if _is_wizard_pwsh_executable(explicit_text) or not explicit_exists:
+            return explicit_text
+
+    for candidate in _wizard_pwsh_candidate_paths():
+        if explicit_path is not None and candidate == explicit_path:
+            continue
+        if candidate.is_file() and _is_wizard_pwsh_executable(str(candidate)):
             return str(candidate)
-    return "pwsh"
+    return ""
 
 
 def _pwsh_command_with_control_env(pwsh_exe: str, launch_script: str) -> list[str]:
@@ -2627,7 +2749,7 @@ def _loop_uses_current_wt_window(loop_args: Sequence[str]) -> bool:
         return False
     if raw in {"1", "true", "yes", "on"}:
         return True
-    return _running_inside_windows_terminal_tab() or _loop_has_flag(loop_args, "--same-window")
+    return _running_inside_windows_terminal_tab()
 
 
 def _build_wt_new_tab_command(
@@ -2790,9 +2912,8 @@ def _cmdlet_spawn_enabled() -> bool:
     """Default-on gate for `Start-WizardManagedTerminal` shell-out.
 
     Returns True unless `WIZARD_USE_MANAGED_TERMINAL_CMDLET=0` is set
-    explicitly. On any cmdlet failure the caller silently falls back
-    to the legacy in-process spawn path so loops keep working even on
-    hosts that haven't pulled the new wizard PowerShell module.
+    explicitly. Normal runtime callers fail closed on cmdlet failure so
+    loops do not silently fall back to a stock shell.
     """
     if os.name != "nt":
         return False  # cmdlet ships only on Windows
@@ -2905,13 +3026,15 @@ def _launch_pwsh_for_loop(
         capabilities=["read_text", "write_input", "send_keys", f"semantic_{provider}"],
         semantic_adapter=provider,
     )
+    pwsh_exe = _default_wizard_pwsh_exe()
     # Default path 2026-04-29: shell out to `Start-WizardManagedTerminal`
     # in the wizard PowerShell module. This is the preferred controlled-
     # session launcher because the target shell owns a native control pipe
     # from process startup. Kill-switch: `WIZARD_USE_MANAGED_TERMINAL_CMDLET=0`.
-    # On cmdlet failure we fall through to the legacy spawn path so loops
-    # keep working on hosts that haven't pulled the wizard module yet.
-    if popen_factory is None and _cmdlet_spawn_enabled() and not current_window:
+    # On cmdlet failure we fail closed in the normal runtime path. A fallback
+    # through stock shells or cmd.exe can create a tab that looks alive but
+    # cannot receive exact wizard-pwsh delivery.
+    if popen_factory is None and _cmdlet_spawn_enabled():
         cmdlet_env = {
             str(key): str(value)
             for key, value in (env or {}).items()
@@ -2937,6 +3060,38 @@ def _launch_pwsh_for_loop(
             cmdlet_window = str(cmdlet_result.get("WtWindow") or cmdlet_result.get("wtWindow") or "")
             cmdlet_hwnd = cmdlet_result.get("Hwnd") or cmdlet_result.get("hwnd") or cmdlet_result.get("WindowHwnd")
             cmdlet_pipe = str(cmdlet_result.get("Pipe") or cmdlet_result.get("pipe") or "").strip()
+            cmdlet_display_host = str(
+                cmdlet_result.get("TerminalDisplayHost") or
+                cmdlet_result.get("terminalDisplayHost") or
+                cmdlet_result.get("DisplayHost") or
+                cmdlet_result.get("displayHost") or
+                ""
+            ).strip()
+            cmdlet_wt_exe = str(cmdlet_result.get("WtExe") or cmdlet_result.get("wtExe") or "").strip()
+            cmdlet_wt_window_target = str(
+                cmdlet_result.get("WtWindowTarget") or
+                cmdlet_result.get("wtWindowTarget") or
+                cmdlet_window
+            ).strip()
+            cmdlet_wt_tab_title = str(
+                cmdlet_result.get("WtTabTitle") or
+                cmdlet_result.get("wtTabTitle") or
+                launch_title
+            ).strip()
+            cmdlet_wt_commandline = str(
+                cmdlet_result.get("WtCommandLine") or
+                cmdlet_result.get("wtCommandLine") or
+                ""
+            ).strip()
+            cmdlet_shell_executable = str(
+                cmdlet_result.get("ShellExecutable") or
+                cmdlet_result.get("shellExecutable") or
+                cmdlet_result.get("PwshExe") or
+                cmdlet_result.get("pwshExe") or
+                pwsh_exe
+            ).strip()
+            if not cmdlet_display_host and str(cmdlet_channel).startswith("wt_"):
+                cmdlet_display_host = "windows_terminal"
             session_updates: dict[str, object] = {
                 "process_pid": cmdlet_pid,
                 "state": "launch_requested",
@@ -2944,7 +3099,20 @@ def _launch_pwsh_for_loop(
                 "wt_window_id": cmdlet_window,
                 "spawn_via": "start_wizard_managed_terminal",
                 "same_window": bool(current_window),
+                "shell_executable": cmdlet_shell_executable,
+                "shell_is_wizard_pwsh": _is_wizard_pwsh_executable(cmdlet_shell_executable),
             }
+            if cmdlet_display_host:
+                session_updates["terminal_display_host"] = cmdlet_display_host
+            if cmdlet_shell_executable:
+                session_updates["pwsh_exe"] = cmdlet_shell_executable
+            if cmdlet_display_host == "windows_terminal":
+                session_updates["wt_window_target"] = cmdlet_wt_window_target
+                session_updates["wt_tab_title"] = cmdlet_wt_tab_title
+                if cmdlet_wt_exe:
+                    session_updates["wt_exe"] = cmdlet_wt_exe
+                if cmdlet_wt_commandline:
+                    session_updates["wt_commandline"] = cmdlet_wt_commandline
             if os.name == "nt":
                 session_updates["loop_target_pwsh_pipe"] = cmdlet_pipe or cmdlet_env.get("WIZARD_PWSH_CONTROL_PIPE", "")
             if cmdlet_hwnd is not None:
@@ -2958,6 +3126,14 @@ def _launch_pwsh_for_loop(
                 merged.update(updated)
                 return merged
             return session
+        managed_terminal.update_session(
+            str(session["session_id"]),
+            state="launch_failed",
+            spawn_via="start_wizard_managed_terminal",
+            launch_error="Start-WizardManagedTerminal failed; refusing legacy stock-shell fallback",
+            same_window=bool(current_window),
+        )
+        raise RuntimeError("Start-WizardManagedTerminal failed; refusing legacy stock-shell fallback")
 
     launch_script = _build_pwsh_launch_script(
         command_name,
@@ -2978,21 +3154,39 @@ def _launch_pwsh_for_loop(
         # and write the parent loop instead of the new Codex/Claude window.
         launch_env["WIZARD_PWSH_CONTROL_PIPE"] = _loop_control_pipe_name(str(session["session_id"]))
     popen_kwargs = {"env": launch_env}
-    pwsh_exe = _default_wizard_pwsh_exe()
+    if os.name == "nt" and not pwsh_exe:
+        managed_terminal.update_session(
+            str(session["session_id"]),
+            state="launch_failed",
+            launch_error="Wizard PowerShell executable not found",
+            same_window=bool(current_window),
+        )
+        raise RuntimeError("Wizard PowerShell executable not found")
+    if os.name == "nt" and popen_factory is None and not _is_wizard_pwsh_executable(pwsh_exe):
+        managed_terminal.update_session(
+            str(session["session_id"]),
+            state="launch_failed",
+            launch_error=f"Refusing non-Wizard PowerShell executable: {pwsh_exe}",
+            shell_executable=pwsh_exe,
+            shell_is_wizard_pwsh=False,
+            same_window=bool(current_window),
+        )
+        raise RuntimeError(f"Refusing non-Wizard PowerShell executable: {pwsh_exe}")
     wt_exe = (wt_exe_resolver or resolve_wt_exe)() if not new_window else None
     spawn_mode = "new_console"
     spawned_wt_window = ""
     if os.name == "nt" and not new_window and wt_exe:
+        wt_window_target = "0" if current_window else wt_window
         command = _build_wt_new_tab_command(
             pwsh_exe=pwsh_exe,
             launch_script=launch_script,
             title=launch_title,
             cwd=os.getcwd(),
-            wt_window="0" if current_window else wt_window,
+            wt_window=wt_window_target,
             wt_exe=wt_exe,
         )
         spawn_mode = "wt_current_tab" if current_window else "wt_new_tab"
-        spawned_wt_window = "0" if current_window else wt_window
+        spawned_wt_window = wt_window_target
         # wt.exe is fire-and-forget; its own pid is the launcher, the real
         # pwsh child runs under the WindowsTerminal.exe process tree.
     elif os.name == "nt" and visible_terminal:
@@ -3004,20 +3198,30 @@ def _launch_pwsh_for_loop(
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
         command = _pwsh_command_with_control_env(pwsh_exe, launch_script) if os.name == "nt" else [pwsh_exe, "-NoLogo", "-Command", launch_script]
         if os.name == "nt":
-            conhost = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "system32" / "conhost.exe"
-            if conhost.is_file():
-                command = _cmd_env_wrapper(command)
-                command = [str(conhost), *command]
-                popen_kwargs.pop("creationflags", None)
+            popen_kwargs.setdefault("creationflags", getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
     proc = launcher(command, **popen_kwargs)
+    session_updates = {
+        "process_pid": int(getattr(proc, "pid", 0) or 0),
+        "state": "launch_requested",
+        "spawn_mode": spawn_mode,
+        "wt_window_id": spawned_wt_window,
+        "loop_target_pwsh_pipe": launch_env.get("WIZARD_PWSH_CONTROL_PIPE", ""),
+        "same_window": bool(current_window),
+        "shell_executable": pwsh_exe,
+        "shell_is_wizard_pwsh": _is_wizard_pwsh_executable(pwsh_exe),
+    }
+    if os.name == "nt" and not new_window and wt_exe and spawn_mode.startswith("wt_"):
+        session_updates.update({
+            "terminal_display_host": "windows_terminal",
+            "wt_exe": str(wt_exe),
+            "wt_window_target": spawned_wt_window,
+            "wt_tab_title": launch_title,
+            "wt_commandline": subprocess.list2cmdline([str(item) for item in command]),
+            "spawn_via": "windows_terminal",
+        })
     updated = managed_terminal.update_session(
         str(session["session_id"]),
-        process_pid=int(getattr(proc, "pid", 0) or 0),
-        state="launch_requested",
-        spawn_mode=spawn_mode,
-        wt_window_id=spawned_wt_window,
-        loop_target_pwsh_pipe=launch_env.get("WIZARD_PWSH_CONTROL_PIPE", ""),
-        same_window=bool(current_window),
+        **session_updates,
     )
     if isinstance(updated, dict):
         merged = dict(session)

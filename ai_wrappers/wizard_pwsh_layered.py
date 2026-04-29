@@ -310,6 +310,21 @@ def build_wizard_pwsh_injector(
             return False
         return bool(re.search(r"(?:^|\n)\s*[›>](?:\s+\S|\s*$)", region))
 
+    def _write_ok(resp: object) -> bool:
+        return isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
+
+    def _submit_prompt() -> bool:
+        try:
+            resp = client.write("", submit=True)
+        except Exception:
+            return False
+        if _write_ok(resp):
+            return True
+        try:
+            return _write_ok(client.write("\r", submit=False))
+        except Exception:
+            return False
+
     def _verify_submitted_or_submit_queued(payload: str) -> bool:
         for _ in range(8):
             snapshot = _read_text()
@@ -317,11 +332,7 @@ def build_wizard_pwsh_injector(
                 post_submit_sleep(0.15)
                 continue
             if _snapshot_prompt_contains(snapshot, payload):
-                enter_resp = client.write("\r", submit=False)
-                if not (
-                    isinstance(enter_resp, dict)
-                    and enter_resp.get("status") in (None, "ok", "success")
-                ):
+                if not _submit_prompt():
                     return False
                 for _ in range(8):
                     post_submit_sleep(0.15)
