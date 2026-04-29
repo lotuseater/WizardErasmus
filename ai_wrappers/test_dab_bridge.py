@@ -184,7 +184,11 @@ def test_build_dab_injector_native_powershell_sends_enter_when_prompt_still_has_
         "_native_pwsh_write",
         lambda pipe, text, submit: calls.append((pipe, text, submit)) or {"status": "ok", "written": len(text)},
     )
-    monkeypatch.setattr(dab_bridge, "_native_pwsh_read", lambda pipe: {"status": "ok", "text": "Codex\n› go on"})
+    reads = iter([
+        {"status": "ok", "text": "Codex\n› go on"},
+        {"status": "ok", "text": "Codex\nWorking..."},
+    ])
+    monkeypatch.setattr(dab_bridge, "_native_pwsh_read", lambda pipe: next(reads))
     monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
     monkeypatch.setattr(
         dab_bridge,

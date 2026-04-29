@@ -488,32 +488,9 @@ def active_prompt_text(snapshot: str) -> str:
     return ""
 
 
-_CODEX_WELCOME_SUGGESTION = re.compile(
-    r"^(?:run\s+/review\s+on\s+my\s+current\s+changes|"
-    r"improve\s+documentation\s+in\s+@filename|"
-    r"find\s+and\s+fix\s+a\s+bug\s+in\s+@filename)$",
-    re.IGNORECASE,
-)
-
-
 def effective_active_prompt_text(snapshot: str) -> str:
-    """Return queued prompt text, excluding Codex welcome suggestions.
-
-    New Codex builds render rotating examples after the prompt marker (for
-    example "Run /review on my current changes"). They look like typed input
-    to simple text extraction, but they are placeholders; clearing them can
-    stall background key delivery and prevent the loop's first "go on".
-    """
-    value = active_prompt_text(snapshot)
-    if not value:
-        return ""
-    if (
-        _CODEX_WELCOME_SUGGESTION.match(value)
-        and re.search(r"OpenAI\s+Codex|>\_\s+OpenAI\s+Codex", snapshot, re.IGNORECASE)
-        and re.search(r"\bTip:\s+GPT|Learn\s+more:\s+https://openai", snapshot, re.IGNORECASE)
-    ):
-        return ""
-    return value
+    """Return text already queued at the active prompt, if visible."""
+    return active_prompt_text(snapshot)
 
 
 def _is_loop_owned_prompt_text(value: str, nudge: str) -> bool:
@@ -1201,7 +1178,13 @@ def _build_wizard_pwsh_injector(
 
     def _read_text() -> str:
         try:
-            resp = client.read(max_lines=20)
+            read_structured = getattr(client, "read_structured", None)
+            if callable(read_structured):
+                resp = read_structured(max_lines=120)
+                if isinstance(resp, dict) and resp.get("status") == "error":
+                    resp = client.read(max_lines=120)
+            else:
+                resp = client.read(max_lines=120)
         except Exception:
             return ""
         if not isinstance(resp, dict):
@@ -1211,7 +1194,13 @@ def _build_wizard_pwsh_injector(
             return text
         lines = resp.get("lines")
         if isinstance(lines, list):
-            return "\n".join(str(line) for line in lines)
+            rendered: list[str] = []
+            for line in lines:
+                if isinstance(line, dict):
+                    rendered.append(str(line.get("text") or ""))
+                else:
+                    rendered.append(str(line))
+            return "\n".join(rendered)
         return ""
 
     def _pending_prompt_still_contains(payload: str) -> bool:
@@ -1220,8 +1209,40 @@ def _build_wizard_pwsh_injector(
         snapshot = _read_text()
         if not snapshot:
             return False
+        return _snapshot_prompt_contains(snapshot, payload)
+
+    def _snapshot_prompt_contains(snapshot: str, payload: str) -> bool:
         active = effective_active_prompt_text(snapshot)
         return bool(active and payload.strip() in active)
+
+    def _prompt_visible(snapshot: str) -> bool:
+        region = current_prompt_region(snapshot)
+        if re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", region, re.IGNORECASE):
+            return False
+        return bool(re.search(r"(?:^|\n)\s*[›>](?:\s+\S|\s*$)", region))
+
+    def _verify_submitted_or_submit_queued(payload: str) -> bool:
+        for _ in range(8):
+            snapshot = _read_text()
+            if not snapshot:
+                post_submit_sleep(0.15)
+                continue
+            if _snapshot_prompt_contains(snapshot, payload):
+                enter_resp = client.write("\r", submit=False)
+                if not (
+                    isinstance(enter_resp, dict)
+                    and enter_resp.get("status") in (None, "ok", "success")
+                ):
+                    return False
+                for _ in range(8):
+                    post_submit_sleep(0.15)
+                    if not _pending_prompt_still_contains(payload):
+                        return True
+                return False
+            if not _prompt_visible(snapshot):
+                return True
+            post_submit_sleep(0.15)
+        return False
 
     def deliver(text: str) -> bool:
         if not text:
@@ -1235,13 +1256,7 @@ def _build_wizard_pwsh_injector(
             ok = isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
             if ok:
                 post_submit_sleep(0.15)
-                if _pending_prompt_still_contains(payload):
-                    enter_resp = client.write("\r", submit=False)
-                    enter_ok = (
-                        isinstance(enter_resp, dict)
-                        and enter_resp.get("status") in (None, "ok", "success")
-                    )
-                    ok = ok and enter_ok
+                ok = _verify_submitted_or_submit_queued(payload)
             return bool(ok)
         except Exception:
             return False
@@ -1273,12 +1288,31 @@ def _build_wizard_pwsh_key_sender(
     except Exception:
         return None
 
+    def _active_prompt_text() -> str:
+        try:
+            resp = client.read(max_lines=20)
+        except Exception:
+            return ""
+        if not isinstance(resp, dict):
+            return ""
+        text = resp.get("text")
+        if not isinstance(text, str):
+            lines = resp.get("lines")
+            if isinstance(lines, list):
+                text = "\n".join(str(line) for line in lines)
+            else:
+                text = ""
+        return effective_active_prompt_text(text)
+
     def send(keys: str) -> bool:
         normalized = (keys or "").strip().lower()
+        verify_prompt_change = False
         if normalized in {"{enter}", "enter"}:
             payload = "\r"
+            verify_prompt_change = True
         elif normalized in {"ctrl+u", "^u"}:
             payload = "\x15"
+            verify_prompt_change = True
         elif normalized in {"^c", "ctrl+c"}:
             payload = "\x03"
         elif normalized in {"{down}", "down"}:
@@ -1289,11 +1323,17 @@ def _build_wizard_pwsh_key_sender(
             payload = "\x1b[Z"
         else:
             return False
+        before_prompt = _active_prompt_text() if verify_prompt_change else ""
         try:
             resp = client.write(payload, submit=False)
         except Exception:
             return False
-        return isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
+        ok = isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
+        if not ok or not verify_prompt_change:
+            return ok
+        time.sleep(0.15)
+        after_prompt = _active_prompt_text()
+        return after_prompt.strip() != before_prompt.strip()
 
     return send
 
@@ -1763,10 +1803,16 @@ class IdleWatchLoop:
             self.effective_poll_period(),
             max(0.0, float(self.prompt_idle_timeout or 0.0)),
         )
+        poll_delay = self.effective_poll_period()
+        if self.baseline is not None and self._looks_like_idle_prompt(self.baseline):
+            prompt_delay = max(0.0, float(self.prompt_idle_timeout or 0.0))
+            if prompt_delay > 0.0:
+                poll_delay = min(poll_delay, prompt_delay)
+
         if first_observation and initial_check_age >= initial_check_threshold:
             current = self.baseline
         else:
-            self.sleep_fn(self.effective_poll_period())
+            self.sleep_fn(poll_delay)
             current = self.observer()
         terminal_state = classify_terminal_state(current, self.menu_detector, self.provider)
         # Fix 4: post-wake retry — even before the rate_limit check, if a
@@ -2550,11 +2596,7 @@ def _loop_uses_current_wt_window(loop_args: Sequence[str]) -> bool:
         return False
     if raw in {"1", "true", "yes", "on"}:
         return True
-    if os.environ.get("WT_SESSION"):
-        return True
-    if _loop_has_flag(loop_args, "--same-window"):
-        return False
-    return False
+    return _loop_has_flag(loop_args, "--same-window")
 
 
 def _build_wt_new_tab_command(
@@ -2755,7 +2797,7 @@ def _launch_pwsh_for_loop(
     # from process startup. Kill-switch: `WIZARD_USE_MANAGED_TERMINAL_CMDLET=0`.
     # On cmdlet failure we fall through to the legacy spawn path so loops
     # keep working on hosts that haven't pulled the wizard module yet.
-    if popen_factory is None and _cmdlet_spawn_enabled():
+    if popen_factory is None and _cmdlet_spawn_enabled() and not current_window:
         cmdlet_env = {
             str(key): str(value)
             for key, value in (env or {}).items()
@@ -3712,8 +3754,8 @@ def maybe_send_initial_nudge(
             injector("{ENTER}")
         return True
     if prompt_text and prompt_clear_keys and press_keys is not None:
-        status("Clear stale prompt text")
-        press_keys(prompt_clear_keys)
+        status("Initial prompt text visible; leave it for idle-timeout handling")
+        return False
     effective_plan_keys = plan_mode_enter_keys
     effective_plan_prefix = plan_mode_prefix
     if use_provider_plan_mode and not effective_plan_keys and not effective_plan_prefix:

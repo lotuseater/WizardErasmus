@@ -611,7 +611,7 @@ def test_nudge_clears_stale_prompt_text_before_typing_go_on():
     injections: list[str] = []
     keypresses: list[str] = []
     loop = IdleWatchLoop(
-        observer=_sequence_observer(["› Run /review on my current changes"] * 20),
+        observer=_sequence_observer(["› please inspect the failing import path"] * 20),
         injector=lambda text: injections.append(text),
         press_keys=lambda keys: keypresses.append(keys),
         period=1.0,
@@ -627,24 +627,26 @@ def test_nudge_clears_stale_prompt_text_before_typing_go_on():
     assert injections == ["/plan", "go on"]
 
 
-def test_nudge_does_not_clear_codex_welcome_suggestion_before_go_on():
+def test_prompt_text_tip_is_cleared_only_after_idle_timeout():
     clock = FakeClock()
     injections: list[str] = []
     keypresses: list[str] = []
     loop = IdleWatchLoop(
-        observer=_sequence_observer([CODEX_WELCOME_SUGGESTION_SNAPSHOT] * 20),
+        observer=_sequence_observer(["Codex ready\n› Summarize recent commits"] * 20),
         injector=lambda text: injections.append(text),
         press_keys=lambda keys: keypresses.append(keys),
-        period=1.0,
+        period=300.0,
         plan_mode_prefix="/plan",
         prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+        prompt_idle_timeout=60.0,
         clock=clock.monotonic,
         sleep_fn=clock.sleep,
     )
 
     loop.run(max_ticks=1)
 
-    assert keypresses == []
+    assert clock.now == 60.5
+    assert keypresses == ["ctrl+u"]
     assert injections == ["/plan", "go on"]
 
 
@@ -1719,6 +1721,8 @@ def test_run_wrapper_loop_registers_claude_provider(monkeypatch):
         return {"session_id": "claude-loop-1", "window_title": kwargs["window_title"]}
 
     monkeypatch.setattr(iwl, "run_cli", fake_run_cli)
+    monkeypatch.setenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", "0")
+    monkeypatch.setenv("WIZARD_LOOP_USE_CURRENT_WT", "0")
     monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
     monkeypatch.setattr(iwl.managed_terminal, "create_session", fake_create_session)
     monkeypatch.setattr(iwl.managed_terminal, "update_session", lambda session_id, **updates: {"session_id": session_id, **updates})
@@ -1992,6 +1996,8 @@ def test_run_wrapper_loop_leaves_bare_resume_picker_even_with_active_session(mon
         "run_cli",
         lambda argv: (run_cli_calls.__setitem__("args", list(argv)), 0)[1],
     )
+    monkeypatch.setenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", "0")
+    monkeypatch.setenv("WIZARD_LOOP_USE_CURRENT_WT", "0")
     monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *args, **kwargs: True)
     monkeypatch.setattr(iwl, "wait_for_codex_session_ready", lambda *args, **kwargs: True)
     monkeypatch.setattr(iwl, "ensure_project_trust", lambda *_args, **_kwargs: True)
@@ -2037,6 +2043,8 @@ def test_run_wrapper_loop_leaves_bare_resume_picker_when_no_active_session(monke
         "run_cli",
         lambda argv: (run_cli_calls.__setitem__("args", list(argv)), 0)[1],
     )
+    monkeypatch.setenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", "0")
+    monkeypatch.setenv("WIZARD_LOOP_USE_CURRENT_WT", "0")
     monkeypatch.setattr(iwl, "wait_for_window_hwnd", lambda *args, **kwargs: 777)
     monkeypatch.setattr(iwl.managed_terminal, "create_session", lambda **kwargs: {"session_id": "sess-1", "window_title": kwargs["window_title"]})
     monkeypatch.setattr(iwl.managed_terminal, "update_session", lambda session_id, **updates: {"session_id": session_id, **updates})
@@ -2132,7 +2140,7 @@ def test_maybe_send_initial_nudge_sends_plan_prefix_then_nudge():
     assert sleeps == [0.5]
 
 
-def test_maybe_send_initial_nudge_clears_stale_prompt_text():
+def test_maybe_send_initial_nudge_waits_when_prompt_text_is_visible():
     injections: list[str] = []
     keypresses: list[str] = []
 
@@ -2145,12 +2153,12 @@ def test_maybe_send_initial_nudge_clears_stale_prompt_text():
         sleep_fn=lambda _seconds: None,
     )
 
-    assert sent is True
-    assert keypresses == ["ctrl+u"]
-    assert injections == ["/plan", "go on"]
+    assert sent is False
+    assert keypresses == []
+    assert injections == []
 
 
-def test_maybe_send_initial_nudge_does_not_clear_codex_welcome_suggestion():
+def test_maybe_send_initial_nudge_waits_on_codex_welcome_suggestion():
     injections: list[str] = []
     keypresses: list[str] = []
 
@@ -2163,9 +2171,9 @@ def test_maybe_send_initial_nudge_does_not_clear_codex_welcome_suggestion():
         sleep_fn=lambda _seconds: None,
     )
 
-    assert sent is True
+    assert sent is False
     assert keypresses == []
-    assert injections == ["/plan", "go on"]
+    assert injections == []
 
 
 def test_maybe_send_initial_nudge_submits_loop_owned_prompt_text():
@@ -2387,19 +2395,20 @@ def test_run_cli_no_plan_mode_prompt_disables_plan_entry(no_real_sleep, monkeypa
     assert captured["initial_in_plan"] is False
 
 
-def test_loop_uses_current_wt_window_defaults_inside_windows_terminal(monkeypatch):
+def test_loop_uses_current_wt_window_requires_explicit_request(monkeypatch):
     monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
     monkeypatch.delenv("WIZARD_LOOP_USE_CURRENT_WT", raising=False)
     monkeypatch.setenv("WT_SESSION", "controller-tab")
-    assert iwl._loop_uses_current_wt_window([]) is True
+    assert iwl._loop_uses_current_wt_window([]) is False
     assert iwl._loop_uses_current_wt_window(["--new-window"]) is False
     assert iwl._loop_uses_current_wt_window(["--wt-window", "wizard-loops"]) is False
+    assert iwl._loop_uses_current_wt_window(["--same-window"]) is True
 
     monkeypatch.delenv("WT_SESSION", raising=False)
     assert iwl._loop_uses_current_wt_window([]) is False
-    assert iwl._loop_uses_current_wt_window(["--same-window"]) is False
-    monkeypatch.setenv("WIZARD_LOOP_USE_CURRENT_WT", "1")
     assert iwl._loop_uses_current_wt_window(["--same-window"]) is True
+    monkeypatch.setenv("WIZARD_LOOP_USE_CURRENT_WT", "1")
+    assert iwl._loop_uses_current_wt_window([]) is True
 
 
 def test_loop_uses_current_wt_window_honors_env_opt_out(monkeypatch):
@@ -2711,6 +2720,8 @@ def test_run_wrapper_loop_default_uses_new_console_even_when_wt_available(monkey
     monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
     # Pretend wt.exe is on PATH at a known location.
     monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: r"C:\tools\wt.exe")
+    monkeypatch.setenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", "0")
+    monkeypatch.setenv("WIZARD_LOOP_USE_CURRENT_WT", "0")
     monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
     monkeypatch.setenv("WIZARD_PWSH_CONTROL_PIPE", "wizard-loop-parent-driver")
     monkeypatch.delenv("WIZARD_LOOP_WT_WINDOW", raising=False)
@@ -2742,7 +2753,7 @@ def test_run_wrapper_loop_default_uses_new_console_even_when_wt_available(monkey
     assert spawn_modes[0]["loop_target_pwsh_pipe"] == "wizard-loop-sess-tab"
 
 
-def test_run_wrapper_loop_uses_current_wt_window_when_launched_inside_wt(monkeypatch):
+def test_run_wrapper_loop_uses_current_wt_window_when_requested(monkeypatch):
     launched: dict = {}
     session_updates: list = []
     import ai_wrappers.idle_watch_loop as iwl
@@ -2762,6 +2773,7 @@ def test_run_wrapper_loop_uses_current_wt_window_when_launched_inside_wt(monkeyp
     monkeypatch.setenv("WT_SESSION", "controller-tab")
     monkeypatch.delenv("WIZARD_LOOP_USE_CURRENT_WT", raising=False)
     monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", "0")
     monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
     monkeypatch.setattr(
         iwl.managed_terminal,
@@ -2776,7 +2788,7 @@ def test_run_wrapper_loop_uses_current_wt_window_when_launched_inside_wt(monkeyp
     monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
 
     rc = run_wrapper_loop(
-        ["--provider", "claude", "--no-bootstrap"],
+        ["--provider", "claude", "--no-bootstrap", "--same-window"],
         child_args=[],
         command_name="claude",
         popen_factory=FakePopen,
@@ -3822,6 +3834,29 @@ def test_run_cli_without_recorded_pwsh_handle_does_not_scan_for_pid(monkeypatch)
 
 def test_build_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
     calls: list[tuple[str, bool]] = []
+    reads = iter([
+        {"text": "Codex\n› go on"},
+        {"text": "Codex\nWorking..."},
+    ])
+
+    class FakeClient:
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok"}
+
+        def read(self, max_lines=20):
+            return next(reads)
+
+    inject = iwl._build_wizard_pwsh_injector(
+        12345, client_factory=lambda _pid: FakeClient(), post_submit_sleep=lambda _s: None,
+    )
+    assert inject is not None
+    assert inject("go on") is True
+    assert calls == [("go on", True), ("\r", False)]
+
+
+def test_build_wizard_pwsh_injector_returns_false_when_submit_leaves_prompt_queued():
+    calls: list[tuple[str, bool]] = []
 
     class FakeClient:
         def write(self, text, submit=False):
@@ -3835,7 +3870,7 @@ def test_build_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
         12345, client_factory=lambda _pid: FakeClient(), post_submit_sleep=lambda _s: None,
     )
     assert inject is not None
-    assert inject("go on") is True
+    assert inject("go on") is False
     assert calls == [("go on", True), ("\r", False)]
 
 
@@ -3851,11 +3886,20 @@ def test_build_wizard_pwsh_injector_returns_false_on_write_failure():
 
 def test_build_wizard_pwsh_key_sender_maps_prompt_clear_and_enter():
     calls: list[tuple[str, bool]] = []
+    reads = iter([
+        {"text": "Codex\n› stale"},
+        {"text": "Codex\n› "},
+        {"text": "Codex\n› go on"},
+        {"text": "Codex\nWorking..."},
+    ])
 
     class FakeClient:
         def write(self, text, submit=False):
             calls.append((text, submit))
             return {"status": "ok"}
+
+        def read(self, max_lines=20):
+            return next(reads)
 
     send_keys = iwl._build_wizard_pwsh_key_sender(12345, client_factory=lambda _pid: FakeClient())
     assert send_keys is not None
@@ -3868,6 +3912,10 @@ def test_build_wizard_pwsh_key_sender_maps_prompt_clear_and_enter():
 
 def test_layered_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
     calls: list[tuple[str, bool]] = []
+    reads = iter([
+        {"text": "Codex\n› go on"},
+        {"text": "Codex\nWorking..."},
+    ])
 
     class FakeClient:
         def write(self, text, submit=False):
@@ -3875,7 +3923,7 @@ def test_layered_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
             return {"status": "ok"}
 
         def read(self, max_lines=20):
-            return {"text": "Codex\n› go on"}
+            return next(reads)
 
     inject = layered.build_wizard_pwsh_injector(
         12345, client_factory=lambda _pid: FakeClient(), post_submit_sleep=lambda _s: None,
@@ -4271,9 +4319,10 @@ def test_launch_pwsh_uses_cmdlet_when_default(monkeypatch):
     assert result["spawn_mode"] == "wt_new_tab"
 
 
-def test_launch_pwsh_uses_cmdlet_current_window_and_exact_pipe(monkeypatch):
+def test_launch_pwsh_current_window_bypasses_helper_cmdlet(monkeypatch):
     monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
     monkeypatch.delenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", raising=False)
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
 
     captured: dict = {}
 
@@ -4284,20 +4333,17 @@ def test_launch_pwsh_uses_cmdlet_current_window_and_exact_pipe(monkeypatch):
         captured.setdefault("updates", []).append((session_id, dict(updates)))
         return {"session_id": session_id, **updates}
 
-    def fake_cmdlet(**kw):
-        captured["cmdlet_args"] = dict(kw)
-        return {
-            "Pid": 8888,
-            "Channel": "wt_current_tab",
-            "WtWindow": "0",
-            "Pipe": "wizard-loop-from-cmdlet",
-            "Title": kw["title"],
-            "SessionId": kw["session_id"],
-        }
+    class FakePopen:
+        def __init__(self, cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["popen_kwargs"] = dict(kwargs)
+            self.pid = 8888
 
     monkeypatch.setattr(iwl.managed_terminal, "create_session", fake_create_session)
     monkeypatch.setattr(iwl.managed_terminal, "update_session", fake_update_session)
-    monkeypatch.setattr(iwl, "_spawn_via_cmdlet", fake_cmdlet)
+    monkeypatch.setattr(iwl, "_spawn_via_cmdlet", lambda **_kw: (_ for _ in ()).throw(AssertionError("current-window launch must not run in helper pwsh")))
+    monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: r"C:\Tools\wt.exe")
+    monkeypatch.setattr(iwl.subprocess, "Popen", FakePopen)
 
     result = iwl._launch_pwsh_for_loop(
         ["resume"],
@@ -4306,11 +4352,12 @@ def test_launch_pwsh_uses_cmdlet_current_window_and_exact_pipe(monkeypatch):
         current_window=True,
     )
 
-    assert captured["cmdlet_args"]["current_window"] is True
+    assert captured["cmd"][:4] == [r"C:\Tools\wt.exe", "-w", "0", "new-tab"]
+    assert captured["popen_kwargs"]["env"]["WIZARD_PWSH_CONTROL_PIPE"] == "wizard-loop-sess-cmdlet-current"
     assert result["spawn_mode"] == "wt_current_tab"
     assert result["wt_window_id"] == "0"
     assert result["same_window"] is True
-    assert result["loop_target_pwsh_pipe"] == "wizard-loop-from-cmdlet"
+    assert result["loop_target_pwsh_pipe"] == "wizard-loop-sess-cmdlet-current"
 
 
 def test_launch_pwsh_uses_cmdlet_for_new_window(monkeypatch):

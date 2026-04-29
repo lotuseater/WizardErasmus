@@ -14,6 +14,7 @@ DAB code as the fallback.
 from __future__ import annotations
 
 import os
+import re
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -263,7 +264,13 @@ def build_wizard_pwsh_injector(
 
     def _read_text() -> str:
         try:
-            resp = client.read(max_lines=20)
+            read_structured = getattr(client, "read_structured", None)
+            if callable(read_structured):
+                resp = read_structured(max_lines=120)
+                if isinstance(resp, dict) and resp.get("status") == "error":
+                    resp = client.read(max_lines=120)
+            else:
+                resp = client.read(max_lines=120)
         except Exception:
             return ""
         if not isinstance(resp, dict):
@@ -273,7 +280,13 @@ def build_wizard_pwsh_injector(
             return text
         lines = resp.get("lines")
         if isinstance(lines, list):
-            return "\n".join(str(line) for line in lines)
+            rendered: list[str] = []
+            for line in lines:
+                if isinstance(line, dict):
+                    rendered.append(str(line.get("text") or ""))
+                else:
+                    rendered.append(str(line))
+            return "\n".join(rendered)
         return ""
 
     def _pending_prompt_still_contains(payload: str) -> bool:
@@ -283,7 +296,42 @@ def build_wizard_pwsh_injector(
         snapshot = _read_text()
         if not snapshot:
             return False
+        return _snapshot_prompt_contains(snapshot, payload)
+
+    def _snapshot_prompt_contains(snapshot: str, payload: str) -> bool:
+        value = payload.strip()
+        if not value:
+            return False
         return value in current_prompt_region(snapshot)
+
+    def _prompt_visible(snapshot: str) -> bool:
+        region = current_prompt_region(snapshot)
+        if re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", region, re.IGNORECASE):
+            return False
+        return bool(re.search(r"(?:^|\n)\s*[›>](?:\s+\S|\s*$)", region))
+
+    def _verify_submitted_or_submit_queued(payload: str) -> bool:
+        for _ in range(8):
+            snapshot = _read_text()
+            if not snapshot:
+                post_submit_sleep(0.15)
+                continue
+            if _snapshot_prompt_contains(snapshot, payload):
+                enter_resp = client.write("\r", submit=False)
+                if not (
+                    isinstance(enter_resp, dict)
+                    and enter_resp.get("status") in (None, "ok", "success")
+                ):
+                    return False
+                for _ in range(8):
+                    post_submit_sleep(0.15)
+                    if not _pending_prompt_still_contains(payload):
+                        return True
+                return False
+            if not _prompt_visible(snapshot):
+                return True
+            post_submit_sleep(0.15)
+        return False
 
     def deliver(text: str) -> bool:
         if not text:
@@ -294,13 +342,7 @@ def build_wizard_pwsh_injector(
             ok = isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
             if ok:
                 post_submit_sleep(0.15)
-                if _pending_prompt_still_contains(payload):
-                    enter_resp = client.write("\r", submit=False)
-                    enter_ok = (
-                        isinstance(enter_resp, dict)
-                        and enter_resp.get("status") in (None, "ok", "success")
-                    )
-                    ok = ok and enter_ok
+                ok = _verify_submitted_or_submit_queued(payload)
             return bool(ok)
         except Exception:
             return False

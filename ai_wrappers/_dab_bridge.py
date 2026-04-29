@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -525,10 +526,7 @@ def _native_pwsh_write_submit(pipe: str, text: str) -> bool:
     if not _console_write_ok(result):
         return False
     time.sleep(0.15)
-    if _native_pwsh_prompt_still_contains(pipe, text):
-        enter_result = _native_pwsh_write(pipe, "\r", submit=False)
-        return _console_write_ok(enter_result)
-    return True
+    return _native_pwsh_verify_submitted_or_submit_queued(pipe, text)
 
 
 def _native_pwsh_prompt_still_contains(pipe: str, text: str) -> bool:
@@ -541,7 +539,54 @@ def _native_pwsh_prompt_still_contains(pipe: str, text: str) -> bool:
     snapshot = result.get("text")
     if not isinstance(snapshot, str):
         snapshot = _native_pwsh_text_from_response(result)
+    return _native_pwsh_snapshot_prompt_contains(snapshot or "", value)
+
+
+def _native_pwsh_snapshot_prompt_contains(snapshot: str, text: str) -> bool:
+    value = (text or "").strip()
+    if not value:
+        return False
     return bool(snapshot and value in current_prompt_region(snapshot))
+
+
+def _native_pwsh_prompt_visible(pipe: str) -> bool:
+    result = _native_pwsh_read(pipe)
+    if not _console_write_ok(result):
+        return False
+    snapshot = result.get("text")
+    if not isinstance(snapshot, str):
+        snapshot = _native_pwsh_text_from_response(result)
+    region = current_prompt_region(snapshot or "")
+    if re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", region, re.IGNORECASE):
+        return False
+    return bool(re.search(r"(?:^|\n)\s*[›>](?:\s+\S|\s*$)", region))
+
+
+def _native_pwsh_verify_submitted_or_submit_queued(pipe: str, text: str) -> bool:
+    for _ in range(8):
+        result = _native_pwsh_read(pipe)
+        if not _console_write_ok(result):
+            time.sleep(0.15)
+            continue
+        snapshot = result.get("text")
+        if not isinstance(snapshot, str):
+            snapshot = _native_pwsh_text_from_response(result)
+        if _native_pwsh_snapshot_prompt_contains(snapshot or "", text):
+            enter_result = _native_pwsh_write(pipe, "\r", submit=False)
+            if not _console_write_ok(enter_result):
+                return False
+            for _ in range(8):
+                time.sleep(0.15)
+                if not _native_pwsh_prompt_still_contains(pipe, text):
+                    return True
+            return False
+        region = current_prompt_region(snapshot or "")
+        working = re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", region, re.IGNORECASE)
+        prompt_visible = bool(re.search(r"(?:^|\n)\s*[›>](?:\s+\S|\s*$)", region)) and not working
+        if not prompt_visible:
+            return True
+        time.sleep(0.15)
+    return False
 
 
 def _native_pwsh_read(pipe: str) -> Dict:
@@ -565,6 +610,16 @@ def _native_pwsh_read(pipe: str) -> Dict:
     except Exception as exc:
         return {"status": "error", "error": "client_failure", "message": str(exc)}
     return resp if isinstance(resp, dict) else {"status": "ok", "result": resp}
+
+
+def _native_pwsh_active_prompt(pipe: str) -> str:
+    result = _native_pwsh_read(pipe)
+    if not _console_write_ok(result):
+        return ""
+    snapshot = result.get("text")
+    if not isinstance(snapshot, str):
+        snapshot = _native_pwsh_text_from_response(result)
+    return current_prompt_region(snapshot or "")
 
 
 def build_dab_injector(
@@ -645,8 +700,14 @@ def build_dab_press_keys(
                 elif normalized in {"{up}", "up"}:
                     payload = "\x1b[A"
                 if payload:
+                    verify_prompt_change = normalized in {"{enter}", "enter", "ctrl+u", "^u"}
+                    before_prompt = _native_pwsh_active_prompt(pipe) if verify_prompt_change else ""
                     result = _native_pwsh_write(pipe, payload, submit=False)
-                    if _console_write_ok(result):
+                    ok = _console_write_ok(result)
+                    if ok and verify_prompt_change:
+                        time.sleep(0.15)
+                        ok = _native_pwsh_active_prompt(pipe).strip() != before_prompt.strip()
+                    if ok:
                         managed_terminal.update_session(
                             session_id,
                             last_delivery_mode="native_pwsh_success",
