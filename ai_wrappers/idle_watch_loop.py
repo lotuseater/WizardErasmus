@@ -3806,37 +3806,46 @@ def run_cli(argv: Sequence[str]) -> int:
 
     freshness_probe: Optional[Callable[[Optional[str]], Optional[float]]] = None
     if args.mode == "dab" and args.session_id:
-        target_pwsh_pid = discover_target_pwsh_pid(session_id=args.session_id)
-        if target_pwsh_pid:
+        target_pwsh_pipe = ""
+        recorded_target_pwsh_pid = 0
+        try:
+            sidecar = managed_terminal.load_session(str(args.session_id))
+            if sidecar:
+                target_pwsh_pipe = str(sidecar.get("loop_target_pwsh_pipe") or "").strip()
+                recorded_target_pwsh_pid = int(sidecar.get("loop_target_pwsh_pid") or 0)
+        except Exception:
+            target_pwsh_pipe = ""
+            recorded_target_pwsh_pid = 0
+        target_pwsh_pid = (
+            recorded_target_pwsh_pid
+            if target_pwsh_pipe
+            else discover_target_pwsh_pid(session_id=args.session_id)
+        )
+        if target_pwsh_pid or target_pwsh_pipe:
             if signal_emit is not None:
                 signal_emit("wizard.loop.attached", {
                     "session_id": args.session_id,
                     "target_pwsh_pid": int(target_pwsh_pid),
+                    "target_pwsh_pipe": target_pwsh_pipe,
                     "at": time.time(),
                 })
-            target_pwsh_pipe = ""
-            try:
-                sidecar = managed_terminal.load_session(str(args.session_id))
-                if sidecar:
-                    target_pwsh_pipe = str(sidecar.get("loop_target_pwsh_pipe") or "").strip()
-            except Exception:
-                target_pwsh_pipe = ""
             pipe_client_factory = None
             if target_pwsh_pipe:
                 client_cls, _err = _import_wizard_pwsh_client()
                 if client_cls is not None:
                     pipe_client_factory = lambda _pid, _cls=client_cls, _pipe=target_pwsh_pipe: _cls(pipe_name=_pipe)  # type: ignore[misc]
+            target_pwsh_identity = target_pwsh_pid or recorded_target_pwsh_pid or 1
             freshness_probe = _build_pwsh_freshness_probe(
-                target_pwsh_pid,
+                target_pwsh_identity,
                 client_factory=pipe_client_factory,
             )
             if freshness_probe is not None:
                 emit_loop_status(
-                    f"Wizard-pwsh freshness probe enabled (target pid={target_pwsh_pid}); "
+                    f"Wizard-pwsh freshness probe enabled (target pid={target_pwsh_pid or recorded_target_pwsh_pid or 'unknown'}, pipe={target_pwsh_pipe or 'default'}); "
                     f"silent-tick nudges suppressed when pwsh reports recent activity."
                 )
             pwsh_observe = _build_wizard_pwsh_observer(
-                target_pwsh_pid,
+                target_pwsh_identity,
                 client_factory=pipe_client_factory,
             )
             if pwsh_observe is not None:
@@ -3850,29 +3859,32 @@ def run_cli(argv: Sequence[str]) -> int:
 
                 observer = layered_observe
                 emit_loop_status(
-                    f"Wizard-pwsh observer enabled (target pid={target_pwsh_pid}); "
+                    f"Wizard-pwsh observer enabled (target pid={target_pwsh_pid or recorded_target_pwsh_pid or 'unknown'}, pipe={target_pwsh_pipe or 'default'}); "
                     f"DAB OCR stays as fallback."
                 )
             pwsh_inject = _build_wizard_pwsh_injector(
-                target_pwsh_pid,
+                target_pwsh_identity,
                 client_factory=pipe_client_factory,
             )
             pwsh_keys = _build_wizard_pwsh_key_sender(
-                target_pwsh_pid,
+                target_pwsh_identity,
                 client_factory=pipe_client_factory,
             )
             if pwsh_inject is not None:
                 emit_loop_status(
-                    f"Wizard-pwsh delivery enabled (target pid={target_pwsh_pid}); "
+                    f"Wizard-pwsh delivery enabled (target pid={target_pwsh_pid or recorded_target_pwsh_pid or 'unknown'}, pipe={target_pwsh_pipe or 'default'}); "
                     f"DAB stays as fallback."
                 )
                 dab_inject = injector
                 # Persist on sidecar for visibility.
                 try:
-                    managed_terminal.update_session(
-                        args.session_id,
-                        loop_target_pwsh_pid=target_pwsh_pid,
-                    )
+                    updates = {}
+                    if target_pwsh_pid:
+                        updates["loop_target_pwsh_pid"] = target_pwsh_pid
+                    if target_pwsh_pipe:
+                        updates["loop_target_pwsh_pipe"] = target_pwsh_pipe
+                    if updates:
+                        managed_terminal.update_session(args.session_id, **updates)
                 except Exception:
                     pass
 

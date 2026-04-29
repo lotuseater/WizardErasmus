@@ -3696,6 +3696,83 @@ def test_build_wizard_pwsh_injector_writes_via_client_factory():
     assert calls == [("go on", True)]
 
 
+def test_run_cli_uses_recorded_pwsh_pipe_without_discovered_pid(monkeypatch):
+    calls: list[tuple[str, bool]] = []
+    dab_calls: list[str] = []
+    updates: list[dict] = []
+    built: dict[str, object] = {}
+
+    class FakeClient:
+        def __init__(self, *, pipe_name=None, pid=None):
+            built["pipe_name"] = pipe_name
+            built["pid"] = pid
+
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok"}
+
+        def read(self, max_lines=20):
+            return {"text": "Codex\nWorking..."}
+
+    class OneShotLoop:
+        def __init__(self, **kwargs):
+            self.injector = kwargs["injector"]
+
+        def run(self, *args, **kwargs):
+            self.injector("go on")
+            return 0
+
+    monkeypatch.setattr(
+        iwl,
+        "_build_dab_triple",
+        lambda *a, **k: (
+            lambda: "Codex ready",
+            lambda text: dab_calls.append(text),
+            lambda _keys: None,
+        ),
+    )
+    monkeypatch.setattr(
+        iwl,
+        "discover_target_pwsh_pid",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("exact pipe should skip PID discovery")),
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "load_session",
+        lambda _sid: {
+            "session_id": "sess-pipe-only",
+            "loop_target_pwsh_pipe": "wizard-loop-exact",
+        },
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda _sid, **kw: updates.append(dict(kw)) or {"session_id": _sid, **kw},
+    )
+    monkeypatch.setattr(iwl, "_import_wizard_pwsh_client", lambda: (FakeClient, None))
+    monkeypatch.setattr(iwl, "_build_pwsh_freshness_probe", lambda *a, **k: None)
+    monkeypatch.setattr(iwl, "_build_wizard_pwsh_observer", lambda *a, **k: None)
+    monkeypatch.setattr(iwl, "IdleWatchLoop", OneShotLoop)
+
+    rc = iwl.run_cli([
+        "--mode",
+        "dab",
+        "--hwnd",
+        "123",
+        "--session-id",
+        "sess-pipe-only",
+        "--max-ticks",
+        "1",
+    ])
+
+    assert rc == 0
+    assert built == {"pipe_name": "wizard-loop-exact", "pid": None}
+    assert calls == [("go on", True)]
+    assert dab_calls == []
+    assert {"loop_target_pwsh_pipe": "wizard-loop-exact"} in updates
+    assert {"last_delivery_mode": "pwsh_console_write", "last_no_focus_failure": ""} in updates
+
+
 def test_build_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
     calls: list[tuple[str, bool]] = []
 
