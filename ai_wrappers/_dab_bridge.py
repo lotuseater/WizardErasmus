@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable, Dict, Optional
 
 from ai_wrappers import managed_terminal
-from ai_wrappers.terminal_semantics import classify_managed_terminal_state
+from ai_wrappers.terminal_semantics import classify_managed_terminal_state, current_prompt_region
 
 _DEFAULT_DAB_SCRIPT = os.path.normpath(
     os.path.join(
@@ -299,8 +299,7 @@ def _inject_text_with_fallback(
         pipe = _native_pwsh_pipe_for_pid(pid)
         if not pipe:
             continue
-        result = _native_pwsh_write(pipe, text, submit=True)
-        if _console_write_ok(result):
+        if _native_pwsh_write_submit(pipe, text):
             return "native_pwsh_success"
     for pid in _candidate_console_pids(console_pid):
         text_result = dab_console_text(pid, text)
@@ -475,6 +474,37 @@ def _native_pwsh_pipe_for_pid(pid: int | None) -> str:
     return ""
 
 
+def _native_pwsh_pipe_for_session(session: dict) -> str:
+    explicit = str(session.get("loop_target_pwsh_pipe") or "").strip()
+    if explicit:
+        return explicit
+    for key in ("loop_target_pwsh_pid", "last_console_read_pid", "process_pid"):
+        try:
+            pid = int(session.get(key) or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        pipe = _native_pwsh_pipe_for_pid(pid)
+        if pipe:
+            return pipe
+    return ""
+
+
+def _native_pwsh_text_from_response(result: Dict) -> str:
+    text = result.get("text")
+    if isinstance(text, str):
+        return text
+    lines = result.get("lines")
+    if isinstance(lines, list):
+        rendered: list[str] = []
+        for line in lines:
+            if isinstance(line, dict):
+                rendered.append(str(line.get("text") or ""))
+            else:
+                rendered.append(str(line))
+        return "\n".join(rendered)
+    return ""
+
+
 def _native_pwsh_write(pipe: str, text: str, *, submit: bool) -> Dict:
     try:
         from ai_wrappers.wizard_pwsh_client import WizardPwshClient, WizardPwshError
@@ -490,6 +520,30 @@ def _native_pwsh_write(pipe: str, text: str, *, submit: bool) -> Dict:
     return resp if isinstance(resp, dict) else {"status": "ok", "result": resp}
 
 
+def _native_pwsh_write_submit(pipe: str, text: str) -> bool:
+    result = _native_pwsh_write(pipe, text, submit=True)
+    if not _console_write_ok(result):
+        return False
+    time.sleep(0.15)
+    if _native_pwsh_prompt_still_contains(pipe, text):
+        enter_result = _native_pwsh_write(pipe, "\r\n", submit=False)
+        return _console_write_ok(enter_result)
+    return True
+
+
+def _native_pwsh_prompt_still_contains(pipe: str, text: str) -> bool:
+    value = (text or "").strip()
+    if not value:
+        return False
+    result = _native_pwsh_read(pipe)
+    if not _console_write_ok(result):
+        return False
+    snapshot = result.get("text")
+    if not isinstance(snapshot, str):
+        snapshot = _native_pwsh_text_from_response(result)
+    return bool(snapshot and value in current_prompt_region(snapshot))
+
+
 def _native_pwsh_read(pipe: str) -> Dict:
     try:
         from ai_wrappers.wizard_pwsh_client import WizardPwshClient, WizardPwshError
@@ -497,7 +551,15 @@ def _native_pwsh_read(pipe: str) -> Dict:
         return {"status": "error", "error": "import_failed", "message": str(exc)}
     try:
         client = WizardPwshClient(pipe_name=pipe, connect_timeout_ms=3000)
-        resp = client.read(max_lines=120)
+        if hasattr(client, "read_structured"):
+            try:
+                resp = client.read_structured(max_lines=120)
+                if isinstance(resp, dict) and resp.get("status") == "error":
+                    resp = client.read(max_lines=120)
+            except Exception:
+                resp = client.read(max_lines=120)
+        else:
+            resp = client.read(max_lines=120)
     except WizardPwshError as exc:
         return {"status": "error", "error": "transport", "message": str(exc)}
     except Exception as exc:
@@ -521,6 +583,16 @@ def build_dab_injector(
 
     def injector(text: str) -> None:
         session = managed_terminal.load_session(session_id) if session_id else None
+        if session:
+            pipe = _native_pwsh_pipe_for_session(session)
+            if pipe:
+                if _native_pwsh_write_submit(pipe, text):
+                    managed_terminal.update_session(
+                        session_id,
+                        last_delivery_mode="native_pwsh_success",
+                        last_no_focus_failure="",
+                    )
+                    return
         console_pid = 0
         if session:
             console_pid = int(
@@ -557,6 +629,30 @@ def build_dab_press_keys(
 
     def press(keys: str) -> None:
         session = managed_terminal.load_session(session_id) if session_id else None
+        if session:
+            pipe = _native_pwsh_pipe_for_session(session)
+            if pipe:
+                normalized = (keys or "").strip().lower()
+                payload = ""
+                if normalized in {"{enter}", "enter"}:
+                    payload = "\r\n"
+                elif normalized in {"ctrl+u", "^u"}:
+                    payload = "\x15"
+                elif normalized in {"^c", "ctrl+c"}:
+                    payload = "\x03"
+                elif normalized in {"{down}", "down"}:
+                    payload = "\x1b[B"
+                elif normalized in {"{up}", "up"}:
+                    payload = "\x1b[A"
+                if payload:
+                    result = _native_pwsh_write(pipe, payload, submit=False)
+                    if _console_write_ok(result):
+                        managed_terminal.update_session(
+                            session_id,
+                            last_delivery_mode="native_pwsh_success",
+                            last_no_focus_failure="",
+                        )
+                        return
         console_pid = 0
         if session:
             console_pid = int(
@@ -626,6 +722,22 @@ def terminal_read_text(
     target_hwnd = session.get("hwnd")
     if target_hwnd is None:
         return {"status": "error", "msg": "managed terminal session has no hwnd", "session": session}
+    pipe = _native_pwsh_pipe_for_session(session)
+    if pipe:
+        native_result = _native_pwsh_read(pipe)
+        if _console_write_ok(native_result):
+            text = _native_pwsh_text_from_response(native_result).strip()
+            if text:
+                managed_terminal.update_session(
+                    str(session["session_id"]),
+                    **_text_tracking_updates(session, text, "wizard_pwsh"),
+                )
+                return {
+                    "status": "ok",
+                    "session": managed_terminal.load_session(str(session["session_id"])) or session,
+                    "text": text,
+                    "source": "wizard_pwsh",
+                }
     console_text = _console_read_text(int(session.get("process_pid") or 0))
     if console_text is not None:
         text, console_pid = console_text
@@ -679,6 +791,19 @@ def terminal_write_input(
     target_hwnd = session.get("hwnd")
     if target_hwnd is None:
         return {"status": "error", "msg": "managed terminal session has no hwnd", "session": session}
+    pipe = _native_pwsh_pipe_for_session(session)
+    if pipe:
+        if _native_pwsh_write_submit(pipe, text):
+            managed_terminal.update_session(
+                str(session["session_id"]),
+                last_delivery_mode="native_pwsh_success",
+                last_no_focus_failure="",
+            )
+            return {
+                "status": "ok",
+                "delivery_mode": "native_pwsh_success",
+                "session": managed_terminal.load_session(str(session["session_id"])) or session,
+            }
     observer = build_dab_observer(int(target_hwnd))
     delivery_mode = _inject_text_with_fallback(
         int(target_hwnd),
@@ -715,6 +840,33 @@ def terminal_send_keys(
     target_hwnd = session.get("hwnd")
     if target_hwnd is None:
         return {"status": "error", "msg": "managed terminal session has no hwnd", "session": session}
+    pipe = _native_pwsh_pipe_for_session(session)
+    if pipe:
+        normalized = (keys or "").strip().lower()
+        payload = ""
+        if normalized in {"{enter}", "enter"}:
+            payload = "\r\n"
+        elif normalized in {"ctrl+u", "^u"}:
+            payload = "\x15"
+        elif normalized in {"^c", "ctrl+c"}:
+            payload = "\x03"
+        elif normalized in {"{down}", "down"}:
+            payload = "\x1b[B"
+        elif normalized in {"{up}", "up"}:
+            payload = "\x1b[A"
+        if payload:
+            result = _native_pwsh_write(pipe, payload, submit=False)
+            if _console_write_ok(result):
+                managed_terminal.update_session(
+                    str(session["session_id"]),
+                    last_delivery_mode="native_pwsh_success",
+                    last_no_focus_failure="",
+                )
+                return {
+                    "status": "ok",
+                    "delivery_mode": "native_pwsh_success",
+                    "session": managed_terminal.load_session(str(session["session_id"])) or session,
+                }
     observer = build_dab_observer(int(target_hwnd))
     delivery_mode = _press_keys_with_fallback(
         int(target_hwnd),

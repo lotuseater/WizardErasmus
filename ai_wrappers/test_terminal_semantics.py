@@ -58,6 +58,12 @@ def test_codex_state_ignores_stale_permission_menu_in_scrollback():
     assert classify_codex_terminal_state(stale + "\n› Improve documentation in @filename") == "codex_ready"
 
 
+def test_codex_state_ignores_stale_rate_limit_in_scrollback():
+    stale = "You've hit your usage limit. Try again later\n" + "\n".join(f"old line {i}" for i in range(80))
+
+    assert classify_codex_terminal_state(stale + "\n› Improve documentation in @filename") == "codex_ready"
+
+
 def test_current_prompt_region_keeps_tail_only():
     text = "\n".join(f"line {i}" for i in range(60))
 

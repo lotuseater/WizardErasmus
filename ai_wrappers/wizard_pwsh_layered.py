@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import os
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Any, Callable, Optional
 
 from ai_wrappers.terminal_semantics import current_prompt_region
@@ -52,6 +54,30 @@ def _list_wizard_pwsh_sessions() -> list[dict]:
     except Exception:
         return out
     return out
+
+
+def _parse_iso_timestamp_to_epoch(iso_text: str) -> Optional[float]:
+    text = (iso_text or "").strip()
+    if not text:
+        return None
+    if "." in text:
+        head, _, tail = text.partition(".")
+        for marker in ("+", "-", "Z"):
+            idx = tail.find(marker)
+            if idx >= 0 and idx > 0:
+                frac, tz = tail[:idx], tail[idx:]
+                tail = frac[:6] + tz
+                break
+        text = f"{head}.{tail}"
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=ZoneInfo("UTC"))
+    return parsed.timestamp()
 
 
 def discover_target_pwsh_pid(
@@ -112,6 +138,11 @@ def discover_target_pwsh_pid(
         if sidecar:
             recorded = int(sidecar.get("loop_target_pwsh_pid") or 0)
             recorded_pipe = str(sidecar.get("loop_target_pwsh_pipe") or "").strip()
+            if started_after is None:
+                try:
+                    started_after = float(sidecar.get("created_at") or 0.0) or None
+                except (TypeError, ValueError):
+                    started_after = None
             if recorded_pipe:
                 for info in live_sessions():
                     if not info.get("is_alive"):
@@ -120,6 +151,7 @@ def discover_target_pwsh_pid(
                         pid = int(info.get("pid") or 0)
                         if pid:
                             return pid
+                return 0
             if recorded and live_pid(recorded):
                 return recorded
             if not cwd:
@@ -131,6 +163,10 @@ def discover_target_pwsh_pid(
     for info in live_sessions():
         if not info.get("is_alive"):
             continue
+        if started_after is not None:
+            started_epoch = _parse_iso_timestamp_to_epoch(str(info.get("started_at") or ""))
+            if started_epoch is not None and started_epoch + 0.001 < float(started_after):
+                continue
         info_cwd = info.get("cwd") or ""
         if not info_cwd:
             continue
@@ -166,11 +202,7 @@ def build_wizard_pwsh_observer(
     except Exception:
         return None
 
-    def observe() -> str:
-        try:
-            resp = client.read(max_lines=max_lines)
-        except Exception:
-            return ""
+    def _text_from_response(resp: object) -> str:
         if not isinstance(resp, dict):
             return ""
         text = resp.get("text")
@@ -178,8 +210,29 @@ def build_wizard_pwsh_observer(
             return text
         lines = resp.get("lines")
         if isinstance(lines, list):
-            return "\n".join(str(line) for line in lines)
+            rendered: list[str] = []
+            for line in lines:
+                if isinstance(line, dict):
+                    rendered.append(str(line.get("text") or ""))
+                else:
+                    rendered.append(str(line))
+            return "\n".join(rendered)
         return ""
+
+    def observe() -> str:
+        if hasattr(client, "read_structured"):
+            try:
+                structured = client.read_structured(max_lines=max_lines)
+            except Exception:
+                structured = None
+            text = _text_from_response(structured)
+            if text:
+                return text
+        try:
+            resp = client.read(max_lines=max_lines)
+        except Exception:
+            return ""
+        return _text_from_response(resp)
 
     return observe
 

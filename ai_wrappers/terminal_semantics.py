@@ -56,6 +56,10 @@ _CODEX_RATE_LIMIT_MARKER = re.compile(
     r")",
     re.IGNORECASE,
 )
+_PROCESS_EXITED_MARKER = re.compile(
+    r"\[process exited with code\s+\d+\]",
+    re.IGNORECASE,
+)
 _CODEX_PLAIN_POWERSHELL = re.compile(
     r"(?:^|\n)\s*(?:PS [^\n>]+>|PowerShell \d|\s*Copyright \(C\))",
     re.IGNORECASE,
@@ -148,13 +152,13 @@ def current_prompt_region(snapshot: str, *, max_lines: int = 45) -> str:
 
 
 def classify_codex_terminal_state(snapshot: str) -> str:
-    if _CODEX_RATE_LIMIT_MARKER.search(snapshot or ""):
-        return "rate_limited"
     if _CODEX_INTERRUPTED_MARKER.search(snapshot or ""):
         return "interrupted"
     text = current_prompt_region(snapshot).strip()
     if not text:
         return "no_codex"
+    if _PROCESS_EXITED_MARKER.search(text):
+        return "process_exited"
     if _CODEX_RATE_LIMIT_MARKER.search(text):
         return "rate_limited"
     if _CODEX_SANDBOX_MARKER.search(text):
@@ -179,8 +183,6 @@ def classify_codex_terminal_state(snapshot: str) -> str:
 
 
 def classify_claude_terminal_state(snapshot: str) -> str:
-    if _CLAUDE_RATE_LIMIT_MARKER.search(snapshot or ""):
-        return "rate_limited"
     # Resume-picker detection scans the FULL snapshot, not just the
     # current_prompt_region tail — Claude's `Resume Previous Conversation`
     # header sits above a horizontal-rule line that current_prompt_region
@@ -193,6 +195,8 @@ def classify_claude_terminal_state(snapshot: str) -> str:
     text = current_prompt_region(snapshot).strip()
     if not text:
         return "no_claude"
+    if _PROCESS_EXITED_MARKER.search(text):
+        return "process_exited"
     if _CLAUDE_RATE_LIMIT_MARKER.search(text):
         return "rate_limited"
     if _NO_RESUME_TARGETS_MARKER.search(text):

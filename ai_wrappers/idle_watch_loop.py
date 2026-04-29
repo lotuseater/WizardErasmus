@@ -881,6 +881,7 @@ def _wait_for_wizard_pwsh_pipe(
                     try:
                         managed_terminal.update_session(
                             session_id,
+                            process_pid=pid,
                             loop_target_pwsh_pid=pid,
                             loop_target_pwsh_pipe=wanted,
                         )
@@ -940,6 +941,11 @@ def discover_target_pwsh_pid(
         if sidecar:
             recorded = int(sidecar.get("loop_target_pwsh_pid") or 0)
             recorded_pipe = str(sidecar.get("loop_target_pwsh_pipe") or "").strip()
+            if started_after is None:
+                try:
+                    started_after = float(sidecar.get("created_at") or 0.0) or None
+                except (TypeError, ValueError):
+                    started_after = None
             if recorded_pipe:
                 for info in live_sessions():
                     if not info.get("is_alive"):
@@ -948,6 +954,10 @@ def discover_target_pwsh_pid(
                         pid = int(info.get("pid") or 0)
                         if pid:
                             return pid
+                # An exact sidecar pipe is an identity contract. If it is not
+                # live, do not fall back to another shell in the same cwd; that
+                # can type into an unrelated Codex tab after a failed spawn.
+                return 0
             if recorded and live_pid(recorded):
                 return recorded
             if not cwd:
@@ -959,6 +969,13 @@ def discover_target_pwsh_pid(
     for info in live_sessions():
         if not info.get("is_alive"):
             continue
+        if started_after is not None:
+            started_at = str(info.get("started_at") or "").strip()
+            age = _parse_iso_timestamp_to_age_seconds(started_at)
+            if age is not None:
+                started_epoch = time.time() - age
+                if started_epoch + 0.001 < float(started_after):
+                    continue
         info_cwd = info.get("cwd") or ""
         if not info_cwd:
             continue
@@ -1101,22 +1118,39 @@ def _build_wizard_pwsh_observer(
     except Exception:
         return None
 
-    def observe() -> str:
-        try:
-            resp = client.read(max_lines=max_lines)
-        except Exception:
-            return ""
+    def _text_from_response(resp: object) -> str:
         if not isinstance(resp, dict):
             return ""
-        # The pwsh `read` verb returns either {"text": "..."} or
-        # {"lines": [...]} depending on server version; tolerate both.
         text = resp.get("text")
         if isinstance(text, str) and text:
             return text
         lines = resp.get("lines")
         if isinstance(lines, list):
-            return "\n".join(str(line) for line in lines)
+            rendered: list[str] = []
+            for line in lines:
+                if isinstance(line, dict):
+                    rendered.append(str(line.get("text") or ""))
+                else:
+                    rendered.append(str(line))
+            return "\n".join(rendered)
         return ""
+
+    def observe() -> str:
+        if hasattr(client, "read_structured"):
+            try:
+                structured = client.read_structured(max_lines=max_lines)
+            except Exception:
+                structured = None
+            text = _text_from_response(structured)
+            if text:
+                return text
+        try:
+            resp = client.read(max_lines=max_lines)
+        except Exception:
+            return ""
+        # The pwsh `read` verb returns either {"text": "..."} or
+        # {"lines": [...]} depending on server version; tolerate both.
+        return _text_from_response(resp)
 
     return observe
 
@@ -1641,6 +1675,11 @@ class IdleWatchLoop:
             self._status(f"Type {self.nudge!r} by submitting queued prompt")
             self._send_keys("{ENTER}")
             self.nudge_count += 1
+            self._emit("wizard.loop.nudge_sent", {
+                "delivery": "submit_queued_prompt",
+                "nudge": self.nudge,
+                "at": time.time(),
+            })
             return
         if prompt_text and self.prompt_clear_keys:
             self._status("Clear stale prompt text")
@@ -1658,6 +1697,11 @@ class IdleWatchLoop:
         self._status(f"Type {self.nudge!r}")
         self.injector(self.nudge)
         self.nudge_count += 1
+        self._emit("wizard.loop.nudge_sent", {
+            "delivery": "injector",
+            "nudge": self.nudge,
+            "at": time.time(),
+        })
 
     def tick(self) -> str:
         """Run one sleep→observe→decide cycle and return the event kind.
@@ -1760,6 +1804,16 @@ class IdleWatchLoop:
             self.rate_limit_probed = False
             self._record("interrupted_recovered")
             return "interrupted_recovered"
+        if terminal_state == "process_exited":
+            self.baseline = current
+            self._refresh_menu_tracking(current)
+            self.plan_mode_first_seen = None
+            self.silence_start = self.clock()
+            self._emit("wizard.loop.process_exited", {
+                "at": time.time(),
+            })
+            self._record("process_exited_wait")
+            return "process_exited_wait"
         if terminal_state == "plan_mode":
             if self.plan_mode_first_seen is None:
                 self.plan_mode_first_seen = self.clock()
@@ -1825,6 +1879,9 @@ class IdleWatchLoop:
             self._refresh_menu_tracking(current)
             self.plan_mode_first_seen = None
             self.silence_start = self.clock()
+            self._emit("wizard.loop.resume_picker_held", {
+                "at": time.time(),
+            })
             self._record("resume_picker_wait")
             return "resume_picker_wait"
         self.plan_mode_first_seen = None
@@ -1909,7 +1966,14 @@ class IdleWatchLoop:
             return False
         if age is None:
             return False
-        return age < self.period
+        recent = age < self.period
+        if recent:
+            self._emit("wizard.loop.idle_suppressed", {
+                "age_s": float(age),
+                "period_s": float(self.period),
+                "at": time.time(),
+            })
+        return recent
 
     def run(
         self,
@@ -2454,8 +2518,6 @@ def _loop_uses_current_wt_window(loop_args: Sequence[str]) -> bool:
         return False
     if _loop_has_flag(loop_args, "--new-window"):
         return False
-    if _loop_has_flag(loop_args, "--same-window"):
-        return True
     if _loop_option_value(loop_args, "--wt-window") is not None:
         return False
     raw = (os.environ.get("WIZARD_LOOP_USE_CURRENT_WT") or "").strip().lower()
@@ -2463,7 +2525,11 @@ def _loop_uses_current_wt_window(loop_args: Sequence[str]) -> bool:
         return False
     if raw in {"1", "true", "yes", "on"}:
         return True
-    return bool(os.environ.get("WT_SESSION"))
+    if os.environ.get("WT_SESSION"):
+        return True
+    if _loop_has_flag(loop_args, "--same-window"):
+        return False
+    return False
 
 
 def _build_wt_new_tab_command(
@@ -2659,14 +2725,17 @@ def _launch_pwsh_for_loop(
         semantic_adapter=provider,
     )
     # Default path 2026-04-29: shell out to `Start-WizardManagedTerminal`
-    # in the wizard PowerShell module. Replaces the in-process base64-
-    # encoded spawn dance with one cmdlet call. Kill-switch:
-    # `WIZARD_USE_MANAGED_TERMINAL_CMDLET=0`. On any cmdlet failure
-    # (cmdlet missing, JSON parse error, non-zero exit, etc.) we fall
-    # through to the legacy spawn path so loops keep working on hosts
-    # that haven't pulled the new wizard PowerShell module yet.
-    if popen_factory is None and not new_window and _cmdlet_spawn_enabled():
-        cmdlet_env = dict(env) if env else {}
+    # in the wizard PowerShell module. This is the preferred controlled-
+    # session launcher because the target shell owns a native control pipe
+    # from process startup. Kill-switch: `WIZARD_USE_MANAGED_TERMINAL_CMDLET=0`.
+    # On cmdlet failure we fall through to the legacy spawn path so loops
+    # keep working on hosts that haven't pulled the wizard module yet.
+    if popen_factory is None and _cmdlet_spawn_enabled():
+        cmdlet_env = {
+            str(key): str(value)
+            for key, value in (env or {}).items()
+            if os.environ.get(str(key)) != str(value)
+        }
         if os.name == "nt":
             cmdlet_env["WIZARD_PWSH_CONTROL"] = "1"
             cmdlet_env["WIZARD_PWSH_CONTROL_PIPE"] = _loop_control_pipe_name(str(session["session_id"]))
@@ -2874,7 +2943,11 @@ def _foreground_windows_terminal_hwnd() -> Optional[int]:
         return None
 
 
-def _fallback_wt_tab_hwnd(session: dict[str, object]) -> Optional[int]:
+def _fallback_wt_tab_hwnd(
+    session: dict[str, object],
+    *,
+    before_hwnds: Optional[set[int]] = None,
+) -> Optional[int]:
     if str(session.get("spawn_mode") or "") != "wt_new_tab":
         return None
     windows = _visible_windows_terminal_windows()
@@ -2887,6 +2960,13 @@ def _fallback_wt_tab_hwnd(session: dict[str, object]) -> Optional[int]:
     ]
     if title_matches:
         return int(title_matches[0]["hwnd"])
+    if before_hwnds is not None:
+        new_windows = [
+            item for item in windows
+            if int(item.get("hwnd") or 0) not in before_hwnds
+        ]
+        if len(new_windows) == 1:
+            return int(new_windows[0]["hwnd"])
     return None
 
 
@@ -3052,6 +3132,8 @@ def classify_terminal_state(
             return "no_resume_targets"
         if state == "resume_picker":
             return "resume_picker"
+        if state == "process_exited":
+            return "process_exited"
         if state in {"trust_prompt", "permissions_prompt", "approval_prompt", "generic_question"}:
             return "question"
         if state == "no_claude":
@@ -3073,6 +3155,8 @@ def classify_terminal_state(
         return "question"
     if state == "interrupted":
         return "interrupted"
+    if state == "process_exited":
+        return "process_exited"
     if state == "plan_mode":
         return "plan_mode"
     if state == "rate_limited":
@@ -3122,7 +3206,15 @@ def run_wrapper_loop(
     normalized_child_args = _child_args_with_loop_defaults(normalized_child_args, provider=provider)
 
     current_wt_window = _loop_uses_current_wt_window(normalized_loop_args)
-    use_wt_tabs = current_wt_window or _loop_uses_wt_tabs(normalized_loop_args)
+    same_window_requested = (
+        _loop_has_flag(normalized_loop_args, "--same-window")
+        and not _loop_has_flag(normalized_loop_args, "--new-window")
+    )
+    same_window_via_wizard_console = same_window_requested and not current_wt_window
+    use_wt_tabs = (
+        current_wt_window
+        or _loop_uses_wt_tabs(normalized_loop_args)
+    )
     new_window = _loop_has_flag(normalized_loop_args, "--new-window") or not use_wt_tabs
     wt_window = _resolve_wt_window_name(normalized_loop_args)
     pre_spawn_terminal_hwnds = set(_visible_windows_terminal_hwnds()) if os.name == "nt" else set()
@@ -3136,7 +3228,13 @@ def run_wrapper_loop(
                 f"(explicit --wt-window opted into named tabs)."
             )
     elif new_window:
-        emit_loop_status("Spawning loop in a new console window.")
+        if same_window_via_wizard_console:
+            emit_loop_status(
+                "--same-window requested outside a controller Windows Terminal session; "
+                "using a Wizard PowerShell controlled console instead of attaching to an unrelated foreground terminal."
+            )
+        else:
+            emit_loop_status("Spawning loop in a Wizard PowerShell controlled console.")
     else:
         emit_loop_status(
             "wt.exe not found; falling back to a new console window. "
@@ -3196,7 +3294,10 @@ def run_wrapper_loop(
                         provider=provider,
                     )
                     if str(session.get("spawn_mode") or "") == "new_console"
-                    else _fallback_wt_tab_hwnd(session)
+                    else _fallback_wt_tab_hwnd(
+                        session,
+                        before_hwnds=pre_spawn_terminal_hwnds,
+                    )
                 )
             if fallback_hwnd is None:
                 raise
@@ -3379,8 +3480,9 @@ def _build_arg_parser(prog: str = "loop") -> argparse.ArgumentParser:
                          "the loop is attached to an existing session.")
     p.add_argument("--same-window", action="store_true",
                    help="Force the controlled session to open as a sibling tab "
-                        "in the current Windows Terminal window. This is the "
-                        "default when the loop is launched from Windows Terminal.")
+                        "in the current Windows Terminal window when the loop "
+                        "controller is itself running in Windows Terminal. "
+                        "Outside WT, uses a Wizard PowerShell controlled console.")
     p.add_argument("--wt-window", type=str, default=DEFAULT_LOOP_WT_WINDOW,
                    help=f"Windows Terminal window name to spawn loop tabs in "
                         f"(default {DEFAULT_LOOP_WT_WINDOW!r}). All loops in "
@@ -3681,6 +3783,12 @@ def run_cli(argv: Sequence[str]) -> int:
     if args.mode == "dab" and args.session_id:
         target_pwsh_pid = discover_target_pwsh_pid(session_id=args.session_id)
         if target_pwsh_pid:
+            if signal_emit is not None:
+                signal_emit("wizard.loop.attached", {
+                    "session_id": args.session_id,
+                    "target_pwsh_pid": int(target_pwsh_pid),
+                    "at": time.time(),
+                })
             target_pwsh_pipe = ""
             try:
                 sidecar = managed_terminal.load_session(str(args.session_id))
@@ -3768,6 +3876,13 @@ def run_cli(argv: Sequence[str]) -> int:
                         return
                     # pwsh write failed; fall back to DAB and keep the
                     # original failure-recording behaviour.
+                    if signal_emit is not None:
+                        signal_emit("wizard.loop.delivery_failed", {
+                            "session_id": args.session_id,
+                            "source": "pwsh_console_write",
+                            "fallback": "dab",
+                            "at": time.time(),
+                        })
                     dab_inject(text)
 
                 injector = layered_inject
