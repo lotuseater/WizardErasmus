@@ -526,7 +526,7 @@ def _native_pwsh_write_submit(pipe: str, text: str) -> bool:
         return False
     time.sleep(0.15)
     if _native_pwsh_prompt_still_contains(pipe, text):
-        enter_result = _native_pwsh_write(pipe, "\r\n", submit=False)
+        enter_result = _native_pwsh_write(pipe, "\r", submit=False)
         return _console_write_ok(enter_result)
     return True
 
@@ -635,7 +635,7 @@ def build_dab_press_keys(
                 normalized = (keys or "").strip().lower()
                 payload = ""
                 if normalized in {"{enter}", "enter"}:
-                    payload = "\r\n"
+                    payload = "\r"
                 elif normalized in {"ctrl+u", "^u"}:
                     payload = "\x15"
                 elif normalized in {"^c", "ctrl+c"}:
@@ -845,7 +845,7 @@ def terminal_send_keys(
         normalized = (keys or "").strip().lower()
         payload = ""
         if normalized in {"{enter}", "enter"}:
-            payload = "\r\n"
+            payload = "\r"
         elif normalized in {"ctrl+u", "^u"}:
             payload = "\x15"
         elif normalized in {"^c", "ctrl+c"}:

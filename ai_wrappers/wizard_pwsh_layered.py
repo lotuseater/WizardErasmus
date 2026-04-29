@@ -295,7 +295,7 @@ def build_wizard_pwsh_injector(
             if ok:
                 post_submit_sleep(0.15)
                 if _pending_prompt_still_contains(payload):
-                    enter_resp = client.write("\r\n", submit=False)
+                    enter_resp = client.write("\r", submit=False)
                     enter_ok = (
                         isinstance(enter_resp, dict)
                         and enter_resp.get("status") in (None, "ok", "success")

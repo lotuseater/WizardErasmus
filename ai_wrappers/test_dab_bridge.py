@@ -150,6 +150,8 @@ def test_build_dab_injector_prefers_native_powershell_pipe(monkeypatch, tmp_path
         "_native_pwsh_write",
         lambda pipe, text, submit: calls.append((pipe, text, submit)) or {"status": "ok", "written": 6},
     )
+    monkeypatch.setattr(dab_bridge, "_native_pwsh_read", lambda pipe: {"status": "ok", "text": "Codex\nWorking..."})
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
     monkeypatch.setattr(
         dab_bridge,
         "dab_console_text",
@@ -160,6 +162,40 @@ def test_build_dab_injector_prefers_native_powershell_pipe(monkeypatch, tmp_path
     injector("go on")
 
     assert calls == [("wizard-pwsh-4242", "go on", True)]
+
+
+def test_build_dab_injector_native_powershell_sends_enter_when_prompt_still_has_text(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Native",
+        transport="dab-background-first",
+        capabilities=["write_input"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
+    calls: list[tuple[str, str, bool]] = []
+
+    monkeypatch.setattr(dab_bridge, "_native_pwsh_pipe_for_pid", lambda pid: "wizard-pwsh-4242" if pid == 4242 else "")
+    monkeypatch.setattr(
+        dab_bridge,
+        "_native_pwsh_write",
+        lambda pipe, text, submit: calls.append((pipe, text, submit)) or {"status": "ok", "written": len(text)},
+    )
+    monkeypatch.setattr(dab_bridge, "_native_pwsh_read", lambda pipe: {"status": "ok", "text": "Codex\n› go on"})
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_console_text",
+        lambda pid, text: (_ for _ in ()).throw(AssertionError("native pipe should be tried before DAB console input")),
+    )
+
+    injector = dab_bridge.build_dab_injector(99, observer=lambda: "before", session_id=str(session["session_id"]))
+    injector("go on")
+
+    assert calls == [("wizard-pwsh-4242", "go on", True), ("wizard-pwsh-4242", "\r", False)]
 
 
 def test_build_dab_injector_prefers_last_console_read_pid(monkeypatch, tmp_path):

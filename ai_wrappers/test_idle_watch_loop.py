@@ -3678,7 +3678,7 @@ def test_build_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
     )
     assert inject is not None
     assert inject("go on") is True
-    assert calls == [("go on", True), ("\r\n", False)]
+    assert calls == [("go on", True), ("\r", False)]
 
 
 def test_build_wizard_pwsh_injector_returns_false_on_write_failure():
@@ -3705,7 +3705,7 @@ def test_build_wizard_pwsh_key_sender_maps_prompt_clear_and_enter():
     assert send_keys("{ENTER}") is True
     assert send_keys("{DOWN}") is True
     assert send_keys("{UP}") is True
-    assert calls == [("\x15", False), ("\r\n", False), ("\x1b[B", False), ("\x1b[A", False)]
+    assert calls == [("\x15", False), ("\r", False), ("\x1b[B", False), ("\x1b[A", False)]
 
 
 def test_layered_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
@@ -3724,7 +3724,7 @@ def test_layered_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
     )
     assert inject is not None
     assert inject("go on") is True
-    assert calls == [("go on", True), ("\r\n", False)]
+    assert calls == [("go on", True), ("\r", False)]
 
 
 def test_loop_emits_tick_complete_when_signal_sink_set():

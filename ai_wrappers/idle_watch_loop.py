@@ -1217,7 +1217,7 @@ def _build_wizard_pwsh_injector(
             if ok:
                 post_submit_sleep(0.15)
                 if _pending_prompt_still_contains(payload):
-                    enter_resp = client.write("\r\n", submit=False)
+                    enter_resp = client.write("\r", submit=False)
                     enter_ok = (
                         isinstance(enter_resp, dict)
                         and enter_resp.get("status") in (None, "ok", "success")
@@ -1257,7 +1257,7 @@ def _build_wizard_pwsh_key_sender(
     def send(keys: str) -> bool:
         normalized = (keys or "").strip().lower()
         if normalized in {"{enter}", "enter"}:
-            payload = "\r\n"
+            payload = "\r"
         elif normalized in {"ctrl+u", "^u"}:
             payload = "\x15"
         elif normalized in {"^c", "ctrl+c"}:
