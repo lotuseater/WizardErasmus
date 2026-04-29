@@ -3773,6 +3773,53 @@ def test_run_cli_uses_recorded_pwsh_pipe_without_discovered_pid(monkeypatch):
     assert {"last_delivery_mode": "pwsh_console_write", "last_no_focus_failure": ""} in updates
 
 
+def test_run_cli_without_recorded_pwsh_handle_does_not_scan_for_pid(monkeypatch):
+    dab_calls: list[str] = []
+
+    class OneShotLoop:
+        def __init__(self, **kwargs):
+            self.injector = kwargs["injector"]
+
+        def run(self, *args, **kwargs):
+            self.injector("go on")
+            return 0
+
+    monkeypatch.setattr(
+        iwl,
+        "_build_dab_triple",
+        lambda *a, **k: (
+            lambda: "Codex ready",
+            lambda text: dab_calls.append(text),
+            lambda _keys: None,
+        ),
+    )
+    monkeypatch.setattr(
+        iwl,
+        "discover_target_pwsh_pid",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("loop attach must not scan for a target pid")),
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "load_session",
+        lambda _sid: {"session_id": "sess-no-handle"},
+    )
+    monkeypatch.setattr(iwl, "IdleWatchLoop", OneShotLoop)
+
+    rc = iwl.run_cli([
+        "--mode",
+        "dab",
+        "--hwnd",
+        "123",
+        "--session-id",
+        "sess-no-handle",
+        "--max-ticks",
+        "1",
+    ])
+
+    assert rc == 0
+    assert dab_calls == ["go on"]
+
+
 def test_build_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
     calls: list[tuple[str, bool]] = []
 

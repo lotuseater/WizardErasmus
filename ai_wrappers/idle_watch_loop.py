@@ -3816,11 +3816,7 @@ def run_cli(argv: Sequence[str]) -> int:
         except Exception:
             target_pwsh_pipe = ""
             recorded_target_pwsh_pid = 0
-        target_pwsh_pid = (
-            recorded_target_pwsh_pid
-            if target_pwsh_pipe
-            else discover_target_pwsh_pid(session_id=args.session_id)
-        )
+        target_pwsh_pid = recorded_target_pwsh_pid
         if target_pwsh_pid or target_pwsh_pipe:
             if signal_emit is not None:
                 signal_emit("wizard.loop.attached", {
