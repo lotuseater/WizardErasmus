@@ -43,6 +43,7 @@ def _launch_loop_session(
     *,
     max_seconds: int = 90,
     child_args: list[str] | None = None,
+    loop_args: list[str] | None = None,
 ) -> tuple[subprocess.Popen, str, Path]:
     codex = shutil.which("codex")
     if not codex:
@@ -66,6 +67,7 @@ def _launch_loop_session(
             "2",
             "--max-seconds",
             str(max_seconds),
+            *(loop_args or []),
         ],
         cwd=str(REPO_ROOT),
     )
@@ -77,6 +79,16 @@ def _launch_loop_session(
             time.sleep(0.5)
     assert session is not None, "no new managed codex session was registered"
     session_id = str(session["session_id"])
+    attach_deadline = time.time() + 45.0
+    while time.time() < attach_deadline:
+        latest = managed_terminal.load_session(session_id) or {}
+        if int(latest.get("hwnd") or 0) > 0 and str(latest.get("state") or "") != "launched":
+            session = latest
+            break
+        if proc.poll() is not None:
+            raise AssertionError(f"loop process exited before attach; rc={proc.returncode}")
+        time.sleep(0.5)
+    assert int((session or {}).get("hwnd") or 0) > 0, "managed loop session never attached to a visible hwnd"
     terminal_capture_checkpoint("launch", session_id=session_id, artifact_dir=str(artifact_dir))
     return proc, session_id, artifact_dir
 
@@ -113,6 +125,33 @@ def _terminate_process_tree(proc: subprocess.Popen | None, *, wait_timeout: floa
                 proc.wait(timeout=5)
             except Exception:
                 return
+
+
+def _terminate_managed_loop_session(session_id: str) -> None:
+    seen: set[int] = set()
+    for _ in range(3):
+        session = managed_terminal.load_session(session_id) or {}
+        candidate_pids = [
+            int(session.get("loop_driver_pid") or 0),
+            int(session.get("loop_target_pwsh_pid") or 0),
+            int(session.get("process_pid") or 0),
+        ]
+        killed = False
+        for pid in candidate_pids:
+            if pid <= 0 or pid in seen:
+                continue
+            seen.add(pid)
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            killed = True
+        if not killed:
+            break
+        time.sleep(0.5)
 
 
 def _wait_for_state(
@@ -200,17 +239,69 @@ def _finalize_session(proc: subprocess.Popen, session_id: str, artifact_dir: Pat
     assert final["status"] == "ok"
     final_status = terminal_status(session_id=session_id)
     assert final_status["status"] == "ok"
-    try:
-        proc.wait(timeout=45)
-    except subprocess.TimeoutExpired:
-        _terminate_process_tree(proc, wait_timeout=10.0)
+    _terminate_process_tree(proc, wait_timeout=10.0)
+    _terminate_managed_loop_session(session_id)
     return dict(final_status["session"])
+
+
+def _capture_final_session(session_id: str, artifact_dir: Path) -> dict:
+    final = terminal_capture_checkpoint("final", session_id=session_id, artifact_dir=str(artifact_dir))
+    assert final["status"] == "ok"
+    final_status = terminal_status(session_id=session_id)
+    assert final_status["status"] == "ok"
+    return dict(final_status["session"])
+
+
+def _wait_for_delivery_mode(
+    session_id: str,
+    wanted: str,
+    *,
+    artifact_dir: Path,
+    timeout: float = 45.0,
+) -> dict:
+    deadline = time.time() + timeout
+    latest_session: dict = {}
+    latest_mode = ""
+    while time.time() < deadline:
+        status = terminal_status(session_id=session_id)
+        assert status["status"] == "ok"
+        latest_session = dict(status["session"])
+        latest_mode = str(latest_session.get("last_delivery_mode") or "")
+        if latest_mode == wanted:
+            return latest_session
+        time.sleep(1.0)
+    pytest.fail(f"timed out waiting for delivery mode {wanted!r}; last={latest_mode!r}")
 
 
 def _assert_common_final_invariants(final_session: dict) -> None:
     final_text = str(final_session.get("last_text_preview") or "")
     assert final_session.get("last_delivery_mode") != "background_failed_fallback_focus"
+    assert final_session.get("last_delivery_mode") != "background_failed_no_focus"
     assert "The term 's' is not recognized" not in final_text
+
+
+def _assert_visible_managed_loop_session(session_id: str, artifact_dir: Path, label: str) -> dict:
+    checkpoint = terminal_capture_checkpoint(label, session_id=session_id, artifact_dir=str(artifact_dir))
+    assert checkpoint["status"] == "ok"
+    status = terminal_status(session_id=session_id)
+    assert status["status"] == "ok"
+    session = dict(status["session"])
+    hwnd = int(session.get("hwnd") or 0)
+    assert hwnd > 0
+    text = str(session.get("last_text_preview") or "")
+    assert text.strip(), "visible loop tab should have readable terminal text"
+    return session
+
+
+def _assert_loop_sent_via_wizard_pwsh(session_id: str, artifact_dir: Path, *, timeout: float = 45.0) -> dict:
+    session = _wait_for_delivery_mode(
+        session_id,
+        "pwsh_console_write",
+        artifact_dir=artifact_dir,
+        timeout=timeout,
+    )
+    assert str(session.get("last_no_focus_failure") or "") != "background_failed_no_focus"
+    return session
 
 
 def _capture_window_checkpoint(hwnd: int, label: str, artifact_dir: Path) -> tuple[str, Path]:
@@ -422,6 +513,80 @@ while ($true) {{
     )
     hwnd = wait_for_window_hwnd(title, timeout=20.0)
     return proc, hwnd
+
+
+@pytest.mark.skipif(not LIVE_ENABLED, reason="set WIZARD_LOOP_LIVE=1 to run the real no-focus canary")
+def test_real_visual_codex_loop_launches_visible_managed_tab():
+    """Live canary: `codex loop` opens a visible session and sends `go on`.
+
+    This intentionally exercises the installed wrapper and real Codex TUI
+    instead of the unit-level dummy loop path. It uses a short period so
+    the test observes the actual loop nudge, not just launch.
+    """
+    proc, session_id, artifact_dir = _launch_loop_session(
+        max_seconds=45,
+        loop_args=[
+            "--period",
+            "5",
+            "--text",
+            "go on",
+            "--prompt",
+            "Plan a one-sentence harmless repo check, then pause briefly.",
+        ],
+    )
+    try:
+        session = _assert_visible_managed_loop_session(
+            session_id,
+            artifact_dir,
+            "codex_loop_visible",
+        )
+        state = str(session.get("semantic_state") or session.get("state") or "")
+        assert state, "visible loop session should report a semantic or managed state"
+        _assert_loop_sent_via_wizard_pwsh(session_id, artifact_dir, timeout=65.0)
+        final_session = _capture_final_session(session_id, artifact_dir)
+        _assert_common_final_invariants(final_session)
+    finally:
+        _terminate_process_tree(proc)
+        _terminate_managed_loop_session(session_id)
+
+
+@pytest.mark.skipif(not LIVE_ENABLED, reason="set WIZARD_LOOP_LIVE=1 to run the real resume-loop canary")
+def test_real_visual_codex_loop_resume_launches_visible_resume_flow():
+    """Live canary: `codex loop resume` opens resume flow and can nudge it."""
+    proc, session_id, artifact_dir = _launch_loop_session(
+        max_seconds=45,
+        child_args=["resume"],
+        loop_args=[
+            "--period",
+            "5",
+            "--text",
+            "go on",
+        ],
+    )
+    try:
+        session = _assert_visible_managed_loop_session(
+            session_id,
+            artifact_dir,
+            "codex_loop_resume_visible",
+        )
+        state = str(session.get("semantic_state") or session.get("state") or "")
+        assert state, "resume loop session should report a semantic or managed state"
+        delivered = _assert_loop_sent_via_wizard_pwsh(session_id, artifact_dir, timeout=65.0)
+        text = str(delivered.get("last_text_preview") or session.get("last_text_preview") or "").lower()
+        delivered_state = str(delivered.get("semantic_state") or delivered.get("state") or state)
+        assert (
+            "resume" in text
+            or "conversation" in text
+            or "codex" in text
+            or "go on" in text
+            or delivered_state
+            in {"resume_picker", "codex_ready", "no_resume_targets", "question", "plan_prompt", "interrupted"}
+        )
+        final_session = _capture_final_session(session_id, artifact_dir)
+        _assert_common_final_invariants(final_session)
+    finally:
+        _terminate_process_tree(proc)
+        _terminate_managed_loop_session(session_id)
 
 
 @pytest.mark.skipif(not LIVE_ENABLED, reason="set WIZARD_LOOP_LIVE=1 to run the real no-focus canary")

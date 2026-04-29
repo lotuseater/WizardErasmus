@@ -851,6 +851,32 @@ def discover_target_pwsh_pid(
     pick the newest live wizard pwsh whose `cwd` matches the spawn cwd
     (and started no earlier than ``started_after`` if supplied).
     """
+    sessions: Optional[list[dict]] = None
+
+    def live_sessions() -> list[dict]:
+        nonlocal sessions
+        if sessions is None:
+            try:
+                sessions = list(sessions_provider())
+            except Exception:
+                sessions = []
+        return sessions
+
+    def live_pid(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        rows = live_sessions()
+        if rows:
+            return any(
+                int(info.get("pid") or 0) == pid and bool(info.get("is_alive"))
+                for info in rows
+            )
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
     if session_id:
         try:
             sidecar = managed_terminal.load_session(session_id)
@@ -858,22 +884,24 @@ def discover_target_pwsh_pid(
             sidecar = None
         if sidecar:
             recorded = int(sidecar.get("loop_target_pwsh_pid") or 0)
-            if recorded:
-                return recorded
             recorded_pipe = str(sidecar.get("loop_target_pwsh_pipe") or "").strip()
             if recorded_pipe:
-                for info in sessions_provider():
+                for info in live_sessions():
                     if not info.get("is_alive"):
                         continue
                     if str(info.get("pipe_name") or "") == recorded_pipe:
-                        return int(info.get("pid") or 0)
+                        pid = int(info.get("pid") or 0)
+                        if pid:
+                            return pid
+            if recorded and live_pid(recorded):
+                return recorded
             if not cwd:
                 cwd = str(sidecar.get("cwd") or "")
     if not cwd:
         return 0
     target_cwd = os.path.normcase(os.path.abspath(cwd))
     candidates: list[dict] = []
-    for info in sessions_provider():
+    for info in live_sessions():
         if not info.get("is_alive"):
             continue
         info_cwd = info.get("cwd") or ""
@@ -1042,6 +1070,7 @@ def _build_wizard_pwsh_injector(
     pwsh_pid: int,
     *,
     client_factory: Optional[Callable[[int], object]] = None,
+    post_submit_sleep: Callable[[float], None] = time.sleep,
 ) -> Optional[Callable[[str], bool]]:
     """Return a callable that writes to a wizard pwsh's console buffer.
 
@@ -1062,6 +1091,30 @@ def _build_wizard_pwsh_injector(
     except Exception:
         return None
 
+    def _read_text() -> str:
+        try:
+            resp = client.read(max_lines=20)
+        except Exception:
+            return ""
+        if not isinstance(resp, dict):
+            return ""
+        text = resp.get("text")
+        if isinstance(text, str):
+            return text
+        lines = resp.get("lines")
+        if isinstance(lines, list):
+            return "\n".join(str(line) for line in lines)
+        return ""
+
+    def _pending_prompt_still_contains(payload: str) -> bool:
+        if not payload.strip():
+            return False
+        snapshot = _read_text()
+        if not snapshot:
+            return False
+        active = effective_active_prompt_text(snapshot)
+        return bool(active and payload.strip() in active)
+
     def deliver(text: str) -> bool:
         if not text:
             return True
@@ -1069,13 +1122,72 @@ def _build_wizard_pwsh_injector(
             # Let the wizard-pwsh control verb synthesize submission. Passing
             # text that already ends in a newline can leave normal Codex TUI
             # prompts queued instead of submitted in recent builds.
-            resp = client.write(text.rstrip("\r\n"), submit=True)
+            payload = text.rstrip("\r\n")
+            resp = client.write(payload, submit=True)
             ok = isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
+            if ok:
+                post_submit_sleep(0.15)
+                if _pending_prompt_still_contains(payload):
+                    enter_resp = client.write("\r\n", submit=False)
+                    enter_ok = (
+                        isinstance(enter_resp, dict)
+                        and enter_resp.get("status") in (None, "ok", "success")
+                    )
+                    ok = ok and enter_ok
             return bool(ok)
         except Exception:
             return False
 
     return deliver
+
+
+def _build_wizard_pwsh_key_sender(
+    pwsh_pid: int,
+    *,
+    client_factory: Optional[Callable[[int], object]] = None,
+) -> Optional[Callable[[str], bool]]:
+    """Return a limited focus-free key sender for simple prompt controls.
+
+    The wizard-pwsh `write` verb accepts characters, not arbitrary virtual
+    keys. That is enough for the loop's most important non-text actions:
+    Ctrl+U prompt clear, Enter submit, and Ctrl+C interrupt. Arrow/menu
+    navigation still falls back to DAB.
+    """
+    if pwsh_pid <= 0:
+        return None
+    if client_factory is None:
+        client_cls, _err = _import_wizard_pwsh_client()
+        if client_cls is None:
+            return None
+        client_factory = lambda pid: client_cls(pid=pid)  # type: ignore[misc]
+    try:
+        client = client_factory(pwsh_pid)
+    except Exception:
+        return None
+
+    def send(keys: str) -> bool:
+        normalized = (keys or "").strip().lower()
+        if normalized in {"{enter}", "enter"}:
+            payload = "\r\n"
+        elif normalized in {"ctrl+u", "^u"}:
+            payload = "\x15"
+        elif normalized in {"^c", "ctrl+c"}:
+            payload = "\x03"
+        elif normalized in {"{down}", "down"}:
+            payload = "\x1b[B"
+        elif normalized in {"{up}", "up"}:
+            payload = "\x1b[A"
+        elif normalized in {"shift+{tab}", "shift+tab"}:
+            payload = "\x1b[Z"
+        else:
+            return False
+        try:
+            resp = client.write(payload, submit=False)
+        except Exception:
+            return False
+        return isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
+
+    return send
 
 
 def _menu_navigation_keys(snapshot: str, decision: MenuDecision) -> list[str]:
@@ -1607,6 +1719,20 @@ class IdleWatchLoop:
             self._refresh_menu_tracking(current)
             self._record("plan_mode_wait")
             return "plan_mode_wait"
+        if terminal_state == "question" and self.menu_detector is not None:
+            self._refresh_menu_tracking(current)
+            decision = self._menu_answer_due()
+            if decision is not None:
+                self._apply_menu_decision(decision, current)
+                self.baseline = self.observer()
+                self._refresh_menu_tracking(self.baseline)
+                self.silence_start = self.clock()
+                self._record("menu_answered")
+                return "menu_answered"
+            self.baseline = current
+            self.silence_start = self.clock()
+            self._record("menu_waiting")
+            return "menu_waiting"
         if not self._same_effective_snapshot(current):
             self.baseline = current
             self._refresh_menu_tracking(current)
@@ -2253,6 +2379,21 @@ def _resolve_wt_window_name(loop_args: Sequence[str]) -> str:
     return DEFAULT_LOOP_WT_WINDOW
 
 
+def _loop_uses_wt_tabs(loop_args: Sequence[str]) -> bool:
+    """Return whether wrapper-level loop launch should use WT tabs.
+
+    The default is a separate visible console window. Reusing a shared
+    Windows Terminal top-level HWND is ambiguous because DAB/UIA cannot
+    reliably target one tab by HWND; attaching to the wrong tab caused loop
+    nudges to miss the new session. WT tabs remain opt-in via --wt-window or
+    WIZARD_LOOP_USE_WT_TABS=1.
+    """
+    if _loop_option_value(loop_args, "--wt-window") is not None:
+        return True
+    raw = (os.environ.get("WIZARD_LOOP_USE_WT_TABS") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 def _build_wt_new_tab_command(
     *,
     pwsh_exe: str,
@@ -2354,6 +2495,7 @@ def _spawn_via_cmdlet(
         f"-SessionId {_powershell_single_quote(session_id)}",
         f"-Title {_powershell_single_quote(title)}",
         f"-Cwd {_powershell_single_quote(cwd)}",
+        f"-PwshExe {_powershell_single_quote(pwsh_exe)}",
     ]
     if new_window:
         parts.append("-NewWindow")
@@ -2430,7 +2572,11 @@ def _launch_pwsh_for_loop(
     # (cmdlet missing, JSON parse error, non-zero exit, etc.) we fall
     # through to the legacy spawn path so loops keep working on hosts
     # that haven't pulled the new wizard PowerShell module yet.
-    if popen_factory is None and _cmdlet_spawn_enabled():
+    if popen_factory is None and not new_window and _cmdlet_spawn_enabled():
+        cmdlet_env = dict(env) if env else {}
+        if os.name == "nt":
+            cmdlet_env["WIZARD_PWSH_CONTROL"] = "1"
+            cmdlet_env["WIZARD_PWSH_CONTROL_PIPE"] = _loop_control_pipe_name(str(session["session_id"]))
         cmdlet_result = _spawn_via_cmdlet(
             provider=provider,
             child_args=list(child_args),
@@ -2439,19 +2585,27 @@ def _launch_pwsh_for_loop(
             cwd=os.getcwd(),
             wt_window=wt_window,
             new_window=new_window,
-            extra_env=dict(env) if env else {},
+            extra_env=cmdlet_env,
         )
         if cmdlet_result is not None:
             cmdlet_pid = int(cmdlet_result.get("Pid") or cmdlet_result.get("pid") or 0)
             cmdlet_channel = str(cmdlet_result.get("Channel") or cmdlet_result.get("channel") or "")
             cmdlet_window = str(cmdlet_result.get("WtWindow") or cmdlet_result.get("wtWindow") or "")
+            cmdlet_hwnd = cmdlet_result.get("Hwnd") or cmdlet_result.get("hwnd") or cmdlet_result.get("WindowHwnd")
+            session_updates: dict[str, object] = {
+                "process_pid": cmdlet_pid,
+                "state": "launch_requested",
+                "spawn_mode": cmdlet_channel or "wt_new_tab",
+                "wt_window_id": cmdlet_window,
+                "spawn_via": "start_wizard_managed_terminal",
+            }
+            if os.name == "nt":
+                session_updates["loop_target_pwsh_pipe"] = cmdlet_env.get("WIZARD_PWSH_CONTROL_PIPE", "")
+            if cmdlet_hwnd is not None:
+                session_updates["hwnd"] = int(cmdlet_hwnd)
             updated = managed_terminal.update_session(
                 str(session["session_id"]),
-                process_pid=cmdlet_pid,
-                state="launch_requested",
-                spawn_mode=cmdlet_channel or "wt_new_tab",
-                wt_window_id=cmdlet_window,
-                spawn_via="start_wizard_managed_terminal",
+                **session_updates,
             )
             if isinstance(updated, dict):
                 merged = dict(session)
@@ -2528,6 +2682,7 @@ def _launch_pwsh_for_loop(
 def wait_for_window_hwnd(
     title: str,
     *,
+    fallback_titles: Sequence[str] = (),
     timeout: float = DEFAULT_LAUNCH_WAIT_TIMEOUT,
     poll_interval: float = 0.5,
     find_window: Optional[Callable[[str], dict]] = None,
@@ -2540,22 +2695,115 @@ def wait_for_window_hwnd(
 
         finder = dab_find_window
 
-    title_regex = "^" + re.escape(title) + "$"
+    lookup_titles = [title]
+    for fallback in fallback_titles:
+        fallback_text = str(fallback or "").strip()
+        if fallback_text and fallback_text not in lookup_titles:
+            lookup_titles.append(fallback_text)
+    title_regexes = ["^" + re.escape(item) + "$" for item in lookup_titles]
     deadline = clock() + timeout
+    last_results: dict[str, object] = {}
     while True:
-        result = finder(title_regex)
-        hwnd = result.get("hwnd")
-        if hwnd is None:
-            matches = result.get("matches") or []
-            if matches:
-                hwnd = matches[0].get("hwnd")
-        if hwnd is not None:
-            return int(hwnd)
+        for lookup_title, title_regex in zip(lookup_titles, title_regexes):
+            result = finder(title_regex)
+            last_results[lookup_title] = result
+            hwnd = result.get("hwnd")
+            if hwnd is None:
+                matches = result.get("matches") or []
+                if matches:
+                    hwnd = matches[0].get("hwnd")
+            if hwnd is not None:
+                return int(hwnd)
         if clock() >= deadline:
             raise RuntimeError(
-                f"Timed out waiting for PowerShell window {title!r}: {result!r}"
+                f"Timed out waiting for PowerShell window {title!r}"
+                f" (checked {lookup_titles!r}): {last_results!r}"
             )
         sleep_fn(poll_interval)
+
+
+def _visible_windows_terminal_windows() -> list[dict[str, object]]:
+    """Return visible Windows Terminal top-level windows on Windows."""
+    if os.name != "nt":
+        return []
+    try:
+        user32 = ctypes.windll.user32
+    except Exception:
+        return []
+
+    enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    windows: list[dict[str, object]] = []
+
+    def _callback(hwnd, _lparam):
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            class_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, class_buf, 256)
+            class_name = class_buf.value
+            if class_name == "CASCADIA_HOSTING_WINDOW_CLASS":
+                title_buf = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(hwnd, title_buf, 512)
+                windows.append({"hwnd": int(hwnd), "title": title_buf.value})
+        except Exception:
+            return True
+        return True
+
+    try:
+        user32.EnumWindows(enum_proc_type(_callback), 0)
+    except Exception:
+        return []
+    return windows
+
+
+def _visible_windows_terminal_hwnds() -> list[int]:
+    return [int(item["hwnd"]) for item in _visible_windows_terminal_windows()]
+
+
+def _fallback_wt_tab_hwnd(session: dict[str, object]) -> Optional[int]:
+    if str(session.get("spawn_mode") or "") != "wt_new_tab":
+        return None
+    windows = _visible_windows_terminal_windows()
+    title = str(session.get("window_title") or "").casefold()
+    if not title:
+        return None
+    title_matches = [
+        item for item in windows
+        if title in str(item.get("title") or "").casefold()
+    ]
+    if title_matches:
+        return int(title_matches[0]["hwnd"])
+    return None
+
+
+def _fallback_new_window_hwnd(
+    *,
+    before_hwnds: set[int],
+    provider: str,
+) -> Optional[int]:
+    """Return a newly visible terminal HWND for new-console spawns.
+
+    On Windows 11, launching `pwsh` can be routed through Windows Terminal
+    even when we requested a separate console. Codex may retitle the window
+    before the exact launch title is observable, so compare top-level
+    terminal HWNDs captured before and after spawn. This is only used for
+    new-window/new-console launches; shared WT tabs stay explicit because
+    they do not create a distinct HWND.
+    """
+    provider_text = str(provider or "").casefold()
+    candidates = [
+        item for item in _visible_windows_terminal_windows()
+        if int(item.get("hwnd") or 0) not in before_hwnds
+    ]
+    if not candidates:
+        return None
+    title_matches = [
+        item for item in candidates
+        if provider_text and provider_text in str(item.get("title") or "").casefold()
+    ]
+    selected = title_matches[0] if title_matches else candidates[0]
+    hwnd = int(selected.get("hwnd") or 0)
+    return hwnd or None
 
 
 def _apply_bootstrap_menu_decision(
@@ -2759,15 +3007,17 @@ def run_wrapper_loop(
         ensure_project_trust(os.getcwd())
     normalized_child_args = _child_args_with_loop_defaults(normalized_child_args, provider=provider)
 
-    new_window = _loop_has_flag(normalized_loop_args, "--new-window")
+    use_wt_tabs = _loop_uses_wt_tabs(normalized_loop_args)
+    new_window = _loop_has_flag(normalized_loop_args, "--new-window") or not use_wt_tabs
     wt_window = _resolve_wt_window_name(normalized_loop_args)
+    pre_spawn_terminal_hwnds = set(_visible_windows_terminal_hwnds()) if os.name == "nt" else set()
     if not new_window and resolve_wt_exe() is not None:
         emit_loop_status(
             f"Spawning loop tab in Windows Terminal window {wt_window!r} "
-            f"(use --new-window to force a separate console)."
+            f"(default is a separate console; --wt-window opted into tabs)."
         )
     elif new_window:
-        emit_loop_status("Spawning loop in a new console window (--new-window).")
+        emit_loop_status("Spawning loop in a new console window.")
     else:
         emit_loop_status(
             "wt.exe not found; falling back to a new console window. "
@@ -2784,12 +3034,35 @@ def run_wrapper_loop(
         wt_window=wt_window,
     )
     title = str(session["window_title"])
-    hwnd = wait_for_window_hwnd(
-        title,
-        find_window=find_window,
-        sleep_fn=sleep_fn,
-        clock=clock,
-    )
+    session_hwnd = session.get("hwnd") or session.get("Hwnd") or session.get("window_hwnd")
+    if session_hwnd is not None:
+        hwnd = int(session_hwnd)
+    else:
+        fallback_titles: list[str] = []
+        if str(session.get("spawn_mode") or "") == "wt_new_tab":
+            wt_window = str(session.get("wt_window_id") or "").strip()
+            if wt_window:
+                fallback_titles.append(wt_window)
+        try:
+            hwnd = wait_for_window_hwnd(
+                title,
+                fallback_titles=fallback_titles,
+                find_window=find_window,
+                sleep_fn=sleep_fn,
+                clock=clock,
+            )
+        except RuntimeError:
+            fallback_hwnd = (
+                _fallback_new_window_hwnd(
+                    before_hwnds=pre_spawn_terminal_hwnds,
+                    provider=provider,
+                )
+                if str(session.get("spawn_mode") or "") == "new_console"
+                else _fallback_wt_tab_hwnd(session)
+            )
+            if fallback_hwnd is None:
+                raise
+            hwnd = fallback_hwnd
     managed_terminal.update_session(
         str(session["session_id"]),
         hwnd=int(hwnd),
@@ -3260,13 +3533,31 @@ def run_cli(argv: Sequence[str]) -> int:
     if args.mode == "dab" and args.session_id:
         target_pwsh_pid = discover_target_pwsh_pid(session_id=args.session_id)
         if target_pwsh_pid:
-            freshness_probe = _build_pwsh_freshness_probe(target_pwsh_pid)
+            target_pwsh_pipe = ""
+            try:
+                sidecar = managed_terminal.load_session(str(args.session_id))
+                if sidecar:
+                    target_pwsh_pipe = str(sidecar.get("loop_target_pwsh_pipe") or "").strip()
+            except Exception:
+                target_pwsh_pipe = ""
+            pipe_client_factory = None
+            if target_pwsh_pipe:
+                client_cls, _err = _import_wizard_pwsh_client()
+                if client_cls is not None:
+                    pipe_client_factory = lambda _pid, _cls=client_cls, _pipe=target_pwsh_pipe: _cls(pipe_name=_pipe)  # type: ignore[misc]
+            freshness_probe = _build_pwsh_freshness_probe(
+                target_pwsh_pid,
+                client_factory=pipe_client_factory,
+            )
             if freshness_probe is not None:
                 emit_loop_status(
                     f"Wizard-pwsh freshness probe enabled (target pid={target_pwsh_pid}); "
                     f"silent-tick nudges suppressed when pwsh reports recent activity."
                 )
-            pwsh_observe = _build_wizard_pwsh_observer(target_pwsh_pid)
+            pwsh_observe = _build_wizard_pwsh_observer(
+                target_pwsh_pid,
+                client_factory=pipe_client_factory,
+            )
             if pwsh_observe is not None:
                 dab_observe = observer
 
@@ -3281,7 +3572,14 @@ def run_cli(argv: Sequence[str]) -> int:
                     f"Wizard-pwsh observer enabled (target pid={target_pwsh_pid}); "
                     f"DAB OCR stays as fallback."
                 )
-            pwsh_inject = _build_wizard_pwsh_injector(target_pwsh_pid)
+            pwsh_inject = _build_wizard_pwsh_injector(
+                target_pwsh_pid,
+                client_factory=pipe_client_factory,
+            )
+            pwsh_keys = _build_wizard_pwsh_key_sender(
+                target_pwsh_pid,
+                client_factory=pipe_client_factory,
+            )
             if pwsh_inject is not None:
                 emit_loop_status(
                     f"Wizard-pwsh delivery enabled (target pid={target_pwsh_pid}); "
@@ -3325,6 +3623,23 @@ def run_cli(argv: Sequence[str]) -> int:
                     dab_inject(text)
 
                 injector = layered_inject
+            if pwsh_keys is not None and press_keys is not None:
+                dab_press_keys = press_keys
+
+                def layered_press_keys(keys: str) -> None:
+                    if pwsh_keys(keys):
+                        try:
+                            managed_terminal.update_session(
+                                args.session_id,
+                                last_delivery_mode="pwsh_console_write",
+                                last_no_focus_failure="",
+                            )
+                        except Exception:
+                            pass
+                        return
+                    dab_press_keys(keys)
+
+                press_keys = layered_press_keys
     emit_loop_status(
         "Managing "
         + describe_loop_target(

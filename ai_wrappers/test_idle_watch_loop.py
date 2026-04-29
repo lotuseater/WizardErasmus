@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 import ai_wrappers.idle_watch_loop as iwl
+import ai_wrappers.wizard_pwsh_layered as layered
 from ai_wrappers import managed_terminal
 from ai_wrappers.idle_watch_loop import (
     DEFAULT_MENU_TIMEOUT,
@@ -2581,8 +2582,8 @@ def test_run_wrapper_loop_strips_spawn_only_flags_from_attach_args(monkeypatch):
     assert "alt" not in argv
 
 
-def test_run_wrapper_loop_default_uses_wt_new_tab_when_wt_available(monkeypatch):
-    """Default spawn path on Windows is `wt.exe -w wizard-loops new-tab`."""
+def test_run_wrapper_loop_default_uses_new_console_even_when_wt_available(monkeypatch):
+    """Default wrapper loop launch uses a separate visible console."""
     launched: dict = {}
     import ai_wrappers.idle_watch_loop as iwl
 
@@ -2627,27 +2628,149 @@ def test_run_wrapper_loop_default_uses_wt_new_tab_when_wt_available(monkeypatch)
     )
     assert rc == 0
     cmd = launched["cmd"]
-    assert cmd[0] == r"C:\tools\wt.exe"
-    assert cmd[1:3] == ["-w", "wizard-loops"]
-    assert cmd[3] == "new-tab"
-    # cwd present and inner pwsh invocation preserved
-    assert "-d" in cmd
-    assert "--title" in cmd
+    assert cmd[0] != r"C:\tools\wt.exe"
+    assert "new-tab" not in cmd
     assert r"C:\Tools\pwsh.exe" in cmd
     assert "-EncodedCommand" in cmd
-    # Must NOT use CREATE_NEW_CONSOLE — wt.exe is the surface
-    assert launched["creationflags"] == 0
-    # Managed-terminal record captures the tab spawn mode + window id
     spawn_modes = [up for _sid, up in session_updates if up.get("spawn_mode")]
     assert spawn_modes, "spawn_mode must be persisted on the managed-terminal record"
-    assert spawn_modes[0]["spawn_mode"] == "wt_new_tab"
-    assert spawn_modes[0]["wt_window_id"] == "wizard-loops"
+    assert spawn_modes[0]["spawn_mode"] == "new_console"
+    assert spawn_modes[0]["wt_window_id"] == ""
     assert launched["env"]["WIZARD_PWSH_CONTROL"] == "1"
     assert (
         launched["env"]["WIZARD_PWSH_CONTROL_PIPE"]
         == "wizard-loop-sess-tab"
     )
     assert spawn_modes[0]["loop_target_pwsh_pipe"] == "wizard-loop-sess-tab"
+
+
+def test_run_wrapper_loop_wt_window_opt_in_accepts_shared_wt_window_title(monkeypatch):
+    """WT tabs remain opt-in for callers that explicitly request them."""
+    import ai_wrappers.idle_watch_loop as iwl
+
+    class FakePopen:
+        def __init__(self, cmd, env=None, creationflags=0):
+            self.pid = 7777
+
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "create_session",
+        lambda **kw: {"session_id": "sess-wt-fallback", "window_title": kw["window_title"], "provider": kw["provider"]},
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda session_id, **updates: {"session_id": session_id, **updates},
+    )
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
+    monkeypatch.setattr(iwl, "resolve_wt_exe", lambda: r"C:\tools\wt.exe")
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
+
+    seen_patterns: list[str] = []
+
+    def fake_find_window(pattern: str) -> dict:
+        seen_patterns.append(pattern)
+        if pattern == "^wizard\\-loops$":
+            return {"status": "ok", "hwnd": 4254}
+        return {"status": "ok", "matches": []}
+
+    rc = run_wrapper_loop(
+        ["--provider", "claude", "--no-bootstrap", "--wt-window", "wizard-loops"],
+        child_args=[],
+        command_name="claude",
+        popen_factory=FakePopen,
+        find_window=fake_find_window,
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+
+    assert rc == 0
+    assert any(pattern == "^wizard\\-loops$" for pattern in seen_patterns)
+
+
+def test_run_wrapper_loop_uses_cmdlet_hwnd_when_available(monkeypatch):
+    import ai_wrappers.idle_watch_loop as iwl
+
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "create_session",
+        lambda **kw: {"session_id": "sess-hwnd", "window_title": kw["window_title"], "provider": kw["provider"]},
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda session_id, **updates: {"session_id": session_id, **updates},
+    )
+    monkeypatch.setattr(
+        iwl,
+        "_spawn_via_cmdlet",
+        lambda **kw: {"Pid": 7777, "Channel": "wt_new_tab", "WtWindow": "wizard-loops", "Hwnd": 4260},
+    )
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+    monkeypatch.setattr(iwl, "_build_dab_triple", lambda *a, **k: (lambda: "ready", lambda _t: None, lambda _k: None))
+
+    def fail_find_window(_pattern: str) -> dict:
+        raise AssertionError("cmdlet-provided hwnd should bypass DAB title lookup")
+
+    rc = run_wrapper_loop(
+        ["--provider", "claude", "--no-bootstrap", "--wt-window", "wizard-loops"],
+        child_args=[],
+        command_name="claude",
+        find_window=fail_find_window,
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+
+    assert rc == 0
+
+
+def test_run_wrapper_loop_refuses_ambiguous_visible_wt_fallback(monkeypatch):
+    import ai_wrappers.idle_watch_loop as iwl
+
+    monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
+    monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "create_session",
+        lambda **kw: {"session_id": "sess-visible-wt", "window_title": kw["window_title"], "provider": kw["provider"]},
+    )
+    monkeypatch.setattr(
+        iwl.managed_terminal,
+        "update_session",
+        lambda session_id, **updates: {"session_id": session_id, **updates},
+    )
+    monkeypatch.setattr(
+        iwl,
+        "_spawn_via_cmdlet",
+        lambda **kw: {"Pid": 7777, "Channel": "wt_new_tab", "WtWindow": "wizard-loops"},
+    )
+    monkeypatch.setattr(iwl, "wait_for_window_hwnd", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("not found")))
+    monkeypatch.setattr(iwl, "_visible_windows_terminal_windows", lambda: [{"hwnd": 4262, "title": "codex"}])
+    monkeypatch.setattr(iwl, "bootstrap_loop_session", lambda *a, **k: True)
+
+    captured: dict = {}
+
+    def fake_build_dab_triple(_window, hwnd=None, **_kwargs):
+        captured["hwnd"] = hwnd
+        return (lambda: "ready", lambda _t: None, lambda _k: None)
+
+    monkeypatch.setattr(iwl, "_build_dab_triple", fake_build_dab_triple)
+
+    with pytest.raises(RuntimeError):
+        run_wrapper_loop(
+            ["--provider", "claude", "--no-bootstrap", "--wt-window", "wizard-loops"],
+            child_args=[],
+            command_name="claude",
+            sleep_fn=lambda _s: None,
+            clock=lambda: 0.0,
+        )
+
+    assert "hwnd" not in captured
 
 
 def test_run_wrapper_loop_new_window_flag_falls_back_to_console(monkeypatch):
@@ -3069,12 +3192,20 @@ def test_resolve_wt_exe_falls_back_to_localappdata(tmp_path, monkeypatch):
 
 def test_discover_target_pwsh_pid_uses_sidecar_record(tmp_path, monkeypatch):
     """`discover_target_pwsh_pid` should prefer a sidecar-recorded
-    `loop_target_pwsh_pid` over enumeration."""
+    live `loop_target_pwsh_pid` over cwd enumeration."""
     sid = "sess-disc-1"
     monkeypatch.setattr(iwl.managed_terminal, "load_session", lambda _s: {
         "session_id": sid, "loop_target_pwsh_pid": 12345, "cwd": str(tmp_path),
     })
-    pid = iwl.discover_target_pwsh_pid(session_id=sid)
+    pid = iwl.discover_target_pwsh_pid(
+        session_id=sid,
+        sessions_provider=lambda: [
+            {"pid": 12345, "pipe_name": "wizard-loop-recorded", "cwd": str(tmp_path),
+             "executable": "pwsh.exe", "started_at": "2026-04-28T02:00:00", "is_alive": True},
+            {"pid": 67890, "pipe_name": "wizard-loop-newer-cwd", "cwd": str(tmp_path),
+             "executable": "pwsh.exe", "started_at": "2026-04-28T05:00:00", "is_alive": True},
+        ],
+    )
     assert pid == 12345
 
 
@@ -3118,6 +3249,72 @@ def test_discover_target_pwsh_pid_prefers_sidecar_pipe_over_cwd(monkeypatch):
     assert pid == 2002
 
 
+def test_discover_target_pwsh_pid_ignores_dead_recorded_pid(monkeypatch):
+    """A stale sidecar PID must not force delivery onto a dead wizard-pwsh.
+
+    This is the observed failure mode for long-lived loop tabs: the loop
+    recorded background DAB failures after a dead `loop_target_pwsh_pid`
+    prevented the live cwd-matched wizard-pwsh from being selected.
+    """
+    monkeypatch.setattr(iwl.managed_terminal, "load_session", lambda _s: {
+        "session_id": "sess-stale-pid",
+        "loop_target_pwsh_pid": 1111,
+        "cwd": r"C:\Repo",
+    })
+    sessions = [
+        {"pid": 1111, "pipe_name": "wizard-loop-dead", "cwd": r"C:\Repo",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T05:00:00", "is_alive": False},
+        {"pid": 2222, "pipe_name": "wizard-loop-live", "cwd": r"C:\Repo",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T06:00:00", "is_alive": True},
+    ]
+    pid = iwl.discover_target_pwsh_pid(
+        session_id="sess-stale-pid",
+        sessions_provider=lambda: sessions,
+    )
+    assert pid == 2222
+
+
+def test_discover_target_pwsh_pid_prefers_live_pipe_over_stale_pid(monkeypatch):
+    monkeypatch.setattr(iwl.managed_terminal, "load_session", lambda _s: {
+        "session_id": "sess-stale-pid-with-pipe",
+        "loop_target_pwsh_pid": 1111,
+        "loop_target_pwsh_pipe": "wizard-loop-exact",
+        "cwd": r"C:\Repo",
+    })
+    sessions = [
+        {"pid": 1111, "pipe_name": "wizard-loop-old", "cwd": r"C:\Repo",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T05:00:00", "is_alive": False},
+        {"pid": 3333, "pipe_name": "wizard-loop-exact", "cwd": r"C:\Other",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T04:00:00", "is_alive": True},
+        {"pid": 2222, "pipe_name": "wizard-loop-newest-cwd", "cwd": r"C:\Repo",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T06:00:00", "is_alive": True},
+    ]
+    pid = iwl.discover_target_pwsh_pid(
+        session_id="sess-stale-pid-with-pipe",
+        sessions_provider=lambda: sessions,
+    )
+    assert pid == 3333
+
+
+def test_layered_discover_target_pwsh_pid_ignores_dead_recorded_pid():
+    sessions = [
+        {"pid": 1111, "pipe_name": "wizard-loop-dead", "cwd": r"C:\Repo",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T05:00:00", "is_alive": False},
+        {"pid": 2222, "pipe_name": "wizard-loop-live", "cwd": r"C:\Repo",
+         "executable": "pwsh.exe", "started_at": "2026-04-28T06:00:00", "is_alive": True},
+    ]
+    pid = layered.discover_target_pwsh_pid(
+        session_id="sess-stale-pid",
+        sessions_provider=lambda: sessions,
+        sidecar_loader=lambda _s: {
+            "session_id": "sess-stale-pid",
+            "loop_target_pwsh_pid": 1111,
+            "cwd": r"C:\Repo",
+        },
+    )
+    assert pid == 2222
+
+
 def test_build_wizard_pwsh_injector_returns_none_for_zero_pid():
     inject = iwl._build_wizard_pwsh_injector(0)
     assert inject is None
@@ -3131,12 +3328,34 @@ def test_build_wizard_pwsh_injector_writes_via_client_factory():
             calls.append((text, submit))
             return {"status": "ok"}
 
+        def read(self, max_lines=20):
+            return {"text": "Codex\nWorking..."}
+
     inject = iwl._build_wizard_pwsh_injector(
-        12345, client_factory=lambda _pid: FakeClient(),
+        12345, client_factory=lambda _pid: FakeClient(), post_submit_sleep=lambda _s: None,
     )
     assert inject is not None
     assert inject("go on") is True
     assert calls == [("go on", True)]
+
+
+def test_build_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
+    calls: list[tuple[str, bool]] = []
+
+    class FakeClient:
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok"}
+
+        def read(self, max_lines=20):
+            return {"text": "Codex\n› go on"}
+
+    inject = iwl._build_wizard_pwsh_injector(
+        12345, client_factory=lambda _pid: FakeClient(), post_submit_sleep=lambda _s: None,
+    )
+    assert inject is not None
+    assert inject("go on") is True
+    assert calls == [("go on", True), ("\r\n", False)]
 
 
 def test_build_wizard_pwsh_injector_returns_false_on_write_failure():
@@ -3147,6 +3366,42 @@ def test_build_wizard_pwsh_injector_returns_false_on_write_failure():
     inject = iwl._build_wizard_pwsh_injector(12345, client_factory=lambda _: FakeClient())
     assert inject is not None
     assert inject("go on") is False
+
+
+def test_build_wizard_pwsh_key_sender_maps_prompt_clear_and_enter():
+    calls: list[tuple[str, bool]] = []
+
+    class FakeClient:
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok"}
+
+    send_keys = iwl._build_wizard_pwsh_key_sender(12345, client_factory=lambda _pid: FakeClient())
+    assert send_keys is not None
+    assert send_keys("ctrl+u") is True
+    assert send_keys("{ENTER}") is True
+    assert send_keys("{DOWN}") is True
+    assert send_keys("{UP}") is True
+    assert calls == [("\x15", False), ("\r\n", False), ("\x1b[B", False), ("\x1b[A", False)]
+
+
+def test_layered_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
+    calls: list[tuple[str, bool]] = []
+
+    class FakeClient:
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok"}
+
+        def read(self, max_lines=20):
+            return {"text": "Codex\n› go on"}
+
+    inject = layered.build_wizard_pwsh_injector(
+        12345, client_factory=lambda _pid: FakeClient(), post_submit_sleep=lambda _s: None,
+    )
+    assert inject is not None
+    assert inject("go on") is True
+    assert calls == [("go on", True), ("\r\n", False)]
 
 
 def test_loop_emits_tick_complete_when_signal_sink_set():
@@ -3530,6 +3785,73 @@ def test_launch_pwsh_uses_cmdlet_when_default(monkeypatch):
     assert last_update[1]["spawn_mode"] == "wt_new_tab"
     assert last_update[1]["spawn_via"] == "start_wizard_managed_terminal"
     assert result["spawn_mode"] == "wt_new_tab"
+
+
+def test_spawn_via_cmdlet_passes_resolved_pwsh_exe(monkeypatch):
+    captured: dict = {}
+
+    class Completed:
+        returncode = 0
+        stdout = '{"Pid":7777,"Channel":"wt_new_tab","WtWindow":"wizard-loops"}'
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return Completed()
+
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
+    monkeypatch.setattr(iwl.subprocess, "run", fake_run)
+
+    result = iwl._spawn_via_cmdlet(
+        provider="codex",
+        child_args=["resume"],
+        session_id="sess-cmdlet-2",
+        title="Codex Loop Test",
+        cwd=r"C:\Repo",
+        wt_window="wizard-loops",
+        new_window=False,
+        extra_env={},
+    )
+
+    assert result is not None
+    invoke = captured["cmd"][-1]
+    assert "-PwshExe 'C:\\Tools\\pwsh.exe'" in invoke
+
+
+def test_spawn_via_cmdlet_serializes_env_keys_with_parentheses(monkeypatch):
+    captured: dict = {}
+
+    class Completed:
+        returncode = 0
+        stdout = '{"Pid":7777,"Channel":"wt_new_tab","WtWindow":"wizard-loops"}'
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return Completed()
+
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
+    monkeypatch.setattr(iwl.subprocess, "run", fake_run)
+
+    result = iwl._spawn_via_cmdlet(
+        provider="codex",
+        child_args=["resume"],
+        session_id="sess-cmdlet-env",
+        title="Codex Loop Test",
+        cwd=r"C:\Repo",
+        wt_window="wizard-loops",
+        new_window=False,
+        extra_env={
+            "COMMONPROGRAMFILES(X86)": r"C:\Program Files (x86)\Common Files",
+            "WIZARD_PWSH_CONTROL_PIPE": "wizard-loop-sess-cmdlet-env",
+        },
+    )
+
+    assert result is not None
+    invoke = captured["cmd"][-1]
+    assert "-Env @{" in invoke
+    assert "'COMMONPROGRAMFILES(X86)' = 'C:\\Program Files (x86)\\Common Files'" in invoke
+    assert "'WIZARD_PWSH_CONTROL_PIPE' = 'wizard-loop-sess-cmdlet-env'" in invoke
 
 
 def test_launch_pwsh_falls_back_when_cmdlet_returns_none(monkeypatch):

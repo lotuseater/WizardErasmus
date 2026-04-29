@@ -2715,6 +2715,7 @@ def forward_cli(real_executable: Path, args: list[str], *, env_updates: dict[str
     env = os.environ.copy()
     if env_updates:
         env.update(env_updates)
+    env["WIZARD_CODEX_SYSTEM_WRAPPER_BYPASS"] = "1"
     completed = subprocess.run(_build_windows_command(real_executable, args), check=False, env=env)
     return completed.returncode
 

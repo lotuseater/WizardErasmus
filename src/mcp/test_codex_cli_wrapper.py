@@ -1345,3 +1345,21 @@ def test_non_loop_argv_still_resolves_codex(monkeypatch):
     assert rc == 0
     assert called.get("resolved") is True
     assert called.get("forwarded") == ["--help"]
+
+
+def test_forward_cli_sets_system_wrapper_bypass(monkeypatch):
+    captured = {}
+
+    def fake_run(command, check, env):
+        captured["command"] = command
+        captured["env"] = env
+        return type("Completed", (), {"returncode": 0})()
+
+    monkeypatch.setattr(codex_cli_wrapper.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_cli_wrapper.os, "name", "posix")
+
+    rc = codex_cli_wrapper.forward_cli(Path("/tmp/codex"), ["--version"])
+
+    assert rc == 0
+    assert captured["command"] == ["/tmp/codex", "--version"]
+    assert captured["env"]["WIZARD_CODEX_SYSTEM_WRAPPER_BYPASS"] == "1"

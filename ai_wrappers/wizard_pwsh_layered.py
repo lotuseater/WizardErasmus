@@ -14,7 +14,10 @@ DAB code as the fallback.
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, Callable, Optional
+
+from ai_wrappers.terminal_semantics import current_prompt_region
 
 
 def _import_wizard_pwsh_client():
@@ -67,6 +70,32 @@ def discover_target_pwsh_pid(
     lookup function without importing it; the default tries the loop's
     managed_terminal module.
     """
+    sessions: Optional[list[dict]] = None
+
+    def live_sessions() -> list[dict]:
+        nonlocal sessions
+        if sessions is None:
+            try:
+                sessions = list(sessions_provider())
+            except Exception:
+                sessions = []
+        return sessions
+
+    def live_pid(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        rows = live_sessions()
+        if rows:
+            return any(
+                int(info.get("pid") or 0) == pid and bool(info.get("is_alive"))
+                for info in rows
+            )
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
     if session_id:
         sidecar: Optional[dict] = None
         if sidecar_loader is not None:
@@ -82,7 +111,16 @@ def discover_target_pwsh_pid(
                 sidecar = None
         if sidecar:
             recorded = int(sidecar.get("loop_target_pwsh_pid") or 0)
-            if recorded:
+            recorded_pipe = str(sidecar.get("loop_target_pwsh_pipe") or "").strip()
+            if recorded_pipe:
+                for info in live_sessions():
+                    if not info.get("is_alive"):
+                        continue
+                    if str(info.get("pipe_name") or "") == recorded_pipe:
+                        pid = int(info.get("pid") or 0)
+                        if pid:
+                            return pid
+            if recorded and live_pid(recorded):
                 return recorded
             if not cwd:
                 cwd = str(sidecar.get("cwd") or "")
@@ -90,7 +128,7 @@ def discover_target_pwsh_pid(
         return 0
     target_cwd = os.path.normcase(os.path.abspath(cwd))
     candidates: list[dict] = []
-    for info in sessions_provider():
+    for info in live_sessions():
         if not info.get("is_alive"):
             continue
         info_cwd = info.get("cwd") or ""
@@ -150,6 +188,7 @@ def build_wizard_pwsh_injector(
     pwsh_pid: int,
     *,
     client_factory: Optional[Callable[[int], object]] = None,
+    post_submit_sleep: Callable[[float], None] = time.sleep,
 ) -> Optional[Callable[[str], bool]]:
     """Return a callable that writes to a wizard pwsh's console buffer.
 
@@ -169,13 +208,46 @@ def build_wizard_pwsh_injector(
     except Exception:
         return None
 
+    def _read_text() -> str:
+        try:
+            resp = client.read(max_lines=20)
+        except Exception:
+            return ""
+        if not isinstance(resp, dict):
+            return ""
+        text = resp.get("text")
+        if isinstance(text, str):
+            return text
+        lines = resp.get("lines")
+        if isinstance(lines, list):
+            return "\n".join(str(line) for line in lines)
+        return ""
+
+    def _pending_prompt_still_contains(payload: str) -> bool:
+        value = payload.strip()
+        if not value:
+            return False
+        snapshot = _read_text()
+        if not snapshot:
+            return False
+        return value in current_prompt_region(snapshot)
+
     def deliver(text: str) -> bool:
         if not text:
             return True
         try:
-            payload = text if text.endswith("\n") else text + "\n"
+            payload = text.rstrip("\r\n")
             resp = client.write(payload, submit=True)
             ok = isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
+            if ok:
+                post_submit_sleep(0.15)
+                if _pending_prompt_still_contains(payload):
+                    enter_resp = client.write("\r\n", submit=False)
+                    enter_ok = (
+                        isinstance(enter_resp, dict)
+                        and enter_resp.get("status") in (None, "ok", "success")
+                    )
+                    ok = ok and enter_ok
             return bool(ok)
         except Exception:
             return False
