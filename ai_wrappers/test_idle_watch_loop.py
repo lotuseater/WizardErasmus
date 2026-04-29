@@ -503,6 +503,40 @@ def test_changed_snapshot_skips_nudge_that_tick_and_refreshes_baseline():
     assert loop.baseline == "B"
 
 
+def test_right_margin_glyph_drift_does_not_reset_stale_prompt_timer():
+    """Right-edge console residue must not look like agent progress."""
+    prompt_a = "Codex ready\n› Summarize recent commits" + (" " * 94) + "癶"
+    prompt_b = "Codex ready\n› Summarize recent commits" + (" " * 94) + "\u001e"
+    snapshots = [prompt_a, prompt_b, prompt_a, prompt_b, prompt_a]
+    state = {"i": 0}
+
+    def observer():
+        i = state["i"]
+        state["i"] = min(i + 1, len(snapshots) - 1)
+        return snapshots[i]
+
+    keys: list[str] = []
+    injections: list[str] = []
+    fc = FakeClock()
+    loop = iwl.IdleWatchLoop(
+        observer=observer,
+        injector=injections.append,
+        press_keys=keys.append,
+        nudge="go on",
+        period=5.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        provider="codex",
+        prompt_idle_timeout=10.0,
+    )
+
+    loop.run(max_ticks=1)
+
+    assert loop.last_event == "prompt_idle_injected"
+    assert keys == ["ctrl+u"]
+    assert injections == ["go on"]
+
+
 # ── --max-seconds budget ───────────────────────────────────────────────
 
 def test_max_seconds_budget_with_short_period():

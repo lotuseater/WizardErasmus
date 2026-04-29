@@ -446,6 +446,25 @@ def menu_snapshot_signature(snapshot: str, decision: MenuDecision) -> str:
     ])
 
 
+_RIGHT_MARGIN_ARTIFACT = re.compile(r"[ \t]{8,}\S{1,3}$")
+
+
+def _normalize_snapshot_for_change_detection(snapshot: str) -> str:
+    """Return a stable snapshot signature for non-menu change detection.
+
+    Wizard PowerShell/native console reads can expose right-edge cell residue
+    as stray glyphs after a wide padding run. Those artifacts vary between
+    reads even while the active Codex prompt is unchanged; treating them as
+    progress keeps the loop in ``changed`` forever and prevents ``go on``.
+    """
+    normalized: list[str] = []
+    for raw_line in (snapshot or "").splitlines():
+        line = raw_line.rstrip()
+        line = _RIGHT_MARGIN_ARTIFACT.sub("", line).rstrip()
+        normalized.append(line)
+    return "\n".join(normalized).strip()
+
+
 def _highlighted_option_number(snapshot: str) -> Optional[int]:
     for raw_line in snapshot.splitlines():
         match = re.match(r"^\s*(?:[?›>❯]\s*)+(\d+)\.\s+\S", raw_line)
@@ -1435,11 +1454,17 @@ class IdleWatchLoop:
         if baseline is None or current == baseline:
             return baseline is not None
         if self.menu_detector is None:
-            return False
+            return (
+                _normalize_snapshot_for_change_detection(current)
+                == _normalize_snapshot_for_change_detection(baseline)
+            )
         baseline_decision = self.menu_detector(baseline)
         current_decision = self.menu_detector(current)
         if baseline_decision is None or current_decision is None:
-            return False
+            return (
+                _normalize_snapshot_for_change_detection(current)
+                == _normalize_snapshot_for_change_detection(baseline)
+            )
         return (
             menu_snapshot_signature(baseline, baseline_decision)
             == menu_snapshot_signature(current, current_decision)
