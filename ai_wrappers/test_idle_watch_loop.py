@@ -554,6 +554,81 @@ def test_ready_prompt_ignores_running_word_above_prompt():
     assert [text for _, text in injections] == ["ctrl+u", "go on"]
 
 
+def test_working_status_timer_drift_does_not_block_stale_prompt_nudge():
+    snapshot_a = """\
+• Running python scripts/check_service_sprint_sales_pipeline.py
+
+◦ Working (47s • esc to interrupt)
+
+› Write tests for @filename
+
+  gpt-5.5 default · ~\\Documents\\GitHub\\AutoEarn
+"""
+    snapshot_b = snapshot_a.replace("47s", "1m 47s")
+    loop, clock, injections = _make_loop(
+        snapshots=[snapshot_a, snapshot_b, snapshot_a, snapshot_b, snapshot_a] * 3,
+        period=60.0,
+        menu_detector=default_menu_detector,
+        prompt_idle_timeout=10.0,
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+    )
+
+    loop.run(max_ticks=6)
+
+    assert clock.now == 60.0
+    assert loop.last_event == "prompt_idle_injected"
+    assert [text for _, text in injections] == ["ctrl+u", "go on"]
+
+
+def test_stale_working_status_above_prompt_allows_full_period_nudge():
+    snapshot = """\
+• Running python scripts/check_service_sprint_sales_pipeline.py
+
+◦ Working (47s • esc to interrupt)
+
+› Write tests for @filename
+
+  gpt-5.5 default · ~\\Documents\\GitHub\\AutoEarn
+"""
+    loop, clock, injections = _make_loop(
+        snapshots=[snapshot] * 6,
+        period=60.0,
+        menu_detector=default_menu_detector,
+        prompt_idle_timeout=10.0,
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+    )
+
+    loop.run(max_ticks=6)
+
+    assert clock.now == 60.0
+    assert loop.last_event == "prompt_idle_injected"
+    assert [text for _, text in injections] == ["ctrl+u", "go on"]
+
+
+def test_initial_silence_age_does_not_immediately_nudge_active_status_prompt():
+    snapshot = """\
+◦ Working (5m 32s • esc to interrupt)
+
+› Write tests for @filename
+
+  gpt-5.5 default · ~\\Documents\\GitHub\\AutoEarn
+"""
+    loop, clock, injections = _make_loop(
+        snapshots=[snapshot] * 6,
+        period=60.0,
+        menu_detector=default_menu_detector,
+        prompt_idle_timeout=10.0,
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+        initial_silence_age=600.0,
+    )
+
+    loop.run(max_ticks=1)
+
+    assert clock.now == 10.0
+    assert loop.last_event == "silent_wait"
+    assert injections == []
+
+
 def test_non_prompt_silence_still_uses_full_period():
     loop, clock, injections = _make_loop(
         snapshots=["background output with no prompt"] * 20,

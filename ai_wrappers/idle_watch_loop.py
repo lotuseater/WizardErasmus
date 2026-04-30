@@ -448,6 +448,10 @@ def menu_snapshot_signature(snapshot: str, decision: MenuDecision) -> str:
 
 _RIGHT_MARGIN_ARTIFACT = re.compile(r"[ \t]{8,}\S{1,3}$")
 _RIGHT_EDGE_PRIVATE_USE_ARTIFACT = re.compile(r"[\ue000-\uf8ff]+\s*$")
+_ACTIVE_STATUS_TIMER = re.compile(
+    r"^(\s*[•◦]\s+(?:Working|Running)\s*)\([^)]*esc to interrupt[^)]*\)(.*)$",
+    re.IGNORECASE,
+)
 
 
 def _strip_right_edge_artifact(line: str) -> str:
@@ -456,6 +460,13 @@ def _strip_right_edge_artifact(line: str) -> str:
     while len(stripped) >= 100 and stripped and ord(stripped[-1]) > 127:
         stripped = stripped[:-1].rstrip()
     return stripped
+
+
+def _normalize_active_status_for_change_detection(line: str) -> str:
+    match = _ACTIVE_STATUS_TIMER.match(line)
+    if not match:
+        return line
+    return f"{match.group(1)}(active status){match.group(2)}".rstrip()
 
 
 def _normalize_snapshot_for_change_detection(snapshot: str) -> str:
@@ -469,6 +480,7 @@ def _normalize_snapshot_for_change_detection(snapshot: str) -> str:
     normalized: list[str] = []
     for raw_line in (snapshot or "").splitlines():
         line = _strip_right_edge_artifact(raw_line)
+        line = _normalize_active_status_for_change_detection(line)
         if not line:
             continue
         normalized.append(line)
@@ -1784,14 +1796,22 @@ class IdleWatchLoop:
             return min(self.period, self.menu_poll_period)
         return self.period
 
-    def _looks_like_idle_prompt(self, snapshot: str) -> bool:
+    def _looks_like_idle_prompt(self, snapshot: str, *, allow_stable_active_status: bool = False) -> bool:
         prompt_text = effective_active_prompt_text(snapshot)
         if not prompt_text:
             return False
         region = current_prompt_region(snapshot)
+        if (
+            not allow_stable_active_status
+            and re.search(r"(?:^|\n)\s*[•◦]\s+(?:Working|Running)\b|esc to interrupt", region, re.IGNORECASE)
+        ):
+            return False
         prompt_index = max(region.rfind("\n›"), region.rfind("›"))
         prompt_tail = region[prompt_index:] if prompt_index >= 0 else region
-        if re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", prompt_tail, re.IGNORECASE):
+        if (
+            not allow_stable_active_status
+            and re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt", prompt_tail, re.IGNORECASE)
+        ):
             return False
         return True
 
@@ -1856,16 +1876,28 @@ class IdleWatchLoop:
         if self.baseline is None:
             self.baseline = self.observer()
             self._refresh_menu_tracking(self.baseline)
-            self.silence_start = self.clock() - max(0.0, float(self.initial_silence_age or 0.0))
+            initial_age = max(0.0, float(self.initial_silence_age or 0.0))
+            if (
+                self._looks_like_idle_prompt(self.baseline, allow_stable_active_status=True)
+                and not self._looks_like_idle_prompt(self.baseline)
+            ):
+                initial_age = 0.0
+            self.silence_start = self.clock() - initial_age
             self._record("baseline")
 
         initial_check_age = max(0.0, float(self.initial_silence_age or 0.0))
+        if (
+            self.baseline is not None
+            and self._looks_like_idle_prompt(self.baseline, allow_stable_active_status=True)
+            and not self._looks_like_idle_prompt(self.baseline)
+        ):
+            initial_check_age = 0.0
         initial_check_threshold = min(
             self.effective_poll_period(),
             max(0.0, float(self.prompt_idle_timeout or 0.0)),
         )
         poll_delay = self.effective_poll_period()
-        if self.baseline is not None and self._looks_like_idle_prompt(self.baseline):
+        if self.baseline is not None and self._looks_like_idle_prompt(self.baseline, allow_stable_active_status=True):
             prompt_delay = max(0.0, float(self.prompt_idle_timeout or 0.0))
             if prompt_delay > 0.0:
                 poll_delay = min(poll_delay, prompt_delay)
@@ -2040,8 +2072,27 @@ class IdleWatchLoop:
             self.silence_start = self.clock()
         silence_duration = self.clock() - self.silence_start
         idle_prompt_timeout = min(self.period, max(0.0, self.prompt_idle_timeout))
-        if self._looks_like_idle_prompt(current) and silence_duration >= idle_prompt_timeout:
-            if self._freshness_says_recent_activity(current):
+        stable_active_prompt_timeout = max(idle_prompt_timeout, self.period)
+        idle_prompt_visible = self._looks_like_idle_prompt(current)
+        stable_active_prompt_visible = False
+        if (
+            not idle_prompt_visible
+            and silence_duration >= stable_active_prompt_timeout
+            and self.baseline is not None
+            and self._same_effective_snapshot(current)
+        ):
+            # A dead Codex run can leave an old "Working/Running ... esc to
+            # interrupt" line above a real input prompt. Treat that as stale
+            # only after the whole effective prompt region has stopped moving.
+            stable_active_prompt_visible = self._looks_like_idle_prompt(
+                current,
+                allow_stable_active_status=True,
+            )
+        if (
+            (idle_prompt_visible and silence_duration >= idle_prompt_timeout)
+            or (stable_active_prompt_visible and silence_duration >= stable_active_prompt_timeout)
+        ):
+            if not stable_active_prompt_visible and self._freshness_says_recent_activity(current):
                 self.silence_start = self.clock()
                 self._record("activity_detected_via_pwsh")
                 return "activity_detected_via_pwsh"
