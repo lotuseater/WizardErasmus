@@ -827,6 +827,33 @@ def test_nudge_submits_loop_owned_prompt_text_without_retyping():
     assert injections == []
 
 
+def test_nudge_clears_loop_owned_prompt_text_during_active_work():
+    clock = FakeClock()
+    injections: list[str] = []
+    keypresses: list[str] = []
+    snapshot = """\
+◦ Working (47s • esc to interrupt)
+
+› go on
+"""
+    loop = IdleWatchLoop(
+        observer=_sequence_observer([snapshot] * 20),
+        injector=lambda text: injections.append(text),
+        press_keys=lambda keys: keypresses.append(keys),
+        period=60.0,
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+        prompt_idle_timeout=10.0,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+
+    loop.run(max_ticks=6)
+
+    assert keypresses == ["ctrl+u"]
+    assert injections == []
+    assert loop.last_event == "prompt_idle_injected"
+
+
 def test_interrupted_session_clears_stale_prompt_and_continues_immediately():
     clock = FakeClock()
     injections: list[str] = []
@@ -3942,6 +3969,30 @@ def test_build_wizard_pwsh_injector_writes_via_client_factory():
     assert calls == [("go on", True)]
 
 
+def test_build_wizard_pwsh_injector_clears_queued_nudge_during_active_work():
+    calls: list[tuple[str, bool]] = []
+
+    class FakeClient:
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok"}
+
+        def read(self, max_lines=20):
+            return {
+                "text": "◦ Working (47s • esc to interrupt)\n\n› go on\n\n  tab to queue message"
+            }
+
+    inject = iwl._build_wizard_pwsh_injector(
+        12345,
+        client_factory=lambda _pid: FakeClient(),
+        post_submit_sleep=lambda _s: None,
+    )
+
+    assert inject is not None
+    assert inject("go on") is True
+    assert calls == [("go on", True), ("\x15", False)]
+
+
 def test_run_cli_uses_recorded_pwsh_pipe_without_discovered_pid(monkeypatch):
     calls: list[tuple[str, bool]] = []
     dab_calls: list[str] = []
@@ -4110,7 +4161,7 @@ def test_build_wizard_pwsh_injector_keeps_polling_mixed_working_prompt():
     )
     assert inject is not None
     assert inject("go on") is True
-    assert calls == [("go on", True), ("", True)]
+    assert calls == [("go on", True), ("\x15", False)]
 
 
 def test_build_wizard_pwsh_injector_returns_false_when_submit_leaves_prompt_queued():

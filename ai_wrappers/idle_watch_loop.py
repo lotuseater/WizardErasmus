@@ -469,6 +469,11 @@ def _normalize_active_status_for_change_detection(line: str) -> str:
     return f"{match.group(1)}(active status){match.group(2)}".rstrip()
 
 
+def _snapshot_has_active_status(snapshot: str) -> bool:
+    region = current_prompt_region(snapshot)
+    return bool(re.search(r"(?:^|\n)\s*[•◦]\s+(?:Working|Running)\b|esc to interrupt", region, re.IGNORECASE))
+
+
 def _normalize_snapshot_for_change_detection(snapshot: str) -> str:
     """Return a stable snapshot signature for non-menu change detection.
 
@@ -1285,6 +1290,11 @@ def _build_wizard_pwsh_injector(
                 post_submit_sleep(0.15)
                 continue
             if _snapshot_prompt_contains(snapshot, payload):
+                if _snapshot_has_active_status(snapshot):
+                    try:
+                        return _write_ok(client.write("\x15", submit=False))
+                    except Exception:
+                        return False
                 if not _submit_prompt():
                     return False
                 for _ in range(8):
@@ -1816,8 +1826,15 @@ class IdleWatchLoop:
         return True
 
     def _inject_nudge(self) -> None:
-        prompt_text = effective_active_prompt_text(self.observer())
+        snapshot = self.observer()
+        prompt_text = effective_active_prompt_text(snapshot)
         if prompt_text and _is_loop_owned_prompt_text(prompt_text, self.nudge):
+            if _snapshot_has_active_status(snapshot):
+                if self.prompt_clear_keys:
+                    self._status("Clear queued loop nudge during active work")
+                    self._send_keys(self.prompt_clear_keys)
+                self._record("active_work_queued_nudge_cleared")
+                return
             self._status(f"Type {self.nudge!r} by submitting queued prompt")
             self._send_keys("{ENTER}")
             self.nudge_count += 1
