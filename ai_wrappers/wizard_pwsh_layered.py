@@ -306,8 +306,6 @@ def build_wizard_pwsh_injector(
 
     def _prompt_visible(snapshot: str) -> bool:
         region = current_prompt_region(snapshot)
-        if re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", region, re.IGNORECASE):
-            return False
         return bool(re.search(r"(?:^|\n)\s*[›>](?:\s+\S|\s*$)", region))
 
     def _write_ok(resp: object) -> bool:

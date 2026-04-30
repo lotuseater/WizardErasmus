@@ -497,6 +497,38 @@ def test_ready_prompt_ignores_full_width_private_use_residue():
     assert [text for _, text in injections] == ["ctrl+u", "go on"]
 
 
+def test_ready_prompt_ignores_drifting_blank_residue_rows():
+    prompt_a = """\
+• Continued by adding lead prioritization to the sales workflow.                                                        癶
+
+› Use /skills to list available skills                                                                                  㒀
+
+
+  gpt-5.5 xhigh · ~\\Documents\\GitHub\\AutoEarn                                                                           㒀
+"""
+    prompt_b = """\
+• Continued by adding lead prioritization to the sales workflow.                                                        \x1e
+
+
+› Use /skills to list available skills                                                                                  傸
+
+  gpt-5.5 xhigh · ~\\Documents\\GitHub\\AutoEarn                                                                           傸
+"""
+    loop, clock, injections = _make_loop(
+        snapshots=[prompt_a, prompt_b, prompt_a, prompt_b, prompt_a] * 4,
+        period=DEFAULT_PERIOD,
+        menu_detector=default_menu_detector,
+        prompt_idle_timeout=60.0,
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+    )
+
+    loop.run(max_ticks=4)
+
+    assert clock.now == 60.0
+    assert loop.last_event == "prompt_idle_injected"
+    assert [text for _, text in injections] == ["ctrl+u", "go on"]
+
+
 def test_non_prompt_silence_still_uses_full_period():
     loop, clock, injections = _make_loop(
         snapshots=["background output with no prompt"] * 20,
@@ -3935,6 +3967,30 @@ def test_build_wizard_pwsh_injector_sends_enter_when_prompt_still_has_text():
     reads = iter([
         {"text": "Codex\n› go on"},
         {"text": "Codex\nWorking..."},
+    ])
+
+    class FakeClient:
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok"}
+
+        def read(self, max_lines=20):
+            return next(reads)
+
+    inject = iwl._build_wizard_pwsh_injector(
+        12345, client_factory=lambda _pid: FakeClient(), post_submit_sleep=lambda _s: None,
+    )
+    assert inject is not None
+    assert inject("go on") is True
+    assert calls == [("go on", True), ("", True)]
+
+
+def test_build_wizard_pwsh_injector_keeps_polling_mixed_working_prompt():
+    calls: list[tuple[str, bool]] = []
+    reads = iter([
+        {"text": "Codex\n• Working (34s • esc to interrupt)\n› Summarize recent commits"},
+        {"text": "Codex\n• Working (34s • esc to interrupt)\n› go on"},
+        {"text": "Codex\n• Working (35s • esc to interrupt)"},
     ])
 
     class FakeClient:
