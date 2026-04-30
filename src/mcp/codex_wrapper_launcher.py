@@ -40,6 +40,32 @@ def build_exec_command(python_executable: str, forwarded_args: list[str], *, age
     return [python_executable, str(target), *forwarded_args]
 
 
+def _is_loop_invocation(forwarded_args: list[str]) -> bool:
+    return "loop" in [str(arg).casefold() for arg in forwarded_args]
+
+
+def sanitize_loop_controller_env(env: dict[str, str], forwarded_args: list[str]) -> dict[str, str]:
+    """Drop managed-target identity when launching a wrapper-level loop.
+
+    A loop controller can be started from inside an existing managed terminal.
+    In that case the inherited WIZARD_MANAGED_TERMINAL_* and control-pipe
+    values describe the old target, not the new controller. Keeping them makes
+    the fresh loop log/wake through a stale pipe and hides controller output.
+    """
+    if not _is_loop_invocation(forwarded_args):
+        return env
+    if not env.get("WIZARD_MANAGED_TERMINAL_SESSION_ID"):
+        return env
+    cleaned = dict(env)
+    for key in (
+        "WIZARD_MANAGED_TERMINAL_SESSION_ID",
+        "WIZARD_MANAGED_TERMINAL_PROVIDER",
+        "WIZARD_PWSH_CONTROL_PIPE",
+    ):
+        cleaned.pop(key, None)
+    return cleaned
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Launch Codex via the Wizard wrapper")
     parser.add_argument("--env-json", required=True, help="Path to baseline/candidate/rollback wrapper env JSON")
@@ -54,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
 
     env = os.environ.copy()
     env.update(load_wrapper_env(Path(parsed.env_json)))
+    env = sanitize_loop_controller_env(env, forwarded_args)
     command = build_exec_command(parsed.python, forwarded_args, agent_bridge=parsed.agent_bridge)
     if os.name == "nt":
         completed = subprocess.run(command, env=env, check=False)

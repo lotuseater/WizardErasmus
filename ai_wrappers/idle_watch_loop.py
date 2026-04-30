@@ -1785,10 +1785,13 @@ class IdleWatchLoop:
         return self.period
 
     def _looks_like_idle_prompt(self, snapshot: str) -> bool:
-        text = current_prompt_region(snapshot)
-        if not re.search(r"(?:^|\n)\s*›(?:\s+\S|\s*$)", text):
+        prompt_text = effective_active_prompt_text(snapshot)
+        if not prompt_text:
             return False
-        if re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", text, re.IGNORECASE):
+        region = current_prompt_region(snapshot)
+        prompt_index = max(region.rfind("\n›"), region.rfind("›"))
+        prompt_tail = region[prompt_index:] if prompt_index >= 0 else region
+        if re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", prompt_tail, re.IGNORECASE):
             return False
         return True
 
@@ -2800,6 +2803,10 @@ def _build_loop_controller_rehost_command(
     if quoted_args:
         invoke += f" @({quoted_args})"
     script = "; ".join([
+        "$env:WIZARD_LOOP_REHOSTED = '1'",
+        "$env:WIZARD_LOOP_USE_CURRENT_WT = '1'",
+        "$env:WIZARD_PWSH_CONTROL = '1'",
+        "Remove-Item -LiteralPath Env:WIZARD_PWSH_CONTROL_PIPE -ErrorAction SilentlyContinue",
         f"Set-Location -LiteralPath {_powershell_single_quote(cwd or os.getcwd())}",
         invoke,
     ])
@@ -2815,8 +2822,8 @@ def _build_loop_controller_rehost_command(
         pwsh_exe,
         "-NoLogo",
         "-NoExit",
-        "-Command",
-        script,
+        "-EncodedCommand",
+        _powershell_encoded_command(script),
     ]
 
 

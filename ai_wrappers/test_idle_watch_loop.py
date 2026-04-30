@@ -529,6 +529,31 @@ def test_ready_prompt_ignores_drifting_blank_residue_rows():
     assert [text for _, text in injections] == ["ctrl+u", "go on"]
 
 
+def test_ready_prompt_ignores_running_word_above_prompt():
+    prompt = """\
+• Continued the private-input flow by copying templates into ignored local files and running the pipeline.
+  Verification passed:
+  - python scripts/check_launch_readiness.py --mode public-launch
+
+› Write tests for @filename
+
+  gpt-5.5 default · ~\\Documents\\GitHub\\AutoEarn
+"""
+    loop, clock, injections = _make_loop(
+        snapshots=[prompt] * 6,
+        period=DEFAULT_PERIOD,
+        menu_detector=default_menu_detector,
+        prompt_idle_timeout=60.0,
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+    )
+
+    loop.run(max_ticks=4)
+
+    assert clock.now == 60.0
+    assert loop.last_event == "prompt_idle_injected"
+    assert [text for _, text in injections] == ["ctrl+u", "go on"]
+
+
 def test_non_prompt_silence_still_uses_full_period():
     loop, clock, injections = _make_loop(
         snapshots=["background output with no prompt"] * 20,
@@ -2839,10 +2864,14 @@ def test_run_wrapper_loop_rehosts_controller_before_launching_target(monkeypatch
     assert rc == 0
     assert captured["cmd"][:4] == [r"C:\tools\wt.exe", "-w", "wizard-loops", "new-tab"]
     assert captured["cmd"][captured["cmd"].index("--title") + 1] == "Codex Loop Controller"
-    assert captured["cmd"][-2:] == [
-        "-Command",
-        "Set-Location -LiteralPath '" + str(Path.cwd()).replace("'", "''") + "'; & 'codex' @('resume', 'loop', '--period', '20', '--prompt-idle-timeout', '5')",
-    ]
+    encoded_index = captured["cmd"].index("-EncodedCommand")
+    script = base64.b64decode(captured["cmd"][encoded_index + 1]).decode("utf-16le")
+    assert "$env:WIZARD_LOOP_REHOSTED = '1'" in script
+    assert "$env:WIZARD_LOOP_USE_CURRENT_WT = '1'" in script
+    assert "$env:WIZARD_PWSH_CONTROL = '1'" in script
+    assert "Remove-Item -LiteralPath Env:WIZARD_PWSH_CONTROL_PIPE" in script
+    assert "Set-Location -LiteralPath '" + str(Path.cwd()).replace("'", "''") + "'" in script
+    assert "& 'codex' @('resume', 'loop', '--period', '20', '--prompt-idle-timeout', '5')" in script
     assert captured["env"]["WIZARD_LOOP_REHOSTED"] == "1"
     assert captured["env"]["WIZARD_LOOP_USE_CURRENT_WT"] == "1"
     assert "WIZARD_PWSH_CONTROL_PIPE" not in captured["env"]

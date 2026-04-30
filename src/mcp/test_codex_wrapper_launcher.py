@@ -84,6 +84,90 @@ def test_main_execs_wrapper_with_loaded_env(monkeypatch, tmp_path):
     assert captured["env"]["PATH"] == os.environ["PATH"]
 
 
+def test_main_preserves_loop_modifier_args(monkeypatch, tmp_path):
+    env_path = tmp_path / "wrapper.json"
+    env_path.write_text(json.dumps({"WIZARD_CODEX_CONFIG": "/tmp/config.yaml"}), encoding="utf-8")
+
+    captured = {}
+
+    def fake_run(command, env, check):
+        captured["command"] = command
+        captured["env"] = env
+        return type("Completed", (), {"returncode": 0})()
+
+    monkeypatch.setattr(codex_wrapper_launcher.subprocess, "run", fake_run)
+
+    rc = codex_wrapper_launcher.main([
+        "--env-json", str(env_path),
+        "--python", "python3",
+        "--",
+        "loop",
+        "resume",
+    ])
+
+    assert rc == 0
+    assert captured["command"][0] == "python3"
+    assert Path(captured["command"][1]) == codex_wrapper_launcher.WRAPPER_PATH
+    assert captured["command"][2:] == ["loop", "resume"]
+
+
+def test_main_scrubs_managed_target_env_for_loop_controller(monkeypatch, tmp_path):
+    env_path = tmp_path / "wrapper.json"
+    env_path.write_text(json.dumps({"WIZARD_CODEX_CONFIG": "/tmp/config.yaml"}), encoding="utf-8")
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_SESSION_ID", "codex-old")
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_PROVIDER", "codex")
+    monkeypatch.setenv("WIZARD_PWSH_CONTROL_PIPE", "wizard-loop-codex-old")
+    monkeypatch.setenv("WIZARD_PWSH_CONTROL", "1")
+    captured = {}
+
+    def fake_run(command, env, check):
+        captured["command"] = command
+        captured["env"] = env
+        return type("Completed", (), {"returncode": 0})()
+
+    monkeypatch.setattr(codex_wrapper_launcher.subprocess, "run", fake_run)
+
+    rc = codex_wrapper_launcher.main([
+        "--env-json", str(env_path),
+        "--python", "python3",
+        "--",
+        "loop",
+        "resume",
+    ])
+
+    assert rc == 0
+    assert "WIZARD_MANAGED_TERMINAL_SESSION_ID" not in captured["env"]
+    assert "WIZARD_MANAGED_TERMINAL_PROVIDER" not in captured["env"]
+    assert "WIZARD_PWSH_CONTROL_PIPE" not in captured["env"]
+    assert captured["env"]["WIZARD_PWSH_CONTROL"] == "1"
+
+
+def test_main_keeps_managed_target_env_for_plain_resume(monkeypatch, tmp_path):
+    env_path = tmp_path / "wrapper.json"
+    env_path.write_text(json.dumps({"WIZARD_CODEX_CONFIG": "/tmp/config.yaml"}), encoding="utf-8")
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_SESSION_ID", "codex-current")
+    monkeypatch.setenv("WIZARD_PWSH_CONTROL_PIPE", "wizard-loop-codex-current")
+    captured = {}
+
+    def fake_run(command, env, check):
+        captured["command"] = command
+        captured["env"] = env
+        return type("Completed", (), {"returncode": 0})()
+
+    monkeypatch.setattr(codex_wrapper_launcher.subprocess, "run", fake_run)
+
+    rc = codex_wrapper_launcher.main([
+        "--env-json", str(env_path),
+        "--python", "python3",
+        "--",
+        "resume",
+    ])
+
+    assert rc == 0
+    assert captured["env"]["WIZARD_MANAGED_TERMINAL_SESSION_ID"] == "codex-current"
+    assert captured["env"]["WIZARD_PWSH_CONTROL_PIPE"] == "wizard-loop-codex-current"
+
+
 def test_main_execs_agent_bridge_with_loaded_env(monkeypatch, tmp_path):
     env_path = tmp_path / "wrapper.json"
     env_path.write_text(json.dumps({"WIZARD_CODEX_CONFIG": "/tmp/config.yaml"}), encoding="utf-8")
