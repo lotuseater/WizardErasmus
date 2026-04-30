@@ -525,6 +525,27 @@ def _is_loop_owned_prompt_text(value: str, nudge: str) -> bool:
     return _WS.sub(" ", (value or "").strip()).casefold() == _WS.sub(" ", (nudge or "").strip()).casefold()
 
 
+def _loop_owned_prompt_line_count(snapshot: str, nudge: str) -> int:
+    region = current_prompt_region(snapshot)
+    prompt_index = max(region.rfind("\n›"), region.rfind("›"))
+    prompt_tail = region[prompt_index:] if prompt_index >= 0 else region
+    count = 0
+    for raw_line in prompt_tail.splitlines():
+        line = _strip_right_edge_artifact(raw_line).strip()
+        if not line:
+            continue
+        if line.startswith(("gpt-", "tab to queue message")):
+            continue
+        line = re.sub(r"^[›>]\s*", "", line).strip()
+        if _is_loop_owned_prompt_text(line, nudge):
+            count += 1
+    return count
+
+
+def _has_repeated_loop_owned_prompt_text(snapshot: str, nudge: str) -> bool:
+    return _loop_owned_prompt_line_count(snapshot, nudge) > 1
+
+
 _RESET_CLAUSE_MARKER = re.compile(r"\bresets?\b(?P<body>.{0,160})", re.IGNORECASE | re.DOTALL)
 # Codex's limit message uses "try again at HH:MM" instead of "resets HH:MM",
 # so a parallel clause marker captures the body without forcing the parser
@@ -1290,6 +1311,12 @@ def _build_wizard_pwsh_injector(
                 post_submit_sleep(0.15)
                 continue
             if _snapshot_prompt_contains(snapshot, payload):
+                if _has_repeated_loop_owned_prompt_text(snapshot, payload):
+                    try:
+                        _write_ok(client.write("\x15", submit=False))
+                    except Exception:
+                        pass
+                    return False
                 if _snapshot_has_active_status(snapshot):
                     try:
                         return _write_ok(client.write("\x15", submit=False))
@@ -1829,12 +1856,18 @@ class IdleWatchLoop:
         snapshot = self.observer()
         prompt_text = effective_active_prompt_text(snapshot)
         if prompt_text and _is_loop_owned_prompt_text(prompt_text, self.nudge):
-            if _snapshot_has_active_status(snapshot):
+            if _has_repeated_loop_owned_prompt_text(snapshot, self.nudge):
+                if self.prompt_clear_keys:
+                    self._status("Clear repeated queued loop nudge")
+                    self._send_keys(self.prompt_clear_keys)
+                prompt_text = ""
+            elif _snapshot_has_active_status(snapshot):
                 if self.prompt_clear_keys:
                     self._status("Clear queued loop nudge during active work")
                     self._send_keys(self.prompt_clear_keys)
                 self._record("active_work_queued_nudge_cleared")
                 return
+        if prompt_text and _is_loop_owned_prompt_text(prompt_text, self.nudge):
             self._status(f"Type {self.nudge!r} by submitting queued prompt")
             self._send_keys("{ENTER}")
             self.nudge_count += 1

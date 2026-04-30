@@ -854,6 +854,31 @@ def test_nudge_clears_loop_owned_prompt_text_during_active_work():
     assert loop.last_event == "prompt_idle_injected"
 
 
+def test_nudge_clears_repeated_loop_owned_prompt_text_before_retrying():
+    clock = FakeClock()
+    injections: list[str] = []
+    keypresses: list[str] = []
+    snapshot = """\
+› go on
+  go on
+  go on
+"""
+    loop = IdleWatchLoop(
+        observer=_sequence_observer([snapshot] * 20),
+        injector=lambda text: injections.append(text),
+        press_keys=lambda keys: keypresses.append(keys),
+        period=1.0,
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+
+    loop.run(max_ticks=1)
+
+    assert keypresses == ["ctrl+u"]
+    assert injections == ["go on"]
+
+
 def test_interrupted_session_clears_stale_prompt_and_continues_immediately():
     clock = FakeClock()
     injections: list[str] = []
@@ -3990,6 +4015,28 @@ def test_build_wizard_pwsh_injector_clears_queued_nudge_during_active_work():
 
     assert inject is not None
     assert inject("go on") is True
+    assert calls == [("go on", True), ("\x15", False)]
+
+
+def test_build_wizard_pwsh_injector_clears_repeated_queued_nudge():
+    calls: list[tuple[str, bool]] = []
+
+    class FakeClient:
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok"}
+
+        def read(self, max_lines=20):
+            return {"text": "› go on\n  go on\n  go on"}
+
+    inject = iwl._build_wizard_pwsh_injector(
+        12345,
+        client_factory=lambda _pid: FakeClient(),
+        post_submit_sleep=lambda _s: None,
+    )
+
+    assert inject is not None
+    assert inject("go on") is False
     assert calls == [("go on", True), ("\x15", False)]
 
 
