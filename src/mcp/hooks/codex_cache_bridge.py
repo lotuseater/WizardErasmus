@@ -56,6 +56,7 @@ except Exception:
 
 from cache_config import (  # type: ignore
     _MCP_CACHEABLE,
+    _cache_miss_tag,
     _classify_bash,
     _describe_input,
     _extract_tool_event_fields,
@@ -244,6 +245,14 @@ def pretool_lookup(event: dict) -> Optional[dict]:
             return None
         tool_name, tool_input = _canonicalize_event(raw_tool_name, raw_input)
         if not _should_cache(tool_name, tool_input):
+            try:
+                tool_cache.record_miss_reason(
+                    tool_name,
+                    "disabled_for_tool",
+                    tag=_cache_miss_tag(tool_name, tool_input, disabled=True),
+                )
+            except Exception:
+                pass
             return None
         key = tool_cache.canonical_key(tool_name, tool_input)
         # B2 (telemetry row 3 — unknown no_entry 181/10.7%): the Codex
@@ -251,7 +260,11 @@ def pretool_lookup(event: dict) -> Optional[dict]:
         # passing tool_name_hint, so every Codex miss recorded with
         # tool_name='unknown'. Attribute by the canonicalized tool so
         # the miss_reason_stats breakdown matches real traffic.
-        hit = tool_cache.get(key, tool_name_hint=tool_name)
+        hit = tool_cache.get(
+            key,
+            tool_name_hint=tool_name,
+            miss_tag=_cache_miss_tag(tool_name, tool_input),
+        )
         if hit is None:
             if tool_name == "Read":
                 slice_hit = _maybe_read_slice_hit(tool_input)
@@ -305,7 +318,7 @@ def pretool_lookup(event: dict) -> Optional[dict]:
         return None
 
 
-def posttool_store(event: dict, output: str, success: bool = True) -> None:
+def posttool_store(event: dict, output: str, success: bool = True) -> bool:
     """After a Codex tool call finishes, record the result in tool_cache.
 
     No-ops for:
@@ -315,27 +328,45 @@ def posttool_store(event: dict, output: str, success: bool = True) -> None:
       - empty or tiny outputs (below `_MIN_CACHEABLE_BYTES`)
     Every stored entry is tagged source_agent="codex".
     """
-    if tool_cache is None or not success:
-        return
+    if tool_cache is None:
+        return False
     try:
         raw_tool_name, raw_input = _extract_tool_event_fields(event)
         if not raw_tool_name:
-            return
+            return False
         tool_name, tool_input = _canonicalize_event(raw_tool_name, raw_input)
         if not _should_cache(tool_name, tool_input):
-            return
+            return False
+        key = tool_cache.canonical_key(tool_name, tool_input)
+        miss_tag = _cache_miss_tag(tool_name, tool_input)
+        if not success:
+            tool_cache.record_miss_reason(tool_name, "skip_error", tag=miss_tag, key=key)
+            return False
         if not output:
-            return
+            tool_cache.record_miss_reason(tool_name, "skip_empty", tag=miss_tag, key=key)
+            return False
         if len(output) < _MIN_CACHEABLE_BYTES:
-            return
+            tool_cache.record_miss_reason(tool_name, "skip_tiny", tag=miss_tag, key=key)
+            return False
         stored_output = output
         if tool_name == "Read":
             stored_output = _wrap_read_output(tool_input, output)
-        key = tool_cache.canonical_key(tool_name, tool_input)
         canonical_input = json.dumps(tool_input, sort_keys=True, ensure_ascii=False)
         project_dir = _project_dir_from_env()
         ttl = _ttl_for(tool_name)
-        tool_cache.put(
+        bytes_out = len(stored_output.encode("utf-8"))
+        allow, gate_reason = tool_cache.should_store(
+            tool_name, bytes_out, project_dir=project_dir
+        )
+        if not allow:
+            tool_cache.record_miss_reason(tool_name, "skip_size_gate", tag="size_gate", key=key)
+            _log(
+                f"[cache-skip-size] codex {tool_name} "
+                f"{_describe_input(tool_name, tool_input)} "
+                f"size={bytes_out}B reason={gate_reason}"
+            )
+            return False
+        stored = tool_cache.put(
             key=key,
             tool_name=tool_name,
             canonical_input=canonical_input,
@@ -345,13 +376,17 @@ def posttool_store(event: dict, output: str, success: bool = True) -> None:
             ttl=ttl,
             source_agent="codex",
         )
+        if not stored:
+            return False
+        tool_cache.record_miss_reason(tool_name, "stored", tag=miss_tag, key=key)
         _log(
             f"[cache-store] codex {tool_name} "
             f"{_describe_input(tool_name, tool_input)} "
             f"size={len(output)}B ttl={ttl}s"
         )
+        return True
     except Exception:
-        pass
+        return False
 
 
 # ---------------------------------------------------------------------------
