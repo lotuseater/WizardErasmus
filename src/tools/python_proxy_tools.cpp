@@ -21,7 +21,7 @@ using ai::json;
 
 namespace {
 
-constexpr std::array<std::string_view, 13> kAllowedProxyTools{{
+constexpr std::array<std::string_view, 16> kAllowedProxyTools{{
     "cognitive_pulse",
     "prepare_context",
     "save_memory",
@@ -35,6 +35,9 @@ constexpr std::array<std::string_view, 13> kAllowedProxyTools{{
     "cache_hotspots",
     "cache_stats",
     "codex_preflight",
+    "first_moves_predict",
+    "first_moves_logic_advice",
+    "first_moves_stats",
 }};
 
 std::string summarizePayload(const json& payload) {
@@ -297,6 +300,52 @@ json schemaCodexPreflight() {
     };
 }
 
+json schemaFirstMovesPredict() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"project_root", {{"type", "string"}, {"description", "Absolute path to the project root"}}},
+            {"prompt", {{"type", "string"}, {"description", "User prompt to rank first reads/searches for"}}},
+            {"use_embedding", {{"type", "boolean"}, {"default", true}, {"description", "Whether to use embedding nearest-neighbor hints when available. Default: true"}}},
+            {"use_logic_overlay", {{"type", "boolean"}, {"default", true}, {"description", "Whether cached logic overlay candidates may be considered. Default: true for MCP direct use; pass false, or logic_mode=off, to disable."}}},
+            {"logic_overlay_path", {{"type", "string"}, {"description", "Optional path to first_moves_logic_overlay.json"}}},
+            {"logic_mode", {{"type", "string"}, {"enum", json::array({"off", "cached", "live_bounded", "live_relaxed", "auto"})}, {"default", "auto"}, {"description", "Logic mode: off, cached, live_bounded, live_relaxed, or auto. Default: auto."}}},
+            {"logic_timeout_ms", {{"type", "integer"}, {"default", 1500}, {"description", "Per-reasoner live logic timeout in milliseconds. Default: 1500; explicit ProbLog/probability prompts may relax the internal auto budget."}}},
+            {"topic_shards", {{"type", "string"}, {"enum", json::array({"off", "auto", "prefer"})}, {"default", "auto"}, {"description", "Topic shard mode: off, auto, or prefer. Default: auto"}}},
+            {"logic_overlay_min_score", {{"type", "number"}, {"default", 0.85}, {"description", "Minimum logic overlay/advice score to accept. Default: 0.85"}}},
+            {"logic_overlay_max_additions", {{"type", "integer"}, {"default", 1}, {"description", "Maximum logic overlay/advice read candidates to add. Default: 1"}}}
+        }},
+        {"required", json::array({"project_root", "prompt"})}
+    };
+}
+
+json schemaFirstMovesLogicAdvice() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"project_root", {{"type", "string"}, {"description", "Absolute path to the project root"}}},
+            {"prompt", {{"type", "string"}, {"description", "User prompt to rank first reads/searches for"}}},
+            {"existing_read_paths", {{"type", "array"}, {"description", "Read paths already selected by first_moves_predict"}}},
+            {"logic_overlay_path", {{"type", "string"}, {"description", "Optional path to first_moves_logic_overlay.json"}}},
+            {"logic_mode", {{"type", "string"}, {"description", "Logic mode: off, cached, live_bounded, live_relaxed, or auto"}}},
+            {"max_additions", {{"type", "integer"}, {"description", "Maximum candidates to return"}}},
+            {"min_score", {{"type", "number"}, {"description", "Minimum candidate score to accept"}}},
+            {"timeout_ms", {{"type", "integer"}, {"description", "Per-reasoner live logic timeout in milliseconds"}}}
+        }},
+        {"required", json::array({"project_root", "prompt"})}
+    };
+}
+
+json schemaFirstMovesStats() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"project_root", {{"type", "string"}, {"description", "Absolute path to the project root"}}},
+            {"logic_overlay_path", {{"type", "string"}, {"description", "Optional path to first_moves_logic_overlay.json"}}}
+        }}
+    };
+}
+
 } // anonymous namespace
 
 bool isPythonProxyToolAllowed(std::string_view tool_name) {
@@ -379,6 +428,18 @@ void registerPythonProxyTools(
         "codex_preflight",
         "Internal preflight wrapper entrypoint used by Codex middleware to build compact pre-task context.",
         schemaCodexPreflight());
+    register_proxy(
+        "first_moves_predict",
+        "Predict ranked first reads/searches for a project and prompt before broad repo exploration.",
+        schemaFirstMovesPredict());
+    register_proxy(
+        "first_moves_logic_advice",
+        "Return cached or live Prolog/ProbLog first-move advice for a project and prompt.",
+        schemaFirstMovesLogicAdvice());
+    register_proxy(
+        "first_moves_stats",
+        "Report per-repo first_moves usage and hit statistics.",
+        schemaFirstMovesStats());
 }
 
 } // namespace wizard::tools

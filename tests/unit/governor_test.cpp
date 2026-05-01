@@ -249,6 +249,7 @@ TEST_F(GovernorTest, AllowsGovernedCodexProxyToolsWithoutApproval) {
         {"cache_stats", R"({})"},
         {"codex_preflight", R"({"prompt":"study this repo"})"},
         {"first_moves_predict", R"({"project_root":"C:/Users/Test/Projects","prompt":"study this repo"})"},
+        {"first_moves_logic_advice", R"({"project_root":"C:/Users/Test/Projects","prompt":"study this repo"})"},
         {"first_moves_stats", R"({"project_root":"C:/Users/Test/Projects"})"},
     };
 
