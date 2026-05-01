@@ -17,6 +17,10 @@ session (idempotency flag stored as a file under
 
 Gated by env var WIZARD_FIRST_MOVES (set to "0" to disable). Fail-open: any
 exception exits 0 with no output. The hook never blocks user input.
+
+After the first fire, explicit whole-repo explore/study prompts still receive a
+lightweight prediction block. That path does not pre-read files again; it only
+lists suggested reads so the model can avoid broad exploratory sweeps.
 """
 
 from __future__ import annotations
@@ -80,6 +84,29 @@ def _embedding_enabled() -> bool:
     if val is None:
         return True
     return val.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _live_logic_enabled() -> bool:
+    val = os.environ.get("WIZARD_FIRST_MOVES_LIVE_LOGIC")
+    if val is None:
+        return False
+    return val.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _live_logic_mode() -> str:
+    raw = os.environ.get("WIZARD_FIRST_MOVES_LIVE_LOGIC", "cached").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return "auto"
+    if raw in {"cached", "live_bounded", "live_relaxed", "auto"}:
+        return raw
+    return "auto"
+
+
+def _live_logic_timeout_ms() -> int:
+    try:
+        return max(100, min(5000, int(os.environ.get("WIZARD_FIRST_MOVES_LIVE_LOGIC_TIMEOUT_MS", "1500"))))
+    except Exception:
+        return 1500
 
 
 def _already_fired(session_id: str) -> bool:
@@ -147,9 +174,24 @@ def _store_read_in_cache(path: str, raw: str, project_dir: str) -> bool:
         return False
 
 
+def _warm_project_context(project_dir: str, prompt: str) -> dict | None:
+    """Warm shared per-project baseline Reads. Fail-open for hook safety."""
+    if tool_cache is None:
+        return None
+    try:
+        return tool_cache.warm_project_context(
+            project_dir,
+            prompt=prompt,
+            source_agent=_agent_from_env() or "claude",
+        )
+    except Exception:
+        return None
+
+
 def _build_context_block(bundle, prefetched: list[tuple[str, int]],
                          excerpt_path: str | None, excerpt_text: str | None,
-                         elapsed_ms: int) -> str:
+                         elapsed_ms: int,
+                         project_warm: dict | None = None) -> str:
     lines = [
         f"first_moves_hook fired (intent={bundle.intent}, "
         f"confidence={bundle.confidence:.2f}, took {elapsed_ms}ms).",
@@ -158,6 +200,14 @@ def _build_context_block(bundle, prefetched: list[tuple[str, int]],
     for note in (getattr(bundle, "notes", None) or []):
         lines.append(f"  · {note}")
     if getattr(bundle, "notes", None):
+        lines.append("")
+    if project_warm and project_warm.get("status") == "ok":
+        action = "created" if project_warm.get("first_warm") else "refreshed"
+        lines.append(
+            "Project cache "
+            f"{action}: {project_warm.get('stored', 0)} stored, "
+            f"{project_warm.get('existing', 0)} already hot."
+        )
         lines.append("")
     if prefetched:
         lines.append("Pre-read into the global tool_cache (any subsequent Read on")
@@ -202,10 +252,12 @@ def _emit(payload: dict | None) -> None:
 
 
 def _maybe_predict_secondary_repo(prompt: str, session_cwd: str) -> dict | None:
-    """When the user prompt mentions an absolute path to a *different* on-disk
-    directory and the intent looks exploratory, run the predictor against that
-    path and emit its suggested moves as a hint. Returns a hookSpecificOutput
-    payload or None when nothing should be added.
+    """Emit lightweight suggestions for post-start whole-repo exploration.
+
+    If the prompt names another on-disk directory, predict against that target.
+    If it asks to study/explore the current repo as a whole, predict against
+    session_cwd again even after the canonical once-per-session prefetch.
+    Returns a hookSpecificOutput payload or None when nothing should be added.
 
     Does NOT pre-execute reads — secondary repos may be unrelated to the
     session's actual cwd, so writing into tool_cache could mislead later turns.
@@ -214,15 +266,14 @@ def _maybe_predict_secondary_repo(prompt: str, session_cwd: str) -> dict | None:
     if move_predictor is None:
         return None
     intent = move_predictor.classify_intent(prompt)
+    whole_repo_explore = move_predictor.is_whole_repo_explore_prompt(prompt)
     if intent not in {"explore", "research", "review", "audit", "explain"}:
         return None
     # Catch absolute paths AND relative paths that resolve under session cwd.
     paths = move_predictor.extract_paths(prompt, project_root=session_cwd)
-    # Fall back: if the user said "explore the repo" / "survey both repos" but
-    # didn't name a path, target the session cwd itself (the canonical
-    # once-per-session fire is over, but a fresh exploratory turn deserves a
-    # repeat).
-    if not paths and session_cwd and os.path.isdir(session_cwd):
+    # Fall back: if the user said "explore the repo" / "study the project" but
+    # didn't name a path, target the session cwd itself.
+    if not paths and whole_repo_explore and session_cwd and os.path.isdir(session_cwd):
         paths = [session_cwd]
     if not paths:
         return None
@@ -257,9 +308,9 @@ def _maybe_predict_secondary_repo(prompt: str, session_cwd: str) -> dict | None:
     if not blocks:
         return None
     header = (
-        "first_moves secondary prediction — the user's prompt mentions a "
-        "different repo than this session's cwd. Suggested reads (NOT "
-        "pre-cached; call Read directly if you decide to follow them):"
+        "first_moves whole-repo prediction — suggested reads for this "
+        "study/explore turn (NOT pre-cached; call Read directly if you "
+        "decide to follow them):"
     )
     context = header + "\n\n" + "\n".join(blocks).rstrip()
     if len(context) > MAX_CONTEXT_CHARS:
@@ -315,15 +366,17 @@ def main() -> None:
             _emit(secondary)
         sys.exit(0)
 
+    project_warm = _warm_project_context(cwd, prompt)
+
     started = time.time()
-    # Try the warm embedding daemon for embedding-NN. Strict 250ms budget so
-    # a slow / missing daemon never blocks the hook. None on any failure ->
-    # the predictor falls back to the heuristic-only path.
+    # Try the warm embedding daemon for embedding-NN only if it is already
+    # running. Spawning can wait several seconds, which is too much for a
+    # prompt hook; scheduled/session-start warmup owns that path.
     query_embedding = None
     if embed_client is not None and _embedding_enabled():
         try:
             import numpy as np  # type: ignore
-            raw = embed_client.embed_query(prompt, timeout=0.25, auto_spawn=True)
+            raw = embed_client.embed_query(prompt, timeout=0.25, auto_spawn=False)
             if raw and len(raw) >= 4:
                 query_embedding = np.frombuffer(raw, dtype=np.float32)
         except Exception:
@@ -334,12 +387,105 @@ def main() -> None:
         _mark_fired(session_id)
         sys.exit(0)
 
+    if _live_logic_enabled():
+        try:
+            existing_reads = [
+                m.payload.get("file_path")
+                for m in bundle.moves
+                if m.kind == "read" and m.payload.get("file_path")
+            ]
+            advice = move_predictor.logic_advice(
+                cwd,
+                prompt,
+                existing_read_paths=existing_reads,
+                logic_overlay_path=(
+                    Path(os.environ["WIZARD_FIRST_MOVES_LOGIC_OVERLAY"])
+                    if os.environ.get("WIZARD_FIRST_MOVES_LOGIC_OVERLAY")
+                    else None
+                ),
+                logic_mode=_live_logic_mode(),
+                max_additions=1,
+                min_score=0.85,
+                started_at=started,
+                timeout_ms=_live_logic_timeout_ms(),
+            )
+            existing_keys = {move_predictor._path_key(path) for path in existing_reads if path}
+            accepted = 0
+            for candidate in advice.get("candidates") or []:
+                path = candidate.get("path")
+                if not path:
+                    continue
+                key = move_predictor._path_key(path)
+                if key in existing_keys:
+                    continue
+                move = move_predictor.Move(
+                    kind="read",
+                    payload={
+                        "file_path": path,
+                        "source_layer": str(
+                            candidate.get("source_layer") or "cached_overlay"
+                        ),
+                        "logic_mode": str(advice.get("mode") or ""),
+                    },
+                    confidence=min(0.84, 0.50 + 0.34 * float(candidate.get("score") or 0.0)),
+                    reason=str(candidate.get("reason") or "live cached logic advice"),
+                )
+                reads_before = [m for m in bundle.moves if m.kind == "read"]
+                if len(reads_before) < MAX_FILES_TO_PREREAD:
+                    bundle.moves.append(move)
+                else:
+                    replace_idx = None
+                    replace_conf = move.confidence
+                    read_seen = 0
+                    for idx, existing_move in enumerate(bundle.moves):
+                        if existing_move.kind != "read":
+                            continue
+                        read_seen += 1
+                        if read_seen > MAX_FILES_TO_PREREAD:
+                            break
+                        if str(existing_move.reason or "").startswith("project baseline") and existing_move.confidence >= 0.9:
+                            continue
+                        if existing_move.confidence < replace_conf:
+                            replace_idx = idx
+                            replace_conf = existing_move.confidence
+                    if replace_idx is not None:
+                        old = bundle.moves[replace_idx].payload.get("file_path")
+                        if old:
+                            existing_keys.discard(move_predictor._path_key(old))
+                        bundle.moves[replace_idx] = move
+                    elif sum(1 for m in bundle.moves if m.kind == "read") < move_predictor.MAX_FILE_READS:
+                        bundle.moves.append(move)
+                    else:
+                        continue
+                existing_keys.add(key)
+                accepted += 1
+            bundle.notes.append(
+                f"live logic advice: {advice.get('status')} mode={advice.get('mode')} ({accepted} accepted)"
+            )
+            if first_moves_db is not None:
+                try:
+                    first_moves_db.record_logic_advice(
+                        cwd,
+                        mode=str(advice.get("mode") or ""),
+                        status=str(advice.get("status") or ""),
+                        elapsed_ms=advice.get("elapsed_ms"),
+                        candidates=len(advice.get("candidates") or []),
+                        accepted=accepted,
+                        sources=advice.get("sources") or [],
+                        timeout=move_predictor._logic_advice_has_timeout(advice),
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            bundle.notes.append("live logic advice: failed-open")
+
     if not bundle.moves or bundle.confidence < 0.30:
         _mark_fired(session_id)
         sys.exit(0)
 
     # Pre-execute Reads, write results into tool_cache.
     prefetched: list[tuple[str, int]] = []
+    prefetched_metadata: dict[str, dict] = {}
     excerpt_path: str | None = None
     excerpt_text: str | None = None
     reads = [m for m in bundle.moves if m.kind == "read"][:MAX_FILES_TO_PREREAD]
@@ -354,6 +500,13 @@ def main() -> None:
         if not ok:
             continue
         prefetched.append((path, len(raw)))
+        move_meta = {}
+        for key in ("source_layer", "logic_mode"):
+            value = move.payload.get(key)
+            if value:
+                move_meta[key] = value
+        if move_meta:
+            prefetched_metadata[path] = move_meta
         if excerpt_path is None:
             excerpt_path = path
             excerpt_text = raw
@@ -372,12 +525,15 @@ def main() -> None:
                 intent=bundle.intent,
                 paths=[p for p, _ in prefetched],
                 confidence=bundle.confidence,
+                path_metadata=prefetched_metadata,
             )
         except Exception:
             pass
 
     elapsed_ms = int((time.time() - started) * 1000)
-    context = _build_context_block(bundle, prefetched, excerpt_path, excerpt_text, elapsed_ms)
+    context = _build_context_block(
+        bundle, prefetched, excerpt_path, excerpt_text, elapsed_ms, project_warm,
+    )
 
     _emit({
         "hookSpecificOutput": {

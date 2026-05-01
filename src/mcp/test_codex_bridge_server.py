@@ -77,6 +77,39 @@ def test_run_binary_attempts_build_when_binary_missing(monkeypatch):
         assert "--list-tools" in calls[2]
 
 
+def test_allowed_tools_always_includes_first_moves_for_legacy_filtered_env(monkeypatch):
+    monkeypatch.setenv("WIZARD_CODEX_ALLOWED_TOOLS", "kb_status,cache_stats")
+
+    allowed = MODULE._allowed_tools()
+
+    assert allowed is not None
+    assert "kb_status" in allowed
+    assert "first_moves_predict" in allowed
+    assert "first_moves_stats" in allowed
+    assert "first_moves_logic_advice" in allowed
+
+
+def test_filter_tools_keeps_first_moves_with_legacy_filtered_env(monkeypatch):
+    monkeypatch.setenv("WIZARD_CODEX_ALLOWED_TOOLS", "kb_status")
+    tools = [
+        {"name": "kb_status"},
+        {"name": "first_moves_predict"},
+        {"name": "first_moves_stats"},
+        {"name": "first_moves_logic_advice"},
+        {"name": "memory_revise"},
+    ]
+
+    filtered = MODULE._filter_tools(tools)
+    names = {tool["name"] for tool in filtered}
+
+    assert names == {
+        "kb_status",
+        "first_moves_predict",
+        "first_moves_stats",
+        "first_moves_logic_advice",
+    }
+
+
 def test_attempt_build_configures_default_preset_when_build_dir_missing(monkeypatch):
     with _TempScratch() as tmp_path:
         binary = tmp_path / "build" / "wizard_erasmus.exe"

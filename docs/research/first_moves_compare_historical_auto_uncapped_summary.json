@@ -1,0 +1,109 @@
+{
+  "historical_sample": [
+    {
+      "lane": "auto",
+      "sessions": 20,
+      "predicted_reads": 146,
+      "observed_reads": 65,
+      "hits": 22,
+      "elapsed_ms": 18021,
+      "timeouts": 0,
+      "logic_predicted_reads": 1,
+      "logic_additions": 1,
+      "logic_hits": 0,
+      "live_logic_predicted_reads": 1,
+      "live_logic_runs": 4,
+      "live_logic_hits": 0,
+      "relaxed_budget_runs": 0,
+      "effective_timeout_ms_total": 0,
+      "effective_timeout_ms_max": 0,
+      "auto_live_cap_skips": 0,
+      "precision": 0.1506849315068493,
+      "recall": 0.3384615384615385,
+      "logic_precision": 0.0,
+      "live_logic_precision": 0.0,
+      "avg_elapsed_ms": 901.05,
+      "avg_effective_timeout_ms": 0.0
+    }
+  ],
+  "historical_logic_quality": {
+    "logic_predicted_reads": 1,
+    "logic_hits": 0,
+    "logic_precision": 0.0,
+    "live_logic_predicted_reads": 1,
+    "live_logic_hits": 0,
+    "live_logic_precision": 0.0,
+    "logic_additions": 1,
+    "live_logic_runs": 4
+  },
+  "historical_scope": "Filtered to the uncapped `auto` lane; unchanged lanes remain in the capped historical report.",
+  "historical_lanes": [
+    "auto"
+  ],
+  "historical_config": {
+    "corpus": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\data\\first_moves_corpus.jsonl",
+    "sample_limit": 20,
+    "live_limit": 8,
+    "auto_live_limit": -1,
+    "effective_auto_live_limit": -1,
+    "logic_overlay": "data\\first_moves_logic_overlay.json",
+    "logic_timeout_ms": 1500,
+    "logic_overlay_min_score": 0.85,
+    "logic_overlay_max_additions": 1,
+    "historical_lanes": [
+      "auto"
+    ]
+  },
+  "auto_live_delta": {
+    "lane": "auto",
+    "capped_baseline_source": "primary_historical",
+    "capped": {
+      "predicted_reads": 145,
+      "hits": 22,
+      "precision": 0.15172413793103448,
+      "recall": 0.3384615384615385,
+      "avg_elapsed_ms": 1233.35,
+      "logic_predicted_reads": 0,
+      "logic_additions": 0,
+      "logic_hits": 0,
+      "logic_precision": 0.0,
+      "live_logic_predicted_reads": 0,
+      "live_logic_runs": 0,
+      "live_logic_hits": 0,
+      "live_logic_precision": 0.0,
+      "timeouts": 0
+    },
+    "uncapped": {
+      "predicted_reads": 146,
+      "hits": 22,
+      "precision": 0.1506849315068493,
+      "recall": 0.3384615384615385,
+      "avg_elapsed_ms": 901.05,
+      "logic_predicted_reads": 1,
+      "logic_additions": 1,
+      "logic_hits": 0,
+      "logic_precision": 0.0,
+      "live_logic_predicted_reads": 1,
+      "live_logic_runs": 4,
+      "live_logic_hits": 0,
+      "live_logic_precision": 0.0,
+      "timeouts": 0
+    },
+    "delta": {
+      "predicted_reads": 1.0,
+      "hits": 0.0,
+      "precision": -0.001039206424185174,
+      "recall": 0.0,
+      "avg_elapsed_ms": -332.29999999999995,
+      "logic_predicted_reads": 1.0,
+      "logic_additions": 1.0,
+      "logic_hits": 0.0,
+      "logic_precision": 0.0,
+      "live_logic_predicted_reads": 1.0,
+      "live_logic_runs": 4.0,
+      "live_logic_hits": 0.0,
+      "live_logic_precision": 0.0,
+      "timeouts": 0.0
+    }
+  }
+}

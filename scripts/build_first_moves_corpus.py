@@ -77,6 +77,63 @@ MAX_TOOL_CALLS = 10
 MAX_FIRST_MSG_CHARS = 4000  # store at most this many chars for keyword routing
 
 
+def _load_extract_cache(cache_path: Path) -> dict[str, dict]:
+    cache: dict[str, dict] = {}
+    try:
+        fh = cache_path.open("r", encoding="utf-8")
+    except OSError:
+        return cache
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            source_file = row.get("source_file")
+            if isinstance(source_file, str) and source_file:
+                cache[source_file] = row
+    return cache
+
+
+def _cache_key_matches(row: dict, path: Path, label: str) -> bool:
+    try:
+        stat = path.stat()
+    except OSError:
+        return False
+    return (
+        row.get("source_agent") == label
+        and int(row.get("source_mtime") or -1) == int(stat.st_mtime)
+        and int(row.get("source_size") or -1) == int(stat.st_size)
+    )
+
+
+def _cache_record(
+    path: Path,
+    label: str,
+    entry: dict | None,
+    *,
+    parse_error: bool = False,
+) -> dict:
+    try:
+        stat = path.stat()
+        source_mtime = int(stat.st_mtime)
+        source_size = int(stat.st_size)
+    except OSError:
+        source_mtime = 0
+        source_size = 0
+    return {
+        "source_file": str(path),
+        "source_agent": label,
+        "source_mtime": source_mtime,
+        "source_size": source_size,
+        "parse_error": bool(parse_error),
+        "entry": entry,
+    }
+
+
 def _strip_role_block(text: str) -> str:
     """Strip leading <<role>> markers used by the team app."""
     return re.sub(r"^\s*<<[^>]+>>\s*", "", text or "")
@@ -214,6 +271,40 @@ def _normalize_project_root(p: str | None) -> str | None:
         return os.path.normcase(os.path.normpath(p))
     except Exception:
         return p
+
+
+def _project_shard_id(project_root: str) -> str:
+    return hashlib.sha1(project_root.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+TOPIC_KEYWORDS = {
+    "logic": {"logic", "prolog", "problog", "solver", "probability", "reasoning"},
+    "hooks": {"hook", "hooks", "userpromptsubmit", "sessionstart", "pretooluse", "posttooluse"},
+    "tests": {"test", "tests", "pytest", "ctest", "coverage", "fixture"},
+    "cache": {"cache", "caching", "freshness", "ttl", "manifest", "index"},
+    "security": {"security", "governor", "allowlist", "block", "permission"},
+    "gui": {"gui", "ui", "window", "dab", "screenshot", "visual"},
+}
+
+
+def _topics_for_entry(entry: dict) -> set[str]:
+    text = (entry.get("first_user_text") or "").lower()
+    path_text = " ".join(
+        str((call.get("input") or {}).get("file_path") or "").lower()
+        for call in (entry.get("tool_calls") or [])
+    )
+    combined = f"{text} {path_text}".replace("\\", "/")
+    topics = set()
+    for topic, keywords in TOPIC_KEYWORDS.items():
+        if any(keyword in combined for keyword in keywords):
+            topics.add(topic)
+    return topics
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as out:
+        json.dump(payload, out, indent=2, ensure_ascii=False)
 
 
 def _is_codex_preamble(text: str) -> bool:
@@ -451,6 +542,110 @@ def _build_index(corpus: list[dict]) -> dict:
     }
 
 
+def _write_shards(out_dir: Path, corpus: list[dict], index: dict, cooccur: dict) -> dict:
+    """Write small project/topic shards for faster hot-path loading.
+
+    The legacy monolithic files remain the compatibility source. Shards are a
+    speed/freshness layer: predictor can load only the current project shard
+    and selected topic shards instead of scanning one large local-path map.
+    """
+    shard_root = out_dir / "first_moves"
+    projects_dir = shard_root / "projects"
+    topics_dir = shard_root / "topics"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    topics_dir.mkdir(parents=True, exist_ok=True)
+
+    by_project: dict[str, list[dict]] = defaultdict(list)
+    by_topic: dict[str, list[dict]] = defaultdict(list)
+    for entry in corpus:
+        proj = _normalize_project_root(entry.get("project_root"))
+        if proj:
+            by_project[proj].append(entry)
+        for topic in _topics_for_entry(entry):
+            by_topic[topic].append(entry)
+
+    project_entries = {}
+    top_reads = index.get("top_reads_per_project") or {}
+    tool_kinds = index.get("per_project_tool_kinds") or {}
+    session_counts = index.get("per_project_session_count") or {}
+    generated_at = int(index.get("generated_at") or time.time())
+    for project, entries in by_project.items():
+        shard_id = _project_shard_id(project)
+        shard_rel = f"projects/{shard_id}.json"
+        reads = top_reads.get(project) or []
+        read_paths = {row.get("path") for row in reads if isinstance(row, dict)}
+        project_cooccur = {
+            path: partners
+            for path, partners in cooccur.items()
+            if path in read_paths
+        }
+        payload = {
+            "version": 1,
+            "generated_at": generated_at,
+            "project_root": project,
+            "session_count": int(session_counts.get(project) or len(entries)),
+            "top_reads": reads,
+            "tool_kinds": tool_kinds.get(project) or {},
+            "cooccurrence": project_cooccur,
+        }
+        _write_json(projects_dir / f"{shard_id}.json", payload)
+        project_entries[project] = {
+            "path": shard_rel,
+            "session_count": payload["session_count"],
+            "top_reads": len(reads),
+        }
+
+    topic_entries = {}
+    for topic, entries in sorted(by_topic.items()):
+        reads = Counter()
+        for entry in entries:
+            for call in (entry.get("tool_calls") or []):
+                if call.get("name") != "Read":
+                    continue
+                path = (call.get("input") or {}).get("file_path")
+                if path:
+                    reads[_normalize_project_root(path) or path] += 1
+        payload = {
+            "version": 1,
+            "generated_at": generated_at,
+            "topic": topic,
+            "session_count": len(entries),
+            "top_reads": [
+                {"path": path, "count": count}
+                for path, count in reads.most_common(50)
+            ],
+        }
+        _write_json(topics_dir / f"{topic}.json", payload)
+        topic_entries[topic] = {
+            "path": f"topics/{topic}.json",
+            "session_count": len(entries),
+            "top_reads": len(payload["top_reads"]),
+        }
+
+    manifest = {
+        "version": 1,
+        "generated_at": generated_at,
+        "global_index": "global_index.json",
+        "projects": project_entries,
+        "topics": topic_entries,
+    }
+    _write_json(shard_root / "global_index.json", {
+        "version": 1,
+        "generated_at": generated_at,
+        "session_count": index.get("session_count"),
+        "project_count": index.get("project_count"),
+        "global_first_tool": index.get("global_first_tool") or {},
+        "global_tool_kinds": index.get("global_tool_kinds") or {},
+        "intent_keyword_to_tool": index.get("intent_keyword_to_tool") or {},
+    })
+    _write_json(shard_root / "manifest.json", manifest)
+    return {
+        "shard_manifest_path": str(shard_root / "manifest.json"),
+        "project_shards": len(project_entries),
+        "topic_shards": len(topic_entries),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--projects-dir", type=Path, default=DEFAULT_PROJECTS_DIR,
@@ -462,6 +657,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument("--limit", type=int, default=0,
                         help="optional cap on number of transcripts processed (debugging)")
+    parser.add_argument("--no-incremental-cache", action="store_true",
+                        help="force reparsing every transcript instead of reusing the extraction cache")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
 
@@ -474,6 +671,7 @@ def main(argv: list[str] | None = None) -> int:
     index_path = args.out_dir / "first_moves_index.json"
     cooccur_path = args.out_dir / "first_moves_cooccurrence.json"
     manifest_path = args.out_dir / "first_moves_corpus.manifest.json"
+    cache_path = args.out_dir / "first_moves_corpus_cache.jsonl"
 
     # Build (path, extractor, label) work items so the same loop handles both.
     work: list[tuple[Path, Any, str]] = []
@@ -493,20 +691,57 @@ def main(argv: list[str] | None = None) -> int:
     rejected = 0
     parse_errors = 0
     by_agent = {"claude": 0, "codex": 0}
-    for i, (f, extractor, label) in enumerate(work):
-        try:
-            entry = extractor(f)
-        except Exception:
-            parse_errors += 1
-            continue
-        if entry is None:
-            rejected += 1
-            continue
-        entry.setdefault("source_agent", label)
-        accepted.append(entry)
-        by_agent[label] = by_agent.get(label, 0) + 1
-        if not args.quiet and (i + 1) % 500 == 0:
-            print(f"... processed {i+1}/{len(work)} ({len(accepted)} accepted)", file=sys.stderr)
+    cache_hits = 0
+    cache_misses = 0
+    extract_cache = (
+        {} if args.no_incremental_cache else _load_extract_cache(cache_path)
+    )
+    cache_writer = None
+    try:
+        if not args.no_incremental_cache:
+            cache_writer = cache_path.open("w", encoding="utf-8")
+        for i, (f, extractor, label) in enumerate(work):
+            cached = extract_cache.get(str(f))
+            cache_row = None
+            if cached and _cache_key_matches(cached, f, label):
+                cache_hits += 1
+                cache_row = cached
+                if cached.get("parse_error"):
+                    parse_errors += 1
+                    entry = None
+                    is_parse_error = True
+                else:
+                    entry = cached.get("entry")
+                    is_parse_error = False
+            else:
+                cache_misses += 1
+                is_parse_error = False
+                try:
+                    entry = extractor(f)
+                except Exception:
+                    parse_errors += 1
+                    entry = None
+                    is_parse_error = True
+                cache_row = _cache_record(f, label, entry, parse_error=is_parse_error)
+
+            if cache_writer is not None and cache_row is not None:
+                cache_writer.write(json.dumps(cache_row, ensure_ascii=False) + "\n")
+                if (i + 1) % 100 == 0:
+                    cache_writer.flush()
+
+            if is_parse_error:
+                continue
+            if entry is None:
+                rejected += 1
+                continue
+            entry.setdefault("source_agent", label)
+            accepted.append(entry)
+            by_agent[label] = by_agent.get(label, 0) + 1
+            if not args.quiet and (i + 1) % 500 == 0:
+                print(f"... processed {i+1}/{len(work)} ({len(accepted)} accepted)", file=sys.stderr)
+    finally:
+        if cache_writer is not None:
+            cache_writer.close()
     files = work  # for downstream manifest fields below
 
     with corpus_path.open("w", encoding="utf-8") as out:
@@ -520,14 +755,23 @@ def main(argv: list[str] | None = None) -> int:
     cooccur = _build_cooccurrence(accepted)
     with cooccur_path.open("w", encoding="utf-8") as out:
         json.dump(cooccur, out, indent=2, ensure_ascii=False)
+    shard_stats = _write_shards(args.out_dir, accepted, index, cooccur)
 
     manifest = {
         "generated_at": int(time.time()),
         "transcripts_seen": len(files),
+        "latest_source_mtime": max(
+            (int(path.stat().st_mtime) for path, _extractor, _label in files if path.exists()),
+            default=0,
+        ),
         "accepted": len(accepted),
         "accepted_by_agent": by_agent,
         "rejected_role_prompts": rejected,
         "parse_errors": parse_errors,
+        "extract_cache_path": str(cache_path),
+        "extract_cache_hits": cache_hits,
+        "extract_cache_misses": cache_misses,
+        **shard_stats,
         "projects_dir": str(args.projects_dir),
         "codex_dir": str(args.codex_dir) if (
             not args.no_codex and args.codex_dir.is_dir()

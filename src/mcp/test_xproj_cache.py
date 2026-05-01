@@ -179,17 +179,20 @@ def test_cross_agent_cat_head_tail_collide():
 
 def test_cross_agent_grep_key_parity():
     """Codex's `rg -n pattern src/` must share a key with Claude's
-    `Grep(pattern='pattern', path='src/')`. Contextual flags (-n, -A/-B/-C)
-    are stripped so they don't shift the hash."""
-    codex_canon = cc._shell_to_canonical("rg -n -A 2 pattern src/")
+    `Grep(pattern='pattern', path='src/', output_mode='content')`."""
+    codex_canon = cc._shell_to_canonical("rg -n pattern src/")
     assert codex_canon is not None
     tool, args = codex_canon
     assert tool == "Grep"
     assert args["pattern"] == "pattern"
     assert args["path"] == "src/"
-    claude_key = tc.canonical_key("Grep", {"pattern": "pattern", "path": "src/"})
+    assert args["output_mode"] == "content"
+    claude_key = tc.canonical_key(
+        "Grep", {"pattern": "pattern", "path": "src/", "output_mode": "content"}
+    )
     codex_key = tc.canonical_key(tool, args)
     assert claude_key == codex_key
+    assert cc._shell_to_canonical("rg -n -A 2 pattern src/") is None
 
 
 def test_sls_alias_maps_to_grep_key_parity():
@@ -200,7 +203,10 @@ def test_sls_alias_maps_to_grep_key_parity():
     assert tool == "Grep"
     assert args["pattern"] == "TODO"
     assert args["path"] == "src/"
-    claude_key = tc.canonical_key("Grep", {"pattern": "TODO", "path": "src/"})
+    assert args["output_mode"] == "content"
+    claude_key = tc.canonical_key(
+        "Grep", {"pattern": "TODO", "path": "src/", "output_mode": "content"}
+    )
     codex_key = tc.canonical_key(tool, args)
     assert claude_key == codex_key
 
@@ -315,7 +321,17 @@ def test_clear_agent_scoped(tmp_path: Path):
 def _fresh_fake_exec():
     """Construct a fresh FakeCodexExec, importing lazily so test discovery
     doesn't fail when the module is missing or broken during refactors."""
+    # Other cache tests intentionally drop/reimport ``tool_cache`` under
+    # different environment settings. Keep this integration test bound to the
+    # module imported above so the fake bridge and direct assertions use the
+    # same SQLite DB even when pytest runs files in a different order.
+    sys.modules["tool_cache"] = tc
+    for bridge_name in ("codex_cache_bridge", "hooks.codex_cache_bridge"):
+        bridge_module = sys.modules.get(bridge_name)
+        if bridge_module is not None:
+            bridge_module.tool_cache = tc
     import fake_codex_exec  # type: ignore
+    fake_codex_exec.bridge.tool_cache = tc
     return fake_codex_exec.FakeCodexExec()
 
 

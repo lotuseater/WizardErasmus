@@ -232,9 +232,16 @@ def save_skill_hint(provider: str, payload: dict[str, Any], *, cwd: str = "", se
     if session_id:
         normalized["session_id"] = session_id
     written = {}
-    for key, path in skill_hint_paths(provider, cwd=cwd, session_id=session_id).items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(normalized, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        paths = skill_hint_paths(provider, cwd=cwd, session_id=session_id)
+    except OSError:
+        return written
+    for key, path in paths.items():
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(normalized, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError:
+            continue
         written[key] = str(path)
     return written
 

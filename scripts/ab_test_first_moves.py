@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -199,7 +199,7 @@ def _format_report(prompt: str, results: list[dict]) -> str:
     lines = [
         "# First-Moves A/B Test — Results",
         "",
-        f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%SZ')}",
+        f"Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%SZ')}",
         "",
         "## Prompt",
         "```",
@@ -356,6 +356,8 @@ def replay_corpus_with_embedding(
                     project_root, prompt,
                     query_embedding=q,
                     exclude_session_ids={sid},
+                    use_current_structure=False,
+                    use_logic_overlay=False,
                 )
             except Exception:
                 continue
@@ -399,7 +401,14 @@ def replay_corpus_with_embedding(
     }
 
 
-def replay_corpus(corpus_path: Path) -> dict:
+def replay_corpus(
+    corpus_path: Path,
+    *,
+    logic_overlay_path: Path | None = None,
+    use_logic_overlay: bool = False,
+    logic_overlay_min_score: float = 0.85,
+    logic_overlay_max_additions: int = 1,
+) -> dict:
     """Replay mined sessions through the predictor and measure hit rate.
 
     For every accepted session in the corpus:
@@ -420,8 +429,11 @@ def replay_corpus(corpus_path: Path) -> dict:
     pred_hits = 0          # # times a predicted file path appeared in observed first-10 reads
     pred_total = 0         # # total predicted reads emitted
     obs_total = 0          # # total observed reads in first-10
+    logic_pred_total = 0
+    logic_pred_hits = 0
     win_buckets = {"0": 0, "1": 0, "2": 0, "3+": 0}
     intent_hit_rate: dict[str, list[int]] = {}
+    logic_intent_hit_rate: dict[str, list[int]] = {}
 
     with corpus_path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -439,7 +451,15 @@ def replay_corpus(corpus_path: Path) -> dict:
             }
             obs_total += len(observed_reads)
             try:
-                bundle = move_predictor.predict(project_root, prompt)
+                bundle = move_predictor.predict(
+                    project_root,
+                    prompt,
+                    use_current_structure=False,
+                    logic_overlay_path=logic_overlay_path,
+                    use_logic_overlay=use_logic_overlay,
+                    logic_overlay_min_score=logic_overlay_min_score,
+                    logic_overlay_max_additions=logic_overlay_max_additions,
+                )
             except Exception:
                 continue
             if not bundle.moves:
@@ -449,13 +469,30 @@ def replay_corpus(corpus_path: Path) -> dict:
                 str(m.payload.get("file_path", "")).casefold()
                 for m in bundle.moves if m.kind == "read" and m.payload.get("file_path")
             }
+            logic_reads = {
+                str(m.payload.get("file_path", "")).casefold()
+                for m in bundle.moves
+                if (
+                    m.kind == "read"
+                    and m.payload.get("file_path")
+                    and "offline logic overlay" in (m.reason or "")
+                )
+            }
             pred_total += len(predicted_reads)
             wins = len(predicted_reads & observed_reads)
+            logic_wins = len(logic_reads & observed_reads)
             pred_hits += wins
+            logic_pred_total += len(logic_reads)
+            logic_pred_hits += logic_wins
             win_buckets[str(wins) if wins < 3 else "3+"] += 1
             intent_hit_rate.setdefault(bundle.intent, []).append(wins)
+            if logic_reads:
+                logic_intent_hit_rate.setdefault(bundle.intent, []).append(logic_wins)
 
     return {
+        "mode": "historical replay with logic overlay" if use_logic_overlay else "historical replay",
+        "logic_overlay_min_score": logic_overlay_min_score if use_logic_overlay else None,
+        "logic_overlay_max_additions": logic_overlay_max_additions if use_logic_overlay else None,
         "sessions_total": sessions_total,
         "sessions_with_predictions": sessions_with_pred,
         "predicted_reads_total": pred_total,
@@ -463,12 +500,97 @@ def replay_corpus(corpus_path: Path) -> dict:
         "predicted_hits_in_first10": pred_hits,
         "hit_rate_pred": (pred_hits / pred_total) if pred_total else 0.0,
         "recall_among_observed": (pred_hits / obs_total) if obs_total else 0.0,
+        "logic_overlay_reads_total": logic_pred_total,
+        "logic_overlay_hits_in_first10": logic_pred_hits,
+        "logic_overlay_hit_rate": (
+            logic_pred_hits / logic_pred_total
+            if logic_pred_total else 0.0
+        ),
         "win_buckets_per_session": win_buckets,
         "avg_wins_per_intent": {
             intent: round(sum(wins) / len(wins), 3)
             for intent, wins in intent_hit_rate.items() if wins
         },
+        "logic_overlay_avg_wins_per_intent": {
+            intent: round(sum(wins) / len(wins), 3)
+            for intent, wins in logic_intent_hit_rate.items() if wins
+        },
     }
+
+
+def replay_logic_sweep(
+    corpus_path: Path,
+    logic_overlay_path: Path,
+    *,
+    min_scores: list[float],
+    max_additions: int = 1,
+) -> dict:
+    """Run replay across overlay thresholds and return compact comparable rows."""
+    rows = []
+    for min_score in min_scores:
+        stats = replay_corpus(
+            corpus_path,
+            logic_overlay_path=logic_overlay_path,
+            use_logic_overlay=True,
+            logic_overlay_min_score=min_score,
+            logic_overlay_max_additions=max_additions,
+        )
+        rows.append({
+            "logic_overlay_min_score": min_score,
+            "logic_overlay_max_additions": max_additions,
+            "predicted_reads_total": stats["predicted_reads_total"],
+            "predicted_hits_in_first10": stats["predicted_hits_in_first10"],
+            "hit_rate_pred": stats["hit_rate_pred"],
+            "recall_among_observed": stats["recall_among_observed"],
+            "logic_overlay_reads_total": stats["logic_overlay_reads_total"],
+            "logic_overlay_hits_in_first10": stats["logic_overlay_hits_in_first10"],
+            "logic_overlay_hit_rate": stats["logic_overlay_hit_rate"],
+        })
+    return {
+        "mode": "historical replay logic overlay threshold sweep",
+        "corpus": str(corpus_path),
+        "logic_overlay": str(logic_overlay_path),
+        "rows": rows,
+    }
+
+
+def render_logic_sweep_report(stats: dict) -> str:
+    lines = [
+        "# first_moves Logic Overlay Threshold Sweep",
+        "",
+        f"Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%SZ')}",
+        "",
+        f"Corpus: `{stats.get('corpus')}`",
+        "",
+        f"Logic overlay: `{stats.get('logic_overlay')}`",
+        "",
+        "| Min score | Max additions | Predicted reads | Hits | Precision | Recall | "
+        "Overlay reads | Overlay hits | Overlay hit rate |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in stats.get("rows") or []:
+        lines.append(
+            f"| {float(row['logic_overlay_min_score']):.2f} "
+            f"| {int(row['logic_overlay_max_additions'])} "
+            f"| {int(row['predicted_reads_total'])} "
+            f"| {int(row['predicted_hits_in_first10'])} "
+            f"| {float(row['hit_rate_pred']):.4f} "
+            f"| {float(row['recall_among_observed']):.4f} "
+            f"| {int(row['logic_overlay_reads_total'])} "
+            f"| {int(row['logic_overlay_hits_in_first10'])} "
+            f"| {float(row['logic_overlay_hit_rate']):.4f} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _parse_float_list(text: str) -> list[float]:
+    values: list[float] = []
+    for part in (text or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        values.append(float(part))
+    return values
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -485,6 +607,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--replay", action="store_true",
                         help="replay the mined corpus through the predictor and "
                              "report hit rate. Cheap; no claude calls.")
+    parser.add_argument("--replay-logic", action="store_true",
+                        help="replay the mined corpus with the optional offline "
+                             "Prolog/ProbLog overlay enabled.")
+    parser.add_argument("--replay-logic-sweep", action="store_true",
+                        help="run --replay-logic across multiple overlay "
+                             "min-score thresholds and print compact rows.")
     parser.add_argument("--replay-embed", action="store_true",
                         help="leave-one-out replay with embedding-NN active. "
                              "Requires the embedding index. Compares against "
@@ -495,11 +623,44 @@ def main(argv: list[str] | None = None) -> int:
                         default=REPO / "data" / "first_moves_embeddings.npy")
     parser.add_argument("--embed-meta", type=Path,
                         default=REPO / "data" / "first_moves_embedding_meta.json")
+    parser.add_argument("--logic-overlay", type=Path,
+                        default=REPO / "data" / "first_moves_logic_overlay.json")
+    parser.add_argument("--logic-overlay-min-score", type=float, default=0.85)
+    parser.add_argument("--logic-overlay-scores", default="0.65,0.75,0.85,0.95")
+    parser.add_argument("--logic-overlay-max-additions", type=int, default=1)
+    parser.add_argument("--logic-sweep-report", type=Path,
+                        default=REPO / "docs" / "research" / "first_moves_logic_overlay_sweep.md")
     args = parser.parse_args(argv)
 
     if args.replay:
         replay_stats = replay_corpus(args.corpus)
         print(json.dumps(replay_stats, indent=2))
+        return 0
+    if args.replay_logic:
+        replay_stats = replay_corpus(
+            args.corpus,
+            logic_overlay_path=args.logic_overlay,
+            use_logic_overlay=True,
+            logic_overlay_min_score=args.logic_overlay_min_score,
+            logic_overlay_max_additions=args.logic_overlay_max_additions,
+        )
+        print(json.dumps(replay_stats, indent=2))
+        return 0
+    if args.replay_logic_sweep:
+        stats = replay_logic_sweep(
+            args.corpus,
+            args.logic_overlay,
+            min_scores=_parse_float_list(args.logic_overlay_scores),
+            max_additions=args.logic_overlay_max_additions,
+        )
+        print(json.dumps(stats, indent=2))
+        if args.logic_sweep_report:
+            args.logic_sweep_report.parent.mkdir(parents=True, exist_ok=True)
+            args.logic_sweep_report.write_text(
+                render_logic_sweep_report(stats),
+                encoding="utf-8",
+            )
+            print(f"wrote {args.logic_sweep_report}", file=sys.stderr)
         return 0
     if args.replay_embed:
         stats = replay_corpus_with_embedding(
@@ -522,7 +683,7 @@ def main(argv: list[str] | None = None) -> int:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(
             "# First-Moves A/B — Shadow Estimate Only\n\n"
-            f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%SZ')}\n\n"
+            f"Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%SZ')}\n\n"
             "## Prompt\n\n```\n" + args.prompt + "\n```\n\n"
             "## Shadow estimate\n\n"
             f"- intent: `{shadow['intent']}`\n"

@@ -34,7 +34,7 @@ except ImportError:
         return str(data_dir / Path(filename).name)
 
 from cache_config import (  # type: ignore
-    _MCP_CACHEABLE, _agent_from_env, _classify_bash, _describe_input,
+    _MCP_CACHEABLE, _agent_from_env, _cache_miss_tag, _classify_bash, _describe_input,
     _extract_tool_event_fields, _log, _ttl_for,
 )
 
@@ -216,16 +216,20 @@ def main() -> None:
         tool_name, tool_input = _extract_tool_event_fields(event)
         if not _should_cache(tool_name, tool_input):
             return
+        key = tool_cache.canonical_key(tool_name, tool_input)
+        miss_tag = _cache_miss_tag(tool_name, tool_input)
         if not _succeeded(event):
+            tool_cache.record_miss_reason(tool_name, "skip_error", tag=miss_tag, key=key)
             return
         output = _extract_output(event)
         if not output:
+            tool_cache.record_miss_reason(tool_name, "skip_empty", tag=miss_tag, key=key)
             return
         # Skip tiny outputs — overhead not worth it.
         if len(output) < 64:
+            tool_cache.record_miss_reason(tool_name, "skip_tiny", tag=miss_tag, key=key)
             return
 
-        key = tool_cache.canonical_key(tool_name, tool_input)
         canonical_input = json.dumps(tool_input, sort_keys=True, ensure_ascii=False)
         project_dir = _project_dir_env()
         ttl = _ttl_for(tool_name)
@@ -243,6 +247,7 @@ def main() -> None:
             tool_name, bytes_out, project_dir=project_dir
         )
         if not allow:
+            tool_cache.record_miss_reason(tool_name, "skip_size_gate", tag="size_gate", key=key)
             _log(
                 f"[cache-skip-size] {tool_name} "
                 f"{_describe_input(tool_name, tool_input)} "
@@ -257,7 +262,7 @@ def main() -> None:
         agent = _agent_from_env()
         if agent == "unknown":
             agent = "claude"
-        tool_cache.put(
+        stored = tool_cache.put(
             key=key,
             tool_name=tool_name,
             canonical_input=canonical_input,
@@ -267,6 +272,9 @@ def main() -> None:
             ttl=ttl,
             source_agent=agent,
         )
+        if not stored:
+            return
+        tool_cache.record_miss_reason(tool_name, "stored", tag=miss_tag, key=key)
         _log(
             f"[cache-store] {agent} {tool_name} {_describe_input(tool_name, tool_input)}"
             f" size={len(output)}B ttl={ttl}s"

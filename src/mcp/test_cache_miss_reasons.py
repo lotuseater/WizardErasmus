@@ -125,6 +125,64 @@ class MissReasonTests(unittest.TestCase):
         self.assertGreaterEqual(named, 1)
         self.assertEqual(unknown, 0)
 
+    def test_get_miss_records_structured_tag(self):
+        self.assertIsNone(
+            self.tc.get(
+                "absent-grep-shape",
+                tool_name_hint="Grep",
+                miss_tag="grep:path:glob:head-limit:mode-content",
+            )
+        )
+        report = self.tc.miss_reason_stats(since_days=1)
+        self.assertEqual(
+            report["by_reason_tag"]["no_entry"]["grep:path:glob:head-limit:mode-content"],
+            1,
+        )
+        self.assertEqual(report["by_tag"]["grep:path:glob:head-limit:mode-content"], 1)
+
+    def test_repeated_misses_report_salted_key_fingerprint(self):
+        for _ in range(2):
+            self.assertIsNone(
+                self.tc.get(
+                    "raw-secret-cache-key",
+                    tool_name_hint="Grep",
+                    miss_tag="grep:path:mode-content",
+                )
+            )
+        report = self.tc.miss_reason_stats(since_days=1)
+        repeats = report["repeat_fingerprints"]
+        self.assertEqual(len(repeats), 1)
+        self.assertEqual(repeats[0]["tool_name"], "Grep")
+        self.assertEqual(repeats[0]["reason"], "no_entry")
+        self.assertEqual(repeats[0]["tag"], "grep:path:mode-content")
+        self.assertEqual(repeats[0]["count"], 2)
+        self.assertNotIn("raw-secret-cache-key", str(repeats))
+
+    def test_store_outcomes_are_valid_telemetry_reasons(self):
+        self.tc.record_miss_reason("Grep", "stored", tag="grep:path:mode-content", key="k-store")
+        self.tc.record_miss_reason("Grep", "skip_tiny", tag="grep:path:mode-content", key="k-tiny")
+        self.tc.record_miss_reason("Grep", "skip_empty", tag="grep:path:mode-content", key="k-empty")
+        self.tc.record_miss_reason("Grep", "skip_error", tag="grep:path:mode-content", key="k-error")
+        self.tc.record_miss_reason("Grep", "skip_size_gate", tag="size_gate", key="k-size")
+        report = self.tc.miss_reason_stats(since_days=1)
+        self.assertEqual(report["by_reason"]["stored"], 1)
+        self.assertEqual(report["by_reason"]["skip_tiny"], 1)
+        self.assertEqual(report["by_reason"]["skip_empty"], 1)
+        self.assertEqual(report["by_reason"]["skip_error"], 1)
+        self.assertEqual(report["by_reason"]["skip_size_gate"], 1)
+
+    def test_record_miss_reason_normalizes_tag(self):
+        self.tc.record_miss_reason(
+            "Bash",
+            "disabled_for_tool",
+            tag=" Bash:CMake Build:Blocked Exec! ",
+        )
+        report = self.tc.miss_reason_stats(since_days=1)
+        self.assertEqual(
+            report["by_reason_tag"]["disabled_for_tool"]["bash:cmake-build:blocked-exec"],
+            1,
+        )
+
     def test_probe_missing_does_not_record_no_entry(self):
         """Read-slice whole-file warming probes the full-file key before
         reading from disk. That check must stay silent on miss so telemetry

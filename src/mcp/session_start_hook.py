@@ -41,15 +41,192 @@ from claude_session_summary import load_latest_project_summary  # noqa: E402
 from hook_utils import get_event_cwd  # noqa: E402
 
 
-CORPUS_REFRESH_AGE_SECONDS = 24 * 3600   # daily refresh threshold
+CORPUS_REFRESH_AGE_SECONDS = 6 * 3600   # refresh threshold for fast-moving repos
+CORPUS_REFRESH_LOCK_SECONDS = 2 * 3600
+
+
+def _latest_first_moves_source_mtime(max_files: int = 20000) -> int:
+    roots = [
+        Path.home() / ".claude" / "projects",
+        Path.home() / ".codex" / "sessions",
+        Path.home() / ".codex" / "archived_sessions",
+    ]
+    latest = 0
+    seen = 0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            iterator = root.rglob("*.jsonl")
+            for path in iterator:
+                seen += 1
+                if seen > max_files:
+                    return latest
+                try:
+                    latest = max(latest, int(path.stat().st_mtime))
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return latest
+
+
+def _write_first_moves_refresh_status(path: Path, payload: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"updated_at": int(time.time()), **payload}
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _corpus_refresh_age_seconds() -> int:
+    raw = os.environ.get("WIZARD_FIRST_MOVES_REFRESH_AGE_SECONDS")
+    if raw is None or not raw.strip():
+        return CORPUS_REFRESH_AGE_SECONDS
+    try:
+        value = int(raw)
+    except Exception:
+        return CORPUS_REFRESH_AGE_SECONDS
+    return max(0, value)
+
+
+def _logic_overlay_refresh_timeout_seconds() -> int:
+    raw = os.environ.get("WIZARD_FIRST_MOVES_LOGIC_REFRESH_TIMEOUT_SECONDS")
+    if raw is None or not raw.strip():
+        return 900
+    try:
+        value = int(raw)
+    except Exception:
+        return 900
+    return max(1, value)
+
+
+def _logic_overlay_refresh_swi_timeout_seconds() -> int:
+    raw = os.environ.get("WIZARD_FIRST_MOVES_LOGIC_REFRESH_SWI_TIMEOUT_SECONDS")
+    if raw is None or not raw.strip():
+        return 30
+    try:
+        value = int(raw)
+    except Exception:
+        return 30
+    return max(1, value)
+
+
+def _logic_overlay_refresh_problog_timeout_seconds() -> int:
+    raw = os.environ.get("WIZARD_FIRST_MOVES_LOGIC_REFRESH_PROBLOG_TIMEOUT_SECONDS")
+    if raw is None or not raw.strip():
+        return 15
+    try:
+        value = int(raw)
+    except Exception:
+        return 15
+    return max(1, value)
+
+
+def _acquire_first_moves_refresh_lock(lock_path: Path) -> int | None:
+    try:
+        now = time.time()
+        try:
+            age = now - lock_path.stat().st_mtime
+            if age < CORPUS_REFRESH_LOCK_SECONDS:
+                return None
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        return os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except Exception:
+        return None
+
+
+def _first_moves_refresh_chain(
+    lock_path: Path,
+    status_path: Path,
+    miner: Path,
+    indexer: Path,
+) -> str:
+    # Generated child process body. Keep this in one helper so tests can
+    # compile it; syntax errors here otherwise only appear after detach.
+    return (
+        "import json, pathlib, subprocess, sys, time\n"
+        f"lock = pathlib.Path({str(lock_path)!r})\n"
+        f"status = pathlib.Path({str(status_path)!r})\n"
+        "def write(payload):\n"
+        "    payload = {'updated_at': int(time.time()), **payload}\n"
+        "    status.write_text(json.dumps(payload, sort_keys=True), encoding='utf-8')\n"
+        "try:\n"
+        "    write({'status': 'running'})\n"
+        f"    rc1 = subprocess.run([sys.executable, {str(miner)!r}, '--quiet']).returncode\n"
+        "    if rc1 != 0:\n"
+        "        write({'status': 'failed', 'stage': 'corpus', 'returncode': rc1})\n"
+        "        raise SystemExit(rc1)\n"
+        + (
+            f"    rc2 = subprocess.run([sys.executable, {str(indexer)!r}, '--quiet']).returncode\n"
+            "    if rc2 != 0:\n"
+            "        write({'status': 'failed', 'stage': 'embedding', 'returncode': rc2})\n"
+            "        raise SystemExit(rc2)\n"
+            if indexer.is_file() else "    rc2 = 0\n"
+        )
+        + "    write({'status': 'completed', 'corpus_returncode': rc1, 'embedding_returncode': rc2})\n"
+        "finally:\n"
+        "    try:\n"
+        "        lock.unlink(missing_ok=True)\n"
+        "    except Exception:\n"
+        "        pass\n"
+    )
+
+
+def _first_moves_logic_overlay_refresh_chain(
+    lock_path: Path,
+    status_path: Path,
+    builder: Path,
+    project_root: Path,
+    overlay_path: Path,
+    *,
+    process_timeout_seconds: int,
+    swi_timeout_seconds: int,
+    problog_timeout_seconds: int,
+) -> str:
+    return (
+        "import json, pathlib, subprocess, sys, time\n"
+        f"lock = pathlib.Path({str(lock_path)!r})\n"
+        f"status = pathlib.Path({str(status_path)!r})\n"
+        "def write(payload):\n"
+        "    payload = {'updated_at': int(time.time()), **payload}\n"
+        "    status.write_text(json.dumps(payload, sort_keys=True), encoding='utf-8')\n"
+        "try:\n"
+        f"    project_root = {str(project_root)!r}\n"
+        f"    overlay_path = {str(overlay_path)!r}\n"
+        "    write({'status': 'running', 'stage': 'logic_overlay', 'project_root': project_root})\n"
+        "    try:\n"
+        "        proc = subprocess.run([\n"
+        f"            sys.executable, {str(builder)!r}, '--project-root', project_root,\n"
+        "            '--out', overlay_path,\n"
+        f"            '--swi-timeout-seconds', {str(swi_timeout_seconds)!r},\n"
+        f"            '--problog-timeout-seconds', {str(problog_timeout_seconds)!r},\n"
+        f"        ], timeout={int(process_timeout_seconds)})\n"
+        "    except subprocess.TimeoutExpired:\n"
+        "        write({'status': 'failed', 'stage': 'logic_overlay', 'returncode': 124, 'reason': 'timeout'})\n"
+        "        raise SystemExit(124)\n"
+        "    if proc.returncode != 0:\n"
+        "        write({'status': 'failed', 'stage': 'logic_overlay', 'returncode': proc.returncode})\n"
+        "        raise SystemExit(proc.returncode)\n"
+        "    write({'status': 'completed', 'stage': 'logic_overlay', 'returncode': proc.returncode})\n"
+        "finally:\n"
+        "    try:\n"
+        "        lock.unlink(missing_ok=True)\n"
+        "    except Exception:\n"
+        "        pass\n"
+    )
 
 
 def _maybe_refresh_first_moves_corpus() -> None:
-    """If the first_moves corpus manifest is older than CORPUS_REFRESH_AGE_SECONDS
-    (24 hours), detach-spawn a fresh mining + embedding-index rebuild so the
-    predictor stays current with new transcripts. Fire-and-forget — the
-    SessionStart hook returns immediately while the rebuild runs in the
-    background. Both spawns are silent on failure.
+    """If the first_moves corpus manifest is older than the refresh threshold,
+    detach-spawn a fresh mining + embedding-index rebuild so the predictor stays
+    current with new transcripts. Fire-and-forget — the SessionStart hook
+    returns immediately while the rebuild runs in the background. Both spawns
+    are silent on failure.
     """
     if os.environ.get("WIZARD_FIRST_MOVES", "").strip().lower() in (
         "0", "false", "no", "off"
@@ -57,27 +234,169 @@ def _maybe_refresh_first_moves_corpus() -> None:
         return
     repo_root = Path(__file__).resolve().parent.parent.parent
     manifest = repo_root / "data" / "first_moves_corpus.manifest.json"
+    lock_path = repo_root / "data" / "first_moves_refresh.lock"
+    status_path = repo_root / "data" / "first_moves_refresh_status.json"
     try:
         age = time.time() - manifest.stat().st_mtime
     except OSError:
         # Manifest doesn't exist yet — first run; trigger a build.
         age = float("inf")
-    if age < CORPUS_REFRESH_AGE_SECONDS:
+    refresh_age_seconds = _corpus_refresh_age_seconds()
+    if age < refresh_age_seconds:
         return
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        latest_seen = int(data.get("latest_source_mtime") or 0)
+        latest_now = _latest_first_moves_source_mtime()
+        if latest_now and latest_seen and latest_now <= latest_seen:
+            # Avoid repeatedly rebuilding just because the manifest is older
+            # than the refresh window; no transcript source changed.
+            os.utime(manifest, None)
+            _write_first_moves_refresh_status(status_path, {
+                "status": "skipped_no_source_change",
+                "latest_source_mtime": latest_now,
+            })
+            return
+    except Exception:
+        pass
+    lock_fd = _acquire_first_moves_refresh_lock(lock_path)
+    if lock_fd is None:
+        _write_first_moves_refresh_status(status_path, {
+            "status": "already_running",
+        })
+        return
+    try:
+        os.write(lock_fd, str(os.getpid()).encode("ascii", errors="ignore"))
+    except Exception:
+        pass
+    finally:
+        try:
+            os.close(lock_fd)
+        except Exception:
+            pass
+    _write_first_moves_refresh_status(status_path, {
+        "status": "starting",
+        "lock_path": str(lock_path),
+    })
     try:
         import subprocess
         miner = repo_root / "scripts" / "build_first_moves_corpus.py"
         indexer = repo_root / "scripts" / "build_first_moves_embedding_index.py"
         if not miner.is_file():
+            lock_path.unlink(missing_ok=True)
+            _write_first_moves_refresh_status(status_path, {
+                "status": "missing_miner",
+                "miner": str(miner),
+            })
             return
         # Two detached children, one chained after the other via a tiny shell
         # script wrapper would be cleaner — but spawning them sequentially in
         # a single python -c keeps platform behaviour consistent.
-        chain = (
-            f"import subprocess, sys; "
-            f"subprocess.run([sys.executable, r'{miner}', '--quiet']); "
-            + (f"subprocess.run([sys.executable, r'{indexer}', '--quiet'])"
-               if indexer.is_file() else "pass")
+        chain = _first_moves_refresh_chain(lock_path, status_path, miner, indexer)
+        creationflags = 0
+        if sys.platform == "win32":
+            DETACHED_PROCESS = 0x00000008
+            CREATE_NEW_PROCESS_GROUP = 0x00000200
+            CREATE_NO_WINDOW = 0x08000000
+            creationflags = (
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+            )
+        subprocess.Popen(
+            [sys.executable, "-c", chain],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=creationflags,
+        )
+    except Exception:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        _write_first_moves_refresh_status(status_path, {
+            "status": "spawn_failed",
+        })
+        pass
+
+
+def _maybe_refresh_first_moves_logic_overlay(project_root: str | None = None) -> None:
+    """Refresh the optional logic overlay when the current repo fingerprint changed.
+
+    This is intentionally independent of the transcript-corpus age gate: a repo
+    refactor can make cached Prolog/ProbLog priors stale even when no new chat
+    transcript has arrived.
+    """
+    if os.environ.get("WIZARD_FIRST_MOVES", "").strip().lower() in (
+        "0", "false", "no", "off"
+    ):
+        return
+    if os.environ.get("WIZARD_FIRST_MOVES_LOGIC_REFRESH", "").strip().lower() in (
+        "0", "false", "no", "off"
+    ):
+        return
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    project = Path(project_root or os.getcwd())
+    if not project.is_dir():
+        return
+    overlay_path = repo_root / "data" / "first_moves_logic_overlay.json"
+    status_path = repo_root / "data" / "first_moves_logic_overlay_refresh_status.json"
+    lock_path = repo_root / "data" / "first_moves_logic_overlay_refresh.lock"
+    try:
+        import first_moves_db  # type: ignore
+        freshness = first_moves_db._logic_overlay_freshness(
+            str(project),
+            logic_overlay_path=overlay_path,
+        )
+    except Exception:
+        return
+    if not freshness.get("logic_overlay_refresh_due"):
+        return
+    lock_fd = _acquire_first_moves_refresh_lock(lock_path)
+    if lock_fd is None:
+        _write_first_moves_refresh_status(status_path, {
+            "status": "already_running",
+            "stage": "logic_overlay",
+            "reason": freshness.get("logic_overlay_refresh_reason"),
+            "project_root": str(project),
+        })
+        return
+    try:
+        os.write(lock_fd, str(os.getpid()).encode("ascii", errors="ignore"))
+    except Exception:
+        pass
+    finally:
+        try:
+            os.close(lock_fd)
+        except Exception:
+            pass
+    _write_first_moves_refresh_status(status_path, {
+        "status": "starting",
+        "stage": "logic_overlay",
+        "reason": freshness.get("logic_overlay_refresh_reason"),
+        "project_root": str(project),
+        "lock_path": str(lock_path),
+    })
+    try:
+        import subprocess
+        builder = repo_root / "scripts" / "build_first_moves_logic_overlay.py"
+        if not builder.is_file():
+            lock_path.unlink(missing_ok=True)
+            _write_first_moves_refresh_status(status_path, {
+                "status": "missing_builder",
+                "stage": "logic_overlay",
+                "builder": str(builder),
+            })
+            return
+        chain = _first_moves_logic_overlay_refresh_chain(
+            lock_path,
+            status_path,
+            builder,
+            project,
+            overlay_path,
+            process_timeout_seconds=_logic_overlay_refresh_timeout_seconds(),
+            swi_timeout_seconds=_logic_overlay_refresh_swi_timeout_seconds(),
+            problog_timeout_seconds=_logic_overlay_refresh_problog_timeout_seconds(),
         )
         creationflags = 0
         if sys.platform == "win32":
@@ -96,7 +415,14 @@ def _maybe_refresh_first_moves_corpus() -> None:
             creationflags=creationflags,
         )
     except Exception:
-        pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        _write_first_moves_refresh_status(status_path, {
+            "status": "spawn_failed",
+            "stage": "logic_overlay",
+        })
 
 
 def _maybe_warm_embed_service() -> None:
@@ -219,6 +545,7 @@ def main() -> None:
     except Exception:
         event = {}
 
+    cwd = get_event_cwd(event)
     started = time.time()
     # Warm the embedding daemon so first_moves_hook can do hot-path
     # embedding-NN. Fire-and-forget; never blocks the session start.
@@ -234,6 +561,10 @@ def main() -> None:
     except Exception:
         pass
     try:
+        _maybe_refresh_first_moves_logic_overlay(cwd)
+    except Exception:
+        pass
+    try:
         results = _run()
     except Exception:
         sys.exit(0)
@@ -242,7 +573,6 @@ def main() -> None:
     if results.get("error"):
         sys.exit(0)
 
-    cwd = get_event_cwd(event)
     compact_context = ""
     try:
         recent_summary = load_latest_project_summary(cwd)

@@ -28,12 +28,15 @@ def main() -> int:
         return 0
     cwd = str(event.get("cwd") or "")
     session_id = str(event.get("session_id") or event.get("sessionId") or "")
-    hint = build_skill_hint("claude", prompt, cwd=cwd, session_id=session_id, source="UserPromptSubmit")
-    if not hint:
+    try:
+        hint = build_skill_hint("claude", prompt, cwd=cwd, session_id=session_id, source="UserPromptSubmit")
+        if not hint:
+            return 0
+        written = save_skill_hint("claude", hint, cwd=cwd, session_id=session_id)
+        if written and os.environ.get("WIZARD_HOOK_DEBUG_STDOUT") == "1":
+            print(json.dumps({"skill_hint_written": True, "paths": written}, ensure_ascii=False))
+    except Exception:
         return 0
-    written = save_skill_hint("claude", hint, cwd=cwd, session_id=session_id)
-    if written and os.environ.get("WIZARD_HOOK_DEBUG_STDOUT") == "1":
-        print(json.dumps({"skill_hint_written": True, "paths": written}, ensure_ascii=False))
     return 0
 
 

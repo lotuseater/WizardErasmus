@@ -28,7 +28,8 @@ try:
 except ImportError:
     tool_cache = None  # fail-open
 from cache_config import (  # type: ignore
-    _MCP_CACHEABLE, _classify_bash, _describe_input, _extract_tool_event_fields, _log,
+    _MCP_CACHEABLE, _cache_miss_tag, _classify_bash, _describe_input,
+    _extract_tool_event_fields, _log,
 )
 
 
@@ -182,20 +183,7 @@ def main() -> None:
     try:
         if not _should_cache(tool_name, tool_input):
             try:
-                # C1 (cache_hit_rate_audit_2026_04_20.md): attach a safe tag
-                # so `cache_miss_reasons` telemetry shows WHICH commands are
-                # being blocked. Tag is the first token of the Bash command
-                # (e.g. "ctest", "gh") — no paths or user data leak.
-                tag = None
-                if tool_name == "Bash":
-                    cmd = (tool_input.get("command") or "").strip()
-                    if cmd:
-                        # First token after any leading `cd ... && ` dance.
-                        from cache_config import _normalize_bash_for_cache
-                        norm = _normalize_bash_for_cache(cmd) or cmd
-                        first = norm.split(None, 1)[0] if norm else ""
-                        # Strip noise like quotes / semicolons; cap at 24 chars.
-                        tag = first.strip('"\';`').lower()[:24] or None
+                tag = _cache_miss_tag(tool_name, tool_input, disabled=True)
                 tool_cache.record_miss_reason(tool_name, "disabled_for_tool", tag=tag)
             except Exception:
                 pass
@@ -203,7 +191,11 @@ def main() -> None:
             return
 
         key = tool_cache.canonical_key(tool_name, tool_input)
-        hit = tool_cache.get(key, tool_name_hint=tool_name)
+        hit = tool_cache.get(
+            key,
+            tool_name_hint=tool_name,
+            miss_tag=_cache_miss_tag(tool_name, tool_input),
+        )
         if hit is None:
             # T1.3: partial Read slice-satisfaction. Before giving up, check
             # whether a whole-file cache of the same path is available; if so,

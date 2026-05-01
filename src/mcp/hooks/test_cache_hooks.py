@@ -15,6 +15,7 @@ _THIS = Path(__file__).resolve()
 _PKG = _THIS.parent.parent            # src/mcp/
 _HOOKS = _THIS.parent                  # src/mcp/hooks/
 _TMP_CACHE = tempfile.mkdtemp(prefix="cache_hook_test_")
+sys.path.insert(0, str(_HOOKS))
 
 
 def _run_hook(hook: str, payload: dict, env_overrides: dict[str, str] | None = None) -> dict:
@@ -60,6 +61,102 @@ class PreToolHookTests(unittest.TestCase):
             "tool_input": {"command": "rm -rf /tmp/x"},
         })
         self.assertEqual(r, {})
+
+
+class BashClassifierTests(unittest.TestCase):
+    def test_safe_read_only_commands_are_cacheable(self):
+        import cache_config  # type: ignore
+
+        safe = [
+            "grep needle src/main.cpp",
+            "find src -name *.py",
+            "ctest -N",
+            "ctest --test-dir build -N",
+            "pytest --collect-only",
+            "cmake --build build --list-targets",
+            "git status | head -20",
+        ]
+        for command in safe:
+            with self.subTest(command=command):
+                decision = cache_config._classify_bash_with_tag(command)
+                self.assertTrue(decision.cacheable, decision)
+                self.assertTrue(decision.tag.startswith("bash:"), decision.tag)
+
+    def test_execution_or_mutating_commands_are_not_cacheable(self):
+        import cache_config  # type: ignore
+
+        blocked = {
+            "find src -name *.py -delete": "bash:find:blocked-mutating",
+            "find src -name *.py -exec echo {} ;": "bash:find:blocked-mutating",
+            "find src -name *.py -ok echo {} ;": "bash:find:blocked-mutating",
+            "cmake --build build": "bash:cmake-build:blocked-exec",
+            "npm run build": "bash:npm:blocked-exec",
+            "ctest --test-dir build --output-on-failure": "bash:ctest:blocked-exec",
+            "python script.py": "bash:python:blocked-exec",
+        }
+        for command, tag in blocked.items():
+            with self.subTest(command=command):
+                decision = cache_config._classify_bash_with_tag(command)
+                self.assertFalse(decision.cacheable, decision)
+                self.assertEqual(decision.tag, tag)
+
+    def test_grep_miss_tag_describes_shape_without_pattern_or_path(self):
+        import cache_config  # type: ignore
+
+        tag = cache_config._cache_miss_tag(
+            "Grep",
+            {
+                "pattern": "SECRET_PATTERN",
+                "path": "C:/private/project/src",
+                "glob": "*.py",
+                "head_limit": 10,
+                "output_mode": "content",
+            },
+        )
+        self.assertEqual(tag, "grep:path:glob:head-limit:mode-content")
+        self.assertNotIn("SECRET_PATTERN", tag)
+        self.assertNotIn("private", tag)
+
+    def test_shell_grep_shapes_parse_conservatively(self):
+        import cache_config  # type: ignore
+
+        cases = {
+            "rg -n TODO src": (
+                "Grep",
+                {"pattern": "TODO", "output_mode": "content", "path": "src"},
+            ),
+            "rg -n -e TODO src": (
+                "Grep",
+                {"pattern": "TODO", "output_mode": "content", "path": "src"},
+            ),
+            "rg -n --glob *.py TODO src": (
+                "Grep",
+                {
+                    "pattern": "TODO",
+                    "output_mode": "content",
+                    "path": "src",
+                    "glob": "*.py",
+                },
+            ),
+            "rg -l TODO src": (
+                "Grep",
+                {"pattern": "TODO", "output_mode": "files_with_matches", "path": "src"},
+            ),
+            "grep -R -n TODO src": (
+                "Grep",
+                {"pattern": "TODO", "output_mode": "content", "path": "src"},
+            ),
+            r"Select-String -Path src\*.py -Pattern TODO": (
+                "Grep",
+                {"pattern": "TODO", "output_mode": "content", "path": r"src\*.py"},
+            ),
+        }
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(cache_config._shell_to_canonical(command), expected)
+
+        self.assertIsNone(cache_config._shell_to_canonical("rg --files src"))
+        self.assertIsNone(cache_config._shell_to_canonical("rg -i TODO src"))
 
 
 class RoundTripTests(unittest.TestCase):

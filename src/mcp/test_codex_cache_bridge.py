@@ -100,6 +100,93 @@ def test_second_read_hits_cache(isolated_cache, tmp_path):
     assert body == payload_text or body.startswith(payload_text[:200])
 
 
+def test_codex_disabled_bash_records_structured_tag(isolated_cache):
+    tool_cache, bridge = isolated_cache
+    event = _codex_shell_event("cmake --build build")
+
+    assert bridge.pretool_lookup(event) is None
+
+    report = tool_cache.miss_reason_stats(since_days=1)
+    assert report["by_reason_tag"]["disabled_for_tool"]["bash:cmake-build:blocked-exec"] == 1
+
+
+def test_codex_grep_miss_records_shape_tag(isolated_cache):
+    tool_cache, bridge = isolated_cache
+    event = {
+        "tool_name": "Grep",
+        "arguments": json.dumps({
+            "pattern": "SECRET_PATTERN",
+            "path": "C:/private/project/src",
+            "glob": "*.py",
+            "head_limit": 10,
+            "output_mode": "content",
+        }),
+    }
+
+    assert bridge.pretool_lookup(event) is None
+
+    report = tool_cache.miss_reason_stats(since_days=1)
+    tag = "grep:path:glob:head-limit:mode-content"
+    assert report["by_reason_tag"]["no_entry"][tag] == 1
+    assert "SECRET_PATTERN" not in json.dumps(report)
+    assert "private" not in json.dumps(report)
+
+
+def test_codex_grep_store_outcomes_are_recorded_without_leaking_inputs(isolated_cache):
+    tool_cache, bridge = isolated_cache
+    event = {
+        "tool_name": "Grep",
+        "arguments": json.dumps({
+            "pattern": "SECRET_PATTERN",
+            "path": "C:/private/project/src",
+            "output_mode": "content",
+        }),
+    }
+
+    bridge.posttool_store(event, output="short", success=True)
+    bridge.posttool_store(event, output="matched line\n" * 8, success=True)
+    bridge.posttool_store(event, output="ignored", success=False)
+
+    report = tool_cache.miss_reason_stats(since_days=1)
+    tag = "grep:path:mode-content"
+    assert report["by_reason_tag"]["skip_tiny"][tag] == 1
+    assert report["by_reason_tag"]["stored"][tag] == 1
+    assert report["by_reason_tag"]["skip_error"][tag] == 1
+    rendered = json.dumps(report)
+    assert "SECRET_PATTERN" not in rendered
+    assert "private" not in rendered
+
+
+def test_codex_shell_grep_canonicalization_is_conservative(isolated_cache):
+    _tool_cache, bridge = isolated_cache
+
+    rg_files = bridge.canonical_event_key(_codex_shell_event("rg --files src"))
+    bash_files = bridge.canonical_event_key({"tool_name": "Bash", "tool_input": {"command": "rg --files src"}})
+    assert rg_files == bash_files
+
+    event_e = _codex_shell_event("rg -n -e TODO src")
+    event_plain = {
+        "tool_name": "Grep",
+        "tool_input": {
+            "pattern": "TODO",
+            "path": "src",
+            "output_mode": "content",
+        },
+    }
+    assert bridge.canonical_event_key(event_e) == bridge.canonical_event_key(event_plain)
+
+    select_string = _codex_shell_event(r"Select-String -Path src\*.py -Pattern TODO")
+    direct = {
+        "tool_name": "Grep",
+        "tool_input": {
+            "pattern": "TODO",
+            "path": r"src\*.py",
+            "output_mode": "content",
+        },
+    }
+    assert bridge.canonical_event_key(select_string) == bridge.canonical_event_key(direct)
+
+
 # ---------------------------------------------------------------------------
 # 2. Cross-agent parity: Codex hits Claude's stored Read and vice-versa
 # ---------------------------------------------------------------------------

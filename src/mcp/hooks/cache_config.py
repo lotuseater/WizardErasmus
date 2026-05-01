@@ -7,6 +7,7 @@ stay in sync without duplicating constants.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 import re
 import sys
@@ -64,7 +65,7 @@ _BASH_WHITELIST = (
     # _shell_to_canonical but whitelist the raw Bash form too).
     "type ",
     "ls ", "dir ", "pwd", "pwd\n",
-    "rg ", "rg --files",
+    "rg ", "rg --files", "grep ",
     # PowerShell read-only probes — Codex uses these heavily on Windows
     # (data/codex_cache_hints.json: 603 `rg -n`, 573 `get-content`, 134
     # `get-childitem` hits). Include both casings since Codex round-trips
@@ -78,11 +79,10 @@ _BASH_WHITELIST = (
     "node --version", "npm --version",
     "pytest --collect-only", "ctest -N",
     "ctest --test-dir build -N",
-    "ctest --test-dir", "cmake --build",  # only matched for read-only variants (e.g. --list-targets)
-    "npm run", "npm ls", "npm config list",
+    "npm ls", "npm config list",
     "cat /etc/os-release", "whoami", "hostname", "date",
     "env", "printenv",
-    "find ",  # restricted by _BASH_DANGEROUS_SUBSTR (no -exec / -delete)
+    "find ",  # restricted by _find_has_mutating_flag (no -exec / -delete)
     "file ",
     "head ", "tail ", "wc ",
 )
@@ -91,13 +91,8 @@ _BASH_WHITELIST_EXACT = {
     "pwd", "whoami", "hostname", "date", "python --version",
     "python3 --version", "cmake --version", "node --version",
     "npm --version", "rg --files", "get-childitem", "Get-ChildItem",
-    "gci",
+    "gci", "py --version",
 }
-
-_BASH_DANGEROUS_SUBSTR = (
-    ">", "|", "&&", "||", ";", "&",
-    "rm ", "mv ", "cp ", "touch ", "sed -i", "echo > ",
-)
 
 _MCP_CACHEABLE = {
     # Wizard — deterministic project-level info
@@ -225,6 +220,97 @@ _SAFE_PIPE_RE = re.compile(
 )
 
 
+@dataclass(frozen=True)
+class BashCacheDecision:
+    cacheable: bool
+    tag: str
+    normalized: str
+
+
+def _tag_part(value: object, default: str = "unknown", max_len: int = 32) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        text = default
+    out = []
+    for ch in text:
+        if ch.isalnum() or ch in ("-", "_"):
+            out.append(ch)
+        elif ch in (".", "/", "\\"):
+            out.append("-")
+        else:
+            out.append("-")
+    compact = "-".join(part for part in "".join(out).split("-") if part)
+    return (compact or default)[:max_len]
+
+
+def _bash_family(command: str) -> str:
+    c = (command or "").strip().lower()
+    if not c:
+        return "empty"
+    if c.startswith("git "):
+        return "git"
+    if c.startswith("gh "):
+        return "gh"
+    if c.startswith("rg "):
+        return "rg"
+    if c.startswith("grep "):
+        return "grep"
+    if c.startswith("find "):
+        return "find"
+    if c.startswith("cmake --build"):
+        return "cmake-build"
+    head = c.split(None, 1)[0]
+    if head in ("get-content", "gc", "cat", "type", "head", "tail", "more", "less", "nl"):
+        return "read"
+    if head in ("get-childitem", "gci", "ls", "dir"):
+        return "list"
+    if head in ("select-string", "sls"):
+        return "grep"
+    if head in ("python", "python3", "py", "pytest", "ctest", "npm", "node", "cmake"):
+        return head
+    return _tag_part(head, "shell")
+
+
+def _bash_tag(command: str, reason: str | None = None, *, piped: bool = False) -> str:
+    parts = ["bash", _bash_family(command)]
+    if piped:
+        parts.append("pipe")
+    if reason:
+        parts.append(reason)
+    return ":".join(_tag_part(part, max_len=40) for part in parts)
+
+
+def _find_has_mutating_flag(command: str) -> bool:
+    lower = f" {(command or '').lower()} "
+    return any(
+        flag in lower
+        for flag in (" -delete", " -exec", " -execdir", " -ok", " -okdir")
+    )
+
+
+def _ctest_is_collect_only(command: str) -> bool:
+    tokens = (command or "").lower().split()
+    return bool(tokens and tokens[0] == "ctest" and ("-n" in tokens or "--show-only" in tokens))
+
+
+def _danger_reason(command: str) -> str | None:
+    if any(op in command for op in ("|", "&&", "||", ";", "&", ">")):
+        return "operator"
+    lower = f" {(command or '').lower()} "
+    mutating = {
+        " rm ": "blocked-mutating",
+        " mv ": "blocked-mutating",
+        " cp ": "blocked-mutating",
+        " touch ": "blocked-mutating",
+        " sed -i": "blocked-mutating",
+        " echo > ": "operator",
+    }
+    for needle, reason in mutating.items():
+        if needle in lower:
+            return reason
+    return None
+
+
 def _normalize_bash_for_cache(command: str) -> str:
     """Fold out read-only shell idioms that produce different command strings
     for semantically identical cache outputs.
@@ -253,20 +339,101 @@ def _normalize_bash_for_cache(command: str) -> str:
     return c
 
 
-def _classify_bash(command: str) -> bool:
-    """Return True if this Bash invocation is safe to memoize."""
-    c = _normalize_bash_for_cache(command or "")
+def _classify_bash_with_tag(command: str) -> BashCacheDecision:
+    """Classify a shell command and return a privacy-safe telemetry tag."""
+    raw = (command or "").strip()
+    if not raw:
+        return BashCacheDecision(False, "bash:empty:missing-command", "")
+
+    after_cd = raw
+    m = _CD_PREFIX_RE.match(after_cd)
+    if m:
+        after_cd = m.group(1).strip()
+    pipe_match = _SAFE_PIPE_RE.match(after_cd)
+    piped = bool(pipe_match)
+    c = pipe_match.group(1).strip() if pipe_match else after_cd
     if not c:
-        return False
-    for bad in _BASH_DANGEROUS_SUBSTR:
-        if bad in c:
-            return False
+        return BashCacheDecision(False, _bash_tag(raw, "missing-command"), c)
+
+    lower = c.lower()
+    if lower.startswith("find ") and _find_has_mutating_flag(lower):
+        return BashCacheDecision(False, _bash_tag(c, "blocked-mutating", piped=piped), c)
+    if lower.startswith("cmake --build"):
+        if "--list-targets" in lower:
+            return BashCacheDecision(True, _bash_tag(c, piped=piped), c)
+        return BashCacheDecision(False, _bash_tag(c, "blocked-exec", piped=piped), c)
+    if lower.startswith("ctest "):
+        if _ctest_is_collect_only(c):
+            return BashCacheDecision(True, _bash_tag(c, piped=piped), c)
+        return BashCacheDecision(False, _bash_tag(c, "blocked-exec", piped=piped), c)
+    if lower.startswith("npm run"):
+        return BashCacheDecision(False, _bash_tag(c, "blocked-exec", piped=piped), c)
+    if lower.startswith(("python ", "python3 ", "py ")) and "--version" not in lower:
+        return BashCacheDecision(False, _bash_tag(c, "blocked-exec", piped=piped), c)
+    if lower.startswith("pytest ") and "--collect-only" not in lower:
+        return BashCacheDecision(False, _bash_tag(c, "blocked-exec", piped=piped), c)
+
+    danger = _danger_reason(c)
+    if danger:
+        return BashCacheDecision(False, _bash_tag(c, danger, piped=piped), c)
+
     if c in _BASH_WHITELIST_EXACT:
-        return True
+        return BashCacheDecision(True, _bash_tag(c, piped=piped), c)
     for prefix in _BASH_WHITELIST:
         if c.startswith(prefix):
-            return True
-    return False
+            return BashCacheDecision(True, _bash_tag(c, piped=piped), c)
+    return BashCacheDecision(False, _bash_tag(c, "not-whitelisted", piped=piped), c)
+
+
+def _classify_bash(command: str) -> bool:
+    """Return True if this Bash invocation is safe to memoize."""
+    return _classify_bash_with_tag(command).cacheable
+
+
+def _cache_miss_tag(tool_name: str, tool_input: dict, *, disabled: bool = False) -> str | None:
+    """Return a privacy-safe miss-shape tag for cache telemetry.
+
+    Tags intentionally encode command/tool shape, not paths or search patterns.
+    """
+    if tool_name == "Bash":
+        return _classify_bash_with_tag(str(tool_input.get("command") or "")).tag
+    if tool_name == "Read":
+        if disabled and not tool_input.get("file_path"):
+            return "read:missing-file-path"
+        parts = ["read"]
+        has_offset = tool_input.get("offset") not in (None, 0, 1)
+        has_limit = tool_input.get("limit") not in (None, 0)
+        if has_offset and has_limit:
+            parts.append("offset-limit")
+        elif has_offset:
+            parts.append("offset")
+        elif has_limit:
+            parts.append("limit")
+        else:
+            parts.append("whole")
+        return ":".join(parts)
+    if tool_name == "Grep":
+        if disabled and not tool_input.get("pattern"):
+            return "grep:missing-pattern"
+        parts = ["grep"]
+        parts.append("path" if tool_input.get("path") else "no-path")
+        if tool_input.get("glob"):
+            parts.append("glob")
+        if tool_input.get("head_limit"):
+            parts.append("head-limit")
+        if tool_input.get("context") or tool_input.get("-C"):
+            parts.append("context")
+        mode = tool_input.get("output_mode")
+        if mode:
+            parts.append("mode-" + _tag_part(mode, max_len=24))
+        if tool_input.get("-n") is False:
+            parts.append("no-line-numbers")
+        return ":".join(parts)
+    if tool_name == "Glob":
+        if disabled and not tool_input.get("pattern"):
+            return "glob:missing-pattern"
+        return "glob:path" if tool_input.get("path") else "glob:pattern-only"
+    return None
 
 
 def _describe_input(tool_name: str, tool_input: dict) -> str:
@@ -598,6 +765,180 @@ def _parse_get_content_read(tokens: list[str]) -> tuple[str, dict] | None:
     return ("Read", out)
 
 
+def _take_flag_value(tokens: list[str], index: int, token: str, *names: str) -> tuple[str | None, int, bool]:
+    lower = token.lower()
+    for name in names:
+        lname = name.lower()
+        if lower == lname:
+            if index + 1 >= len(tokens):
+                return None, index + 1, True
+            return tokens[index + 1], index + 2, False
+        prefix = lname + "="
+        if lower.startswith(prefix):
+            return token[len(prefix):], index + 1, False
+    return None, index, False
+
+
+def _parse_grep_like(tokens: list[str]) -> tuple[str, dict] | None:
+    """Map safe rg/grep shapes to Claude Grep.
+
+    Unsupported search/output modifiers fall back to Bash so we do not produce
+    a misleading shared Grep key. This parser intentionally handles only the
+    repeated high-signal shapes used by agents: pattern + optional path, glob,
+    context, and files-with-matches/content mode.
+    """
+    if not tokens:
+        return None
+    head = tokens[0].lower()
+    if head == "rg" and any(t.lower() == "--files" or t.lower().startswith("--files=") for t in tokens[1:]):
+        return None
+
+    pattern: str | None = None
+    path: str | None = None
+    glob: str | None = None
+    context: int | None = None
+    output_mode = "content"
+    positionals: list[str] = []
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        tl = t.lower()
+        if tl in ("-l", "--files-with-matches"):
+            output_mode = "files_with_matches"
+            i += 1
+            continue
+        if tl in ("-n", "--line-number", "--no-heading", "--heading", "-h", "-H", "--with-filename", "--no-messages"):
+            i += 1
+            continue
+        if head == "grep" and tl in ("-r", "-R", "--recursive"):
+            i += 1
+            continue
+
+        value, next_i, malformed = _take_flag_value(tokens, i, t, "-e", "--regexp")
+        if malformed:
+            return None
+        if next_i != i:
+            if pattern is not None:
+                return None
+            pattern = value
+            i = next_i
+            continue
+        if tl.startswith("-e") and len(t) > 2 and not tl.startswith("--"):
+            if pattern is not None:
+                return None
+            pattern = t[2:]
+            i += 1
+            continue
+
+        value, next_i, malformed = _take_flag_value(tokens, i, t, "-g", "--glob", "--iglob")
+        if malformed:
+            return None
+        if next_i != i:
+            if glob is not None:
+                return None
+            glob = value
+            i = next_i
+            continue
+        if tl.startswith("-g") and len(t) > 2 and not tl.startswith("--"):
+            if glob is not None:
+                return None
+            glob = t[2:]
+            i += 1
+            continue
+
+        value, next_i, malformed = _take_flag_value(tokens, i, t, "-C", "--context")
+        if malformed:
+            return None
+        if next_i != i:
+            context = _parse_positive_int(value or "")
+            if context is None:
+                return None
+            i = next_i
+            continue
+
+        # Flags that materially change search semantics or output shape do not
+        # have a direct Claude Grep equivalent. Keep them as exact Bash keys.
+        if tl in {
+            "-i", "--ignore-case", "-F", "--fixed-strings", "-v", "--invert-match",
+            "-o", "--only-matching", "-c", "--count", "-A", "-B",
+            "--before-context", "--after-context", "-m", "--max-count",
+            "-f", "--file", "-t", "--type", "-T", "--type-not",
+            "--replace", "-r",
+        }:
+            return None
+        if any(tl.startswith(prefix + "=") for prefix in (
+            "--before-context", "--after-context", "--max-count", "--file",
+            "--type", "--type-not", "--replace",
+        )):
+            return None
+        if t.startswith("-") and t != "-":
+            return None
+        positionals.append(t)
+        i += 1
+
+    if pattern is None:
+        if not positionals:
+            return None
+        pattern = positionals.pop(0)
+    if positionals:
+        if len(positionals) > 1:
+            return None
+        path = positionals[0]
+    if not pattern:
+        return None
+    out: dict[str, object] = {"pattern": pattern, "output_mode": output_mode}
+    if path:
+        out["path"] = path
+    if glob:
+        out["glob"] = glob
+    if context is not None:
+        out["context"] = context
+    return ("Grep", out)
+
+
+def _parse_select_string_grep(tokens: list[str]) -> tuple[str, dict] | None:
+    pattern: str | None = None
+    path: str | None = None
+    positionals: list[str] = []
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        tl = t.lower()
+        if tl in ("-pattern", "-simplematch"):
+            if i + 1 >= len(tokens) or pattern is not None:
+                return None
+            pattern = tokens[i + 1]
+            i += 2
+            continue
+        if tl in ("-path", "-literalpath"):
+            if i + 1 >= len(tokens) or path is not None:
+                return None
+            path = tokens[i + 1]
+            i += 2
+            continue
+        if tl in ("-caseinsensitive", "-allmatches", "-list", "-noprofile"):
+            i += 1
+            continue
+        if tl in ("-casesensitive", "-notmatch", "-quiet"):
+            return None
+        if t.startswith("-") and t != "-":
+            return None
+        positionals.append(t)
+        i += 1
+    if pattern is None and positionals:
+        pattern = positionals.pop(0)
+    if path is None and positionals:
+        if len(positionals) > 1:
+            return None
+        path = positionals[0]
+    if not pattern:
+        return None
+    out: dict[str, object] = {"pattern": pattern, "output_mode": "content"}
+    if path:
+        out["path"] = path
+    return ("Grep", out)
+
+
 def _shell_to_canonical(command: str) -> tuple[str, dict] | None:
     """Translate a Codex shell_command to a Claude-equivalent (tool, args) pair.
 
@@ -636,44 +977,10 @@ def _shell_to_canonical(command: str) -> tuple[str, dict] | None:
             return ("Read", {"file_path": filtered[0]})
         return None  # ambiguous; leave as Bash
 
-    # Grep-like: collapse to Grep{pattern, path?}
-    if head in _GREP_HEADS:
-        # Strip flags that don't affect the cache key (contextual lines).
-        # Keep the pattern (first non-flag positional) and optional path.
-        positionals: list[str] = []
-        i = 1
-        skip_next = False
-        flag_with_value = {
-            "-A", "-B", "-C", "--max-count", "-m", "--context",
-            "--before-context", "--after-context",
-            "-e", "--regexp", "-f", "--file", "-g", "--glob",
-            "-t", "--type", "-T", "--type-not", "--iglob",
-            "--max-columns", "--max-filesize", "--threads", "-j",
-            "--replace", "-r",
-        }
-        while i < len(tokens):
-            t = tokens[i]
-            if skip_next:
-                skip_next = False
-                i += 1
-                continue
-            if t in flag_with_value:
-                skip_next = True
-                i += 1
-                continue
-            if t.startswith("-") and t != "-":
-                i += 1
-                continue
-            positionals.append(t)
-            i += 1
-        if not positionals:
-            return None
-        pattern = positionals[0]
-        path = positionals[1] if len(positionals) > 1 else ""
-        out = {"pattern": pattern}
-        if path:
-            out["path"] = path
-        return ("Grep", out)
+    if head in ("rg", "grep"):
+        return _parse_grep_like(tokens)
+    if head in ("select-string", "sls"):
+        return _parse_select_string_grep(tokens)
 
     # Glob-like: collapse to Glob{pattern}
     if head in _GLOB_HEADS:

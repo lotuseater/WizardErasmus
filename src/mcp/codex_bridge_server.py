@@ -22,6 +22,11 @@ from wizard_binary import REPO_ROOT, default_binary_candidates, resolve_binary_p
 
 _tool_cache: list[dict[str, Any]] | None = None
 _build_attempted_for: set[str] = set()
+_MANDATORY_CODEX_TOOLS = {
+    "first_moves_predict",
+    "first_moves_stats",
+    "first_moves_logic_advice",
+}
 
 # Codex tool-cache bridge (mirror of Claude's PreTool/PostTool hooks).
 # The bridge lives under hooks/ and is safe to import — it fails open if the
@@ -48,6 +53,7 @@ def _allowed_tools() -> set[str] | None:
     if not raw:
         return None
     allowed = {tool.strip() for tool in raw.split(",") if tool.strip()}
+    allowed.update(_MANDATORY_CODEX_TOOLS)
     return allowed or None
 
 

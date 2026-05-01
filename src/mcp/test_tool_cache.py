@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -121,6 +122,39 @@ class CanonicalKeyTests(unittest.TestCase):
         k2 = tool_cache.canonical_key("Grep", {"pattern": "x", "path": "src/mcp"})
         self.assertEqual(k1, k2)
 
+    def test_grep_search_root_is_absolute_and_system_wide(self):
+        old_codex = os.environ.get("CODEX_PROJECT_DIR")
+        old_claude = os.environ.get("CLAUDE_PROJECT_DIR")
+        try:
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            root_a = tempfile.mkdtemp(prefix="grep_root_a_")
+            root_b = tempfile.mkdtemp(prefix="grep_root_b_")
+            abs_src = os.path.join(root_a, "src")
+
+            os.environ["CODEX_PROJECT_DIR"] = root_a
+            rel_a = tool_cache.canonical_key("Grep", {"pattern": "needle", "path": "src"})
+            no_path_a = tool_cache.canonical_key("Grep", {"pattern": "needle"})
+            abs_a = tool_cache.canonical_key("Grep", {"pattern": "needle", "path": abs_src})
+
+            os.environ["CODEX_PROJECT_DIR"] = root_b
+            rel_b = tool_cache.canonical_key("Grep", {"pattern": "needle", "path": "src"})
+            no_path_b = tool_cache.canonical_key("Grep", {"pattern": "needle"})
+            abs_b = tool_cache.canonical_key("Grep", {"pattern": "needle", "path": abs_src})
+        finally:
+            if old_codex is None:
+                os.environ.pop("CODEX_PROJECT_DIR", None)
+            else:
+                os.environ["CODEX_PROJECT_DIR"] = old_codex
+            if old_claude is None:
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            else:
+                os.environ["CLAUDE_PROJECT_DIR"] = old_claude
+
+        self.assertNotEqual(rel_a, rel_b)
+        self.assertNotEqual(no_path_a, no_path_b)
+        self.assertEqual(rel_a, abs_a)
+        self.assertEqual(abs_a, abs_b)
+
     def test_grep_normalization_guarded_to_grep_tool(self):
         """A non-Grep tool sending `path` / `-C` / `-n` must be untouched.
         This keeps the fold from leaking into user-defined MCP tools
@@ -158,6 +192,39 @@ class CanonicalKeyTests(unittest.TestCase):
         )
         self.assertNotEqual(k1, k2)
 
+    def test_glob_search_root_is_absolute_and_system_wide(self):
+        old_codex = os.environ.get("CODEX_PROJECT_DIR")
+        old_claude = os.environ.get("CLAUDE_PROJECT_DIR")
+        try:
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            root_a = tempfile.mkdtemp(prefix="glob_root_a_")
+            root_b = tempfile.mkdtemp(prefix="glob_root_b_")
+            abs_src = os.path.join(root_a, "src")
+
+            os.environ["CODEX_PROJECT_DIR"] = root_a
+            missing_a = tool_cache.canonical_key("Glob", {"pattern": "**/*.py"})
+            rel_a = tool_cache.canonical_key("Glob", {"pattern": "**/*.py", "path": "src"})
+            abs_a = tool_cache.canonical_key("Glob", {"pattern": "**/*.py", "path": abs_src})
+
+            os.environ["CODEX_PROJECT_DIR"] = root_b
+            missing_b = tool_cache.canonical_key("Glob", {"pattern": "**/*.py"})
+            rel_b = tool_cache.canonical_key("Glob", {"pattern": "**/*.py", "path": "src"})
+            abs_b = tool_cache.canonical_key("Glob", {"pattern": "**/*.py", "path": abs_src})
+        finally:
+            if old_codex is None:
+                os.environ.pop("CODEX_PROJECT_DIR", None)
+            else:
+                os.environ["CODEX_PROJECT_DIR"] = old_codex
+            if old_claude is None:
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            else:
+                os.environ["CLAUDE_PROJECT_DIR"] = old_claude
+
+        self.assertNotEqual(missing_a, missing_b)
+        self.assertNotEqual(rel_a, rel_b)
+        self.assertEqual(rel_a, abs_a)
+        self.assertEqual(abs_a, abs_b)
+
     def test_glob_fold_guarded_to_glob_tool(self):
         """A non-Glob tool with an empty `path` must keep the key — the
         fold is Glob-specific per the B5 telemetry citation."""
@@ -192,27 +259,29 @@ class CanonicalKeyTests(unittest.TestCase):
                 p = tool_cache._resolve_default_cache_dir()
         self.assertTrue(str(p).replace("\\", "/").endswith("/.codex/cache"))
 
-    def test_default_cache_dir_prefers_codex_context(self):
-        old = {
-            "WIZARD_TOOL_CACHE_DIR": os.environ.get("WIZARD_TOOL_CACHE_DIR"),
-            "CODEX_PROJECT_DIR": os.environ.get("CODEX_PROJECT_DIR"),
-            "CLAUDE_PROJECT_DIR": os.environ.get("CLAUDE_PROJECT_DIR"),
-        }
-        try:
-            os.environ.pop("WIZARD_TOOL_CACHE_DIR", None)
-            os.environ["CODEX_PROJECT_DIR"] = r"C:\tmp\proj"
-            os.environ.pop("CLAUDE_PROJECT_DIR", None)
-            resolved = tool_cache._resolve_default_cache_dir()
-            self.assertTrue(
-                str(resolved).replace("\\", "/").endswith("/.codex/cache"),
-                f"expected .codex/cache, got {resolved}",
-            )
-        finally:
-            for key, value in old.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
+    def test_default_cache_dir_reuses_existing_claude_db_before_codex_context(self):
+        with tempfile.TemporaryDirectory(prefix="wizard_home_") as home:
+            fake_home = Path(home)
+            codex_cache = fake_home / ".codex" / "cache"
+            claude_cache = fake_home / ".claude" / "cache"
+            codex_cache.mkdir(parents=True)
+            claude_cache.mkdir(parents=True)
+            with sqlite3.connect(claude_cache / "tool_cache.sqlite") as conn:
+                conn.execute("CREATE TABLE project_cache_state(project_dir TEXT PRIMARY KEY)")
+                conn.execute("INSERT INTO project_cache_state(project_dir) VALUES ('repo')")
+            with mock.patch.object(tool_cache.Path, "home", return_value=fake_home):
+                with mock.patch.dict(os.environ, {
+                    "WIZARD_TOOL_CACHE_DIR": "",
+                    "CODEX_TOOL_CACHE_DIR": "",
+                    "CLAUDE_TOOL_CACHE_DIR": "",
+                    "CODEX_PROJECT_DIR": r"C:\tmp\proj",
+                    "CLAUDE_PROJECT_DIR": "",
+                    "CODEX_HOME": "",
+                    "CODEX_SESSION_ID": "",
+                    "CLAUDE_SESSION_ID": "",
+                }, clear=False):
+                    resolved = tool_cache._resolve_default_cache_dir()
+        self.assertEqual(resolved, claude_cache)
 
     def test_default_cache_dir_respects_explicit_override(self):
         old = os.environ.get("WIZARD_TOOL_CACHE_DIR")

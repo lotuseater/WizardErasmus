@@ -8028,13 +8028,15 @@ def _tool_cache():
 
 @tool("cache_stats",
       "Show cross-project tool_cache statistics (hits, misses, bytes saved, top keys, "
-      "per-tool entry counts, invalidation count, per-agent split). The cache lives "
+      "per-tool entry counts, invalidation count, per-agent split, and recent "
+      "project warm-state). The cache lives "
       "at ~/.codex/cache/tool_cache.sqlite (or legacy ~/.claude/cache/tool_cache.sqlite) "
       "and is populated by Claude's PreToolUse/PostToolUse hooks and Codex's "
       "codex_cache_bridge; both tag their writes so `agent='codex'` / `agent='claude'` "
       "/ `agent='all'` (default) filters cleanly split the stats. Use this when the "
       "user asks 'is the cache working', 'how much are we saving', or to decide "
-      "whether to prune. "
+      "whether to prune. The project_cache field shows which GitHub repos have "
+      "baseline context warmed for cross-agent reuse. "
       "AUTO-INVOKE when: 'cache stats', 'token savings', 'is the cache helping'.",
       {
           "since_days": {"type": "integer",
@@ -8046,9 +8048,10 @@ def _tool_cache():
           "breakdown": {"type": "string",
               "description": "Optional sub-report: 'miss_reasons' returns per-tool "
                              "miss-reason distribution (no_entry / ttl_expired / "
-                             "file_dep_changed / disabled_for_tool / ...) used to "
-                             "decide which lever (TTL, whitelist, dep scope) to "
-                             "pull for hit-rate tuning."},
+                             "file_dep_changed / disabled_for_tool / store outcomes / ...) "
+                             "plus safe tags and repeat fingerprints used to decide "
+                             "which lever (TTL, whitelist, dep scope, store policy) "
+                             "to pull for hit-rate tuning."},
           "group_by": {"type": "string",
               "description": "Optional grouping: 'session' returns per-session "
                              "entry/hit distribution (proves subagent cache "
@@ -8089,7 +8092,8 @@ def tool_cache_stats(args):
 @tool("cache_miss_reasons",
       "Show the top cache miss-reason rows as (tool, reason, count, pct). "
       "This is the direct telemetry view used to tune cache hit-rate levers "
-      "such as canonicalization, TTLs, and disabled-tool coverage.",
+      "such as canonicalization, TTLs, disabled-tool coverage, and store-skip "
+      "policy. Includes privacy-safe tags and repeated key fingerprints.",
       {
           "since_days": {"type": "integer",
               "description": "Stats window in days (default 7)"},
@@ -8105,7 +8109,7 @@ def tool_cache_miss_reasons(args):
     since = int(args.get("since_days", 7))
     limit = max(1, int(args.get("limit", 20)))
     data = tc.miss_reason_stats(since_days=since)
-    total = int(data.get("total_misses_logged", 0) or 0)
+    total = int(data.get("total_events_logged", data.get("total_misses_logged", 0)) or 0)
     rows = []
     for tool_name, reasons in (data.get("per_tool") or {}).items():
         for reason, count in reasons.items():
@@ -8124,6 +8128,9 @@ def tool_cache_miss_reasons(args):
         "total": total,
         "rows": rows,
         "by_reason": data.get("by_reason", {}),
+        "by_tag": data.get("by_tag", {}),
+        "by_reason_tag": data.get("by_reason_tag", {}),
+        "repeat_fingerprints": data.get("repeat_fingerprints", []),
     }
 
 
@@ -8426,7 +8433,8 @@ def tool_cache_hints_refresh(args):
       "hook for Claude; exposed here so Codex (or any MCP client) can opt in to "
       "the same intelligence at the start of its own flow. Layered heuristics: "
       "explicit path mentions > local .first_moves.json overrides > project "
-      "baseline files (CLAUDE.md / AGENTS.md / README.md) > corpus frequency > "
+      "baseline files (CLAUDE.md / AGENTS.md / README.md) > current repo "
+      "structure > corpus frequency > "
       "per-repo .first_moves.db hit-history > intent-driven shell commands > "
       "embedding-NN nearest historical session (if the warm daemon is up). "
       "AUTO-INVOKE when: starting a new task in an unfamiliar repo and you want "
@@ -8437,9 +8445,47 @@ def tool_cache_hints_refresh(args):
           "prompt": {"type": "string",
                      "description": "The user's first message in this session."},
           "use_embedding": {"type": "boolean",
-                            "description": "If true and the warm embedding daemon "
-                                           "is up, also surface NN-suggested moves. "
-                                           "Default: true."},
+                             "default": True,
+                             "description": "If true and the warm embedding daemon "
+                                            "is up, also surface NN-suggested moves. "
+                                            "Default: true."},
+          "use_logic_overlay": {"type": "boolean",
+                                  "default": True,
+                                  "description": "Whether cached logic overlay candidates "
+                                                 "may be considered. Default: true for "
+                                                 "MCP direct use; pass false, or "
+                                                 "logic_mode=off, to disable."},
+          "logic_mode": {"type": "string",
+                          "enum": ["off", "cached", "live_bounded", "live_relaxed", "auto"],
+                          "default": "auto",
+                          "description": "Logic layer: off, cached, live_bounded, "
+                                          "live_relaxed, or auto. Default: auto. "
+                                          "Auto may skip live reasoners when repo "
+                                          "telemetry shows low live-prefetch hit "
+                                          "rate within the recent lookback window; "
+                                          "explicit live modes bypass that gate."},
+          "logic_timeout_ms": {"type": "integer",
+                                "default": 1500,
+                                "description": "Soft timeout for live/auto logic. "
+                                                "Default: 1500; explicit ProbLog/"
+                                                "probability prompts may relax "
+                                                "the internal auto budget."},
+          "topic_shards": {"type": "string",
+                            "enum": ["off", "auto", "prefer"],
+                            "default": "auto",
+                            "description": "Topic shard mode: off, auto, or prefer. "
+                                           "Default: auto."},
+          "logic_overlay_path": {"type": "string",
+                                  "description": "Optional path to a generated "
+                                                 "first_moves_logic_overlay.json."},
+          "logic_overlay_min_score": {"type": "number",
+                                       "default": 0.85,
+                                       "description": "Minimum overlay score to "
+                                                      "accept. Default: 0.85."},
+          "logic_overlay_max_additions": {"type": "integer",
+                                           "default": 1,
+                                           "description": "Maximum overlay reads "
+                                                          "to add. Default: 1."},
       },
       ["project_root", "prompt"])
 def tool_first_moves_predict(args):
@@ -8449,11 +8495,32 @@ def tool_first_moves_predict(args):
     if str(here) not in _sys.path:
         _sys.path.insert(0, str(here))
     import move_predictor as _mp  # type: ignore
+
+    def _bool_arg(name: str, default: bool = False) -> bool:
+        if name not in args or args.get(name) is None:
+            return default
+        value = args.get(name)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() not in ("0", "false", "no", "off", "")
+        return bool(value)
+
     project_root = args.get("project_root") or ""
     prompt = args.get("prompt") or ""
-    use_embedding = args.get("use_embedding")
-    if use_embedding is None:
-        use_embedding = True
+    use_embedding = _bool_arg("use_embedding", True)
+    explicit_logic_mode = bool(str(args.get("logic_mode") or "").strip())
+    use_logic_overlay = _bool_arg("use_logic_overlay", True)
+    logic_mode = str(args.get("logic_mode") or ("auto" if use_logic_overlay else "off")).strip().lower()
+    if logic_mode == "off":
+        use_logic_overlay = False
+    elif explicit_logic_mode and "use_logic_overlay" not in args:
+        use_logic_overlay = True
+    logic_timeout_ms = int(args.get("logic_timeout_ms") or _mp.DEFAULT_LOGIC_TIMEOUT_MS)
+    topic_shards = args.get("topic_shards") or "auto"
+    logic_overlay_path = args.get("logic_overlay_path") or None
+    logic_overlay_min_score = float(args.get("logic_overlay_min_score") or 0.85)
+    logic_overlay_max_additions = int(args.get("logic_overlay_max_additions") or 1)
     query_embedding = None
     if use_embedding:
         try:
@@ -8464,21 +8531,116 @@ def tool_first_moves_predict(args):
                 query_embedding = _np.frombuffer(raw, dtype=_np.float32)
         except Exception:
             query_embedding = None
-    bundle = _mp.predict(project_root, prompt, query_embedding=query_embedding)
+    bundle = _mp.predict(
+        project_root,
+        prompt,
+        query_embedding=query_embedding,
+        logic_overlay_path=_P(logic_overlay_path) if logic_overlay_path else None,
+        use_logic_overlay=use_logic_overlay,
+        logic_mode=logic_mode,
+        logic_timeout_ms=logic_timeout_ms,
+        topic_shards=topic_shards,
+        logic_overlay_min_score=logic_overlay_min_score,
+        logic_overlay_max_additions=logic_overlay_max_additions,
+    )
     return _mp.to_dict(bundle)
+
+
+@tool("first_moves_logic_advice",
+      "Experimental logic advisor for first_moves. Uses the cached "
+      "Prolog/ProbLog JSON overlay and can optionally run bounded live "
+      "SWI-Prolog/ProbLog reasoning when requested. Fails open on missing "
+      "facts, stale facts, unavailable reasoners, or timeout.",
+      {
+          "project_root": {"type": "string",
+                           "description": "Absolute path to the project root."},
+          "prompt": {"type": "string",
+                     "description": "Current user prompt."},
+          "existing_read_paths": {"type": "array",
+                                  "description": "Read paths already selected "
+                                                 "by first_moves_predict."},
+          "logic_overlay_path": {"type": "string",
+                                  "description": "Optional path to a generated "
+                                                 "first_moves_logic_overlay.json."},
+          "logic_mode": {"type": "string",
+                         "description": "off, cached, live_bounded, live_relaxed, "
+                                        "or auto. Default: cached. Auto may skip "
+                                        "live reasoners when repo telemetry shows "
+                                        "low live-prefetch hit rate within the "
+                                        "recent lookback window; explicit live "
+                                        "modes bypass that gate."},
+          "max_additions": {"type": "integer",
+                             "description": "Maximum candidates to return. Default: 1."},
+          "min_score": {"type": "number",
+                        "description": "Minimum cached overlay score. Default: 0.85."},
+          "timeout_ms": {"type": "integer",
+                         "description": "Soft budget for advisor loop. Default: 1500."},
+      },
+      ["project_root", "prompt"])
+def tool_first_moves_logic_advice(args):
+    import sys as _sys
+    from pathlib import Path as _P
+    here = _P(__file__).resolve().parent
+    if str(here) not in _sys.path:
+        _sys.path.insert(0, str(here))
+    import move_predictor as _mp  # type: ignore
+    overlay_path = args.get("logic_overlay_path") or None
+    project_root = args.get("project_root") or ""
+    advice = _mp.logic_advice(
+        project_root,
+        args.get("prompt") or "",
+        existing_read_paths=args.get("existing_read_paths") or [],
+        logic_overlay_path=_P(overlay_path) if overlay_path else None,
+        logic_mode=args.get("logic_mode") or "cached",
+        max_additions=int(args.get("max_additions") or 1),
+        min_score=float(args.get("min_score") or 0.85),
+        timeout_ms=int(args.get("timeout_ms") or _mp.DEFAULT_LOGIC_TIMEOUT_MS),
+    )
+    try:
+        import first_moves_db as _fdb  # type: ignore
+        _fdb.record_logic_advice(
+            project_root,
+            mode=str(advice.get("mode") or ""),
+            status=str(advice.get("status") or ""),
+            elapsed_ms=advice.get("elapsed_ms"),
+            candidates=len(advice.get("candidates") or []),
+            accepted=len(advice.get("candidates") or []),
+            sources=advice.get("sources") or [],
+            timeout=_mp._logic_advice_has_timeout(advice),
+        )
+    except Exception:
+        pass
+    return advice
 
 
 @tool("first_moves_stats",
       "Report stats from the per-repo `.first_moves.db` (total fires, unique "
-      "paths, paths_with_hits, hit_rate, last_fired) so you can see whether the "
-      "predictor is paying off in this project. Returns {} when no DB exists "
-      "yet (the hook hasn't fired here). AUTO-INVOKE when the user asks: "
+      "paths, paths_with_hits, hit_rate, local_hit_rate, last_fired) plus "
+      "corpus generation age, manifest refresh-gate age, corpus_refresh_due, "
+      "and current repo fingerprint freshness so you can see whether the "
+      "predictor is paying off in this project. Also reports the last "
+      "background corpus refresh status and extraction cache hits/misses when "
+      "available, plus extraction cache hit rate, shard counts, and optional "
+      "first_moves logic-overlay freshness and whether the overlay contains "
+      "the current project. Also reports cached/live logic-advice call counts, "
+      "timeouts, accepted candidates, acceptance rates, and average latency. "
+      "For live tuning, reports logic_prefetch_observed, logic_prefetch_hits, "
+      "logic_prefetch_hit_rate, logic_prefetch_by_source, and the live-only "
+      "prefetch hit counters so cached_overlay, live_swi, and live_problog can "
+      "be compared from real hook usage. "
+      "Returns freshness fields "
+      "even before the hook creates a DB. AUTO-INVOKE when the user asks: "
       "'is the predictor helping?', 'first_moves stats', 'how many prefetch "
       "hits in this repo'.",
       {
           "project_root": {"type": "string",
                            "description": "Absolute path; defaults to "
                                           "$CLAUDE_PROJECT_DIR / cwd."},
+          "logic_overlay_path": {"type": "string",
+                                 "description": "Optional overlay JSON path "
+                                                "whose freshness/project coverage "
+                                                "should be reported instead of "
+                                                "the default overlay path."},
       },
       [])
 def tool_first_moves_stats(args):
@@ -8494,7 +8656,11 @@ def tool_first_moves_stats(args):
         or _os.environ.get("CODEX_PROJECT_DIR")
         or _os.getcwd()
     )
-    return {"project_root": root, **_fdb.stats(root)}
+    overlay_path = args.get("logic_overlay_path") or None
+    return {
+        "project_root": root,
+        **_fdb.stats(root, logic_overlay_path=_P(overlay_path) if overlay_path else None),
+    }
 
 
 @tool("pr_draft_summary",

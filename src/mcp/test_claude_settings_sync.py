@@ -120,7 +120,7 @@ def test_sync_settings_updates_existing_grep_prefetch_hook(tmp_path, monkeypatch
     grep_hook = payload["hooks"]["PostToolUse"][0]["hooks"][0]
 
     assert _command_targets(grep_hook, "src\\mcp\\grep_prefetch_hook.py")
-    assert grep_hook["timeout"] == 4
+    assert grep_hook["timeout"] == 8
     if os.name == "nt":
         assert grep_hook["shell"] == "powershell"
 
@@ -171,6 +171,6 @@ def test_sync_settings_dedupes_same_matcher_hooks(tmp_path, monkeypatch):
         if isinstance(hook, dict) and _command_targets(hook, "src\\mcp\\hooks\\bash_bloat_guard_hook.py")
     ]
     assert len(bloat_hooks) == 1
-    assert bloat_hooks[0]["timeout"] == 2
+    assert bloat_hooks[0]["timeout"] == 8
     if os.name == "nt":
         assert bloat_hooks[0]["shell"] == "powershell"

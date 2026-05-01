@@ -12,6 +12,7 @@ This runs outside the model:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -26,6 +27,15 @@ from wizard_binary import (
     resolve_config_path as resolve_wizard_config_path,
 )
 
+try:
+    import move_predictor  # type: ignore
+except Exception:
+    move_predictor = None  # type: ignore
+try:
+    import tool_cache  # type: ignore
+except Exception:
+    tool_cache = None  # type: ignore
+
 # Cap warm_files at 20 paths per session start. The hints file emits up to 60
 # candidate paths; 20 covers the top-of-funnel reads (per data analysis in
 # data/codex_cache_hints.json most sessions touch <15 distinct files) without
@@ -35,6 +45,7 @@ _WARM_CAP = 20
 # Filename of the hints file relative to data/. Tests can monkeypatch
 # `_cache_hints_path()` instead of this constant.
 _HINTS_FILENAME = "codex_cache_hints.json"
+_FIRST_MOVES_MAX_READS = 10
 
 
 def _cache_hints_path() -> Path:
@@ -113,7 +124,35 @@ def _warm_cache_for_session(binary: Path, cwd: str, session_state: dict[str, Any
         }
     except Exception as exc:
         # Don't flip codex_cache_warmed — next preflight may succeed.
+        if "Unknown tool" in str(exc):
+            return {"status": "skipped", "reason": "cache_warm_tool_unavailable"}
         return {"status": "error", "error": str(exc)}
+
+
+def _warm_project_context(cwd: str, prompt: str) -> dict[str, Any] | None:
+    """Warm shared project context Reads for GitHub projects.
+
+    This populates the same user-level tool_cache used by Claude hooks, so the
+    first Codex preflight after a repo is seen leaves baseline files hot for
+    later Codex, Claude, and collaborator sessions.
+    """
+    if tool_cache is None:
+        return None
+    try:
+        result = tool_cache.warm_project_context(
+            cwd,
+            prompt=prompt,
+            source_agent="codex",
+        )
+        return result if isinstance(result, dict) else None
+    except Exception:
+        return None
+
+
+def _project_warm_state_key(cwd: str) -> str:
+    norm = os.path.normcase(os.path.normpath(cwd or ""))
+    digest = hashlib.sha1(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"codex_project_cache_warmed:{digest}"
 
 
 def resolve_binary_path() -> Path:
@@ -234,10 +273,51 @@ def _compact_notes(lessons: Any, notes: Any) -> list[str]:
     return compact[:3]
 
 
+def _first_moves_context(prompt: str, cwd: str) -> dict[str, Any] | None:
+    if move_predictor is None or not cwd:
+        return None
+    if os.environ.get("WIZARD_CODEX_DISABLE_FIRST_MOVES") == "1":
+        return None
+    try:
+        should_predict = (
+            move_predictor.is_whole_repo_explore_prompt(prompt)
+            or getattr(move_predictor, "is_repo_readonly_prompt")(prompt, cwd)
+        )
+        if not should_predict:
+            return None
+        bundle = move_predictor.predict(cwd, prompt)
+    except Exception:
+        return None
+    moves = []
+    for move in getattr(bundle, "moves", [])[: _FIRST_MOVES_MAX_READS]:
+        if move.kind != "read":
+            continue
+        path = (move.payload or {}).get("file_path")
+        if not path:
+            continue
+        moves.append({
+            "kind": move.kind,
+            "path": path,
+            "confidence": move.confidence,
+            "reason": move.reason,
+        })
+    if not moves:
+        return None
+    return {
+        "intent": getattr(bundle, "intent", "unknown"),
+        "confidence": getattr(bundle, "confidence", 0.0),
+        "moves": moves[:_FIRST_MOVES_MAX_READS],
+        "notes": list(getattr(bundle, "notes", []) or []),
+    }
+
+
 def should_emit_preflight_block(pulse: dict[str, Any],
                                 prepare_context: dict[str, Any] | None,
                                 lessons: Any,
-                                notes: Any) -> bool:
+                                notes: Any,
+                                first_moves: dict[str, Any] | None = None) -> bool:
+    if first_moves and first_moves.get("moves"):
+        return True
     if pulse.get("needs_prepare_context"):
         return True
     if pulse.get("signals"):
@@ -259,7 +339,8 @@ def format_preflight_block(prompt: str,
                            pulse: dict[str, Any],
                            prepare_context: dict[str, Any] | None,
                            lessons: Any,
-                           notes: Any) -> str:
+                           notes: Any,
+                           first_moves: dict[str, Any] | None = None) -> str:
     lines = ["<codex-preflight>"]
     lines.append(f"Pulse: {pulse.get('summary', 'no summary')}")
     lines.append(
@@ -291,6 +372,22 @@ def format_preflight_block(prompt: str,
         for item in notes_block:
             lines.append(f"- {item}")
 
+    if first_moves and first_moves.get("moves"):
+        lines.append("First Moves:")
+        lines.append(
+            "Use these ranked reads for repo study or read-only checks before broad scans:"
+        )
+        for move in first_moves.get("moves", [])[:_FIRST_MOVES_MAX_READS]:
+            conf = move.get("confidence", 0.0)
+            try:
+                conf_text = f"{float(conf):.2f}"
+            except Exception:
+                conf_text = "?"
+            lines.append(
+                f"- read {move.get('path')} "
+                f"(conf {conf_text}; {move.get('reason', '')})"
+            )
+
     actions = pulse.get("actions", [])[:2]
     if actions:
         lines.append(f"Suggested next tool chain: {' -> '.join(actions)}")
@@ -320,12 +417,20 @@ def codex_preflight(prompt: str,
     # within the same session don't re-stat the top-20 file list on every
     # turn. Runs BEFORE the cache check so the warming state is recorded
     # even when we return a cached preflight result.
+    project_warm = None
+    project_warm_key = _project_warm_state_key(cwd)
+    if not session_state.get(project_warm_key):
+        project_warm = _warm_project_context(cwd, prompt)
+        if project_warm and project_warm.get("status") in {"ok", "skipped"}:
+            session_state[project_warm_key] = True
     warm_result = _warm_cache_for_session(binary, cwd, session_state)
 
     cache = session_state.get("codex_preflight_cache")
     if isinstance(cache, dict) and cache.get("key") == key and isinstance(cache.get("result"), dict):
         cached = dict(cache["result"])
         cached["cache_hit"] = True
+        if project_warm and project_warm.get("status") == "ok":
+            cached["project_cache_warm"] = project_warm
         if warm_result:
             cached["warm"] = warm_result
         _save_session_state(hook_utils, session_state, cwd, session_id)
@@ -342,6 +447,7 @@ def codex_preflight(prompt: str,
     prepare_context = None
     lessons: Any = []
     notes: Any = []
+    first_moves = _first_moves_context(prompt, cwd)
 
     if pulse.get("needs_prepare_context"):
         prepare_context = _run_governed_tool(binary, "prepare_context", {
@@ -364,8 +470,10 @@ def codex_preflight(prompt: str,
             except Exception:
                 notes = []
 
-    should_inject = should_emit_preflight_block(pulse, prepare_context, lessons, notes)
-    block = format_preflight_block(prompt, pulse, prepare_context, lessons, notes) if should_inject else ""
+    should_inject = should_emit_preflight_block(pulse, prepare_context, lessons, notes, first_moves)
+    block = format_preflight_block(
+        prompt, pulse, prepare_context, lessons, notes, first_moves,
+    ) if should_inject else ""
     result = {
         "status": "ok",
         "cache_hit": False,
@@ -374,11 +482,14 @@ def codex_preflight(prompt: str,
         "prepare_context": prepare_context,
         "lessons": lessons,
         "project_notes": notes,
+        "first_moves": first_moves,
         "should_inject_preflight": should_inject,
         "preflight_block": block,
     }
     if warm_result:
         result["warm"] = warm_result
+    if project_warm and project_warm.get("status") == "ok":
+        result["project_cache_warm"] = project_warm
 
     session_state["codex_preflight_cache"] = {"key": key, "result": result}
     _save_session_state(hook_utils, session_state, cwd, session_id)

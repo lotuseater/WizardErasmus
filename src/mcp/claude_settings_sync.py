@@ -75,41 +75,41 @@ def _hook_specs() -> list[tuple[str, str, str, int, str | None]]:
     grep_prefetch_command, grep_prefetch_shell = _python_hook_command(SRC_MCP / "grep_prefetch_hook.py")
     precompact_command, precompact_shell = _python_hook_command(SRC_MCP / "claude_precompact_hook.py")
     return [
-        ("UserPromptSubmit", "", route_hint_command, 5, route_hint_shell),
-        ("UserPromptSubmit", "", skill_hint_command, 5, skill_hint_shell),
-        ("UserPromptSubmit", "", slicing_hint_command, 5, slicing_hint_shell),
-        ("UserPromptSubmit", "", cognitive_command, 8, cognitive_shell),
-        ("SessionStart", "", session_start_command, 8, session_start_shell),
+        ("UserPromptSubmit", "", route_hint_command, 10, route_hint_shell),
+        ("UserPromptSubmit", "", skill_hint_command, 10, skill_hint_shell),
+        ("UserPromptSubmit", "", slicing_hint_command, 10, slicing_hint_shell),
+        ("UserPromptSubmit", "", cognitive_command, 12, cognitive_shell),
+        ("SessionStart", "", session_start_command, 30, session_start_shell),
         (
             "PreToolUse",
             "Bash",
             bash_bloat_command,
-            2,
+            8,
             bash_bloat_shell,
         ),
         (
             "PreToolUse",
             "Read|Grep|Glob|Bash|mcp__wizard__project_detect|mcp__plugin_serena_serena__find_symbol|mcp__plugin_serena_serena__get_symbols_overview",
             pretool_cache_command,
-            2,
+            8,
             pretool_cache_shell,
         ),
         (
             "PostToolUse",
             "Read|Grep|Glob|Bash|mcp__wizard__project_detect|mcp__plugin_serena_serena__find_symbol|mcp__plugin_serena_serena__get_symbols_overview",
             posttool_cache_command,
-            2,
+            8,
             posttool_cache_shell,
         ),
         (
             "PostToolUse",
             "Edit|Write|MultiEdit|NotebookEdit|Bash",
             edit_invalidate_command,
-            2,
+            10,
             edit_invalidate_shell,
         ),
-        ("PostToolUse", "Bash", bash_chain_command, 5, bash_chain_shell),
-        ("PostToolUse", "Grep", grep_prefetch_command, 4, grep_prefetch_shell),
+        ("PostToolUse", "Bash", bash_chain_command, 10, bash_chain_shell),
+        ("PostToolUse", "Grep", grep_prefetch_command, 8, grep_prefetch_shell),
         ("PreCompact", "", precompact_command, 15, precompact_shell),
     ]
 

@@ -1,28 +1,28 @@
 {
-  "generated_at": 1777379248,
-  "session_count": 1114,
-  "project_count": 46,
+  "generated_at": 1777572659,
+  "session_count": 1175,
+  "project_count": 49,
   "per_project_session_count": {
-    "c:\\users\\oleh": 18,
-    "c:\\users\\oleh\\documents\\github\\powershell": 6,
+    "c:\\users\\oleh": 19,
+    "c:\\users\\oleh\\documents\\github\\powershell": 8,
     "c:\\users\\oleh\\appdata\\local\\temp": 1,
     "c:\\users\\oleh\\appdata\\local\\temp\\fm_ab_a_baseline_5ext38pz\\project": 5,
     "c:\\users\\oleh\\appdata\\local\\temp\\fmrepro_7z8ges6q\\project": 7,
     "c:\\users\\oleh\\documents\\github\\antropic\\anthropic-cli": 8,
-    "c:\\users\\oleh\\documents\\github\\applehedgehog": 74,
+    "c:\\users\\oleh\\documents\\github\\applehedgehog": 67,
     "c:\\users\\oleh\\documents\\github\\browser_ai_hand": 11,
     "c:\\users\\oleh\\documents\\github\\cogitoergosum": 8,
     "c:\\users\\oleh\\documents\\github\\cogitoergosum\\cognos\\build": 2,
     "c:\\users\\oleh\\documents\\github\\distancemeasure": 5,
-    "c:\\users\\oleh\\documents\\github\\donutgame": 64,
-    "c:\\users\\oleh\\documents\\github\\logs": 4,
+    "c:\\users\\oleh\\documents\\github\\donutgame": 65,
+    "c:\\users\\oleh\\documents\\github\\logs": 9,
     "c:\\users\\oleh\\documents\\github\\lr11xx_devkit_ranging_demo": 26,
     "c:\\users\\oleh\\documents\\github\\lr11xx_devkit_ranging_demo\\lr11xx\\apps\\ranging_demo\\ranging_hopping_frequency": 1,
-    "c:\\users\\oleh\\documents\\github\\magichat": 42,
-    "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_topdown": 78,
+    "c:\\users\\oleh\\documents\\github\\magichat": 43,
+    "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_topdown": 81,
     "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_test_data": 1,
     "c:\\users\\oleh\\documents\\github\\slavatask": 185,
-    "c:\\users\\oleh\\documents\\github\\wizard_erasmus": 408,
+    "c:\\users\\oleh\\documents\\github\\wizard_erasmus": 427,
     "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\mcp": 7,
     "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\team_app": 3,
     "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\extensions\\vscode-wizard-erasmus": 3,
@@ -35,14 +35,17 @@
     "c:\\users\\oleh\\documents\\github\\desktop-automation-bridge": 1,
     "c:\\users\\oleh\\documents\\github\\wa-bulk": 2,
     "c:\\users\\oleh\\documents\\github\\carsearch": 1,
-    "c:\\users\\oleh\\documents\\github\\autoearn": 38,
+    "c:\\users\\oleh\\documents\\github\\autoearn": 39,
     "c:\\users\\oleh\\documents\\github\\mempalace": 1,
     "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\build": 4,
     "c:\\users\\oleh\\.codex\\memories": 21,
     "c:\\users\\oleh\\documents\\github\\magichat\\host": 2,
     "c:\\users\\oleh\\documents\\github\\slavatask`": 27,
     "c:\\users\\oleh\\documents\\github\\openmythos": 10,
-    "c:\\users\\oleh\\appdata\\local\\temp\\wizard_team_app_tests\\fixtures\\projects\\_real_codex_simple_task": 2,
+    "c:\\users\\oleh\\appdata\\local\\temp\\wizard_team_app_tests\\fixtures\\projects\\_real_codex_simple_task": 31,
+    "c:\\users\\oleh\\appdata\\local\\temp\\wizard-loop-live-fix-235302": 1,
+    "c:\\users\\oleh\\appdata\\local\\temp\\wizard-loop-live-submitfix-000531": 1,
+    "c:\\users\\oleh\\documents\\github\\open_ai\\codex": 4,
     "c:\\users\\oleh\\documents\\github\\followadd": 1,
     "c:\\users\\oleh\\documents\\github\\missionplanner": 3,
     "c:\\users\\oleh\\downloads\\series": 1,
@@ -55,204 +58,204 @@
       {
         "path": "c:\\users\\oleh\\.claude\\settings.json",
         "count": 4,
-        "frequency": 0.2222222222222222
+        "frequency": 0.21052631578947367
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\team_app\\test_team_app.py",
         "count": 3,
-        "frequency": 0.16666666666666666
+        "frequency": 0.15789473684210525
+      },
+      {
+        "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\codex_loop_resume_problem.txt",
+        "count": 3,
+        "frequency": 0.15789473684210525
       },
       {
         "path": "logs_db\\cli.py",
         "count": 2,
-        "frequency": 0.1111111111111111
+        "frequency": 0.10526315789473684
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\launcher-integration-repair\\skill.md",
+        "count": 2,
+        "frequency": 0.10526315789473684
       },
       {
         "path": "c:\\users\\oleh\\.dotnet\\tools\\codex.cmd",
         "count": 2,
-        "frequency": 0.1111111111111111
+        "frequency": 0.10526315789473684
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\resume-interrupted-work\\skill.md",
+        "count": 2,
+        "frequency": 0.10526315789473684
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\team_app\\team_app_ui_scenarios.py",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "\\c\\users\\oleh\\documents\\github\\powershell\\tools\\wizard\\install-wizardpwsh.ps1",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "c:\\users\\oleh\\.claude\\settings.local.json",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\readme.md",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "c:\\users\\oleh\\.codex\\settings.json",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "c:\\users\\oleh\\.claude\\projects\\c--users-oleh\\memory\\memory.md",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "c:\\users\\oleh\\.claude\\plans\\nested-puzzling-sparrow.md",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\audit.log",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\conversation_cognitive_enhancement.md",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\.mcp.json",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "readme.md",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "logs_db\\readme.md",
         "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       },
       {
         "path": "logs_db\\query.py",
         "count": 1,
-        "frequency": 0.05555555555555555
-      },
-      {
-        "path": "conversation_cognitive_enhancement.md",
-        "count": 1,
-        "frequency": 0.05555555555555555
-      },
-      {
-        "path": "docs\\cognos_implementation_roadmap.md",
-        "count": 1,
-        "frequency": 0.05555555555555555
-      },
-      {
-        "path": "src\\training\\memory_consolidator.cpp",
-        "count": 1,
-        "frequency": 0.05555555555555555
+        "frequency": 0.05263157894736842
       }
     ],
     "c:\\users\\oleh\\documents\\github\\powershell": [
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\ai_wrappers\\idle_watch_loop.py",
         "count": 4,
-        "frequency": 0.6666666666666666
+        "frequency": 0.5
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\ai_wrappers\\_dab_bridge.py",
         "count": 2,
-        "frequency": 0.3333333333333333
+        "frequency": 0.25
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\powershell\\src\\microsoft.powershell.consolehost\\host\\msh\\wizardcontrolserver.cs",
         "count": 2,
-        "frequency": 0.3333333333333333
+        "frequency": 0.25
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\mcp\\wizard_mcp_server.py",
         "count": 2,
-        "frequency": 0.3333333333333333
+        "frequency": 0.25
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\launcher-integration-repair\\skill.md",
+        "count": 2,
+        "frequency": 0.25
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\verified-delivery\\skill.md",
+        "count": 2,
+        "frequency": 0.25
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\team_app",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\team_app\\readme.md",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\team_app\\team_app_ui_test_support.py",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\scripts\\session_handoff.py",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\ai_wrappers\\self_loop_attach.py",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "\\c\\users\\oleh\\.claude\\plugins\\cache\\claude-plugins-official\\ralph-loop",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\powershell\\src\\microsoft.powershell.consolehost\\host\\msh\\wizardcontrolserver.hookhost.cs",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\powershell\\src\\modules\\shared\\microsoft.powershell.wizard\\read-wizardsignal.ps1",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\powershell\\src\\modules\\shared\\microsoft.powershell.wizard\\invoke-bounded.ps1",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "\\c\\users\\oleh\\documents\\github\\powershell\\src\\microsoft.powershell.consolehost\\host\\msh\\consolehost.cs",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "\\c\\users\\oleh\\documents\\github\\powershell\\src\\microsoft.powershell.consolehost\\host\\msh\\wizardcontrolserver.cs",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "\\c\\users\\oleh\\documents\\github\\powershell\\src\\microsoft.powershell.consolehost\\microsoft.powershell.consolehost.csproj",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\ai_wrappers\\shortcuts\\claude_session.ps1",
         "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\ai_wrappers\\shortcuts\\_self_loop_runner.ps1",
         "count": 1,
-        "frequency": 0.16666666666666666
-      },
-      {
-        "path": "c:\\users\\oleh\\documents\\github\\powershell\\tools\\wizard\\templates\\.claude\\skills\\wizard-loop-broadcast\\skill.md",
-        "count": 1,
-        "frequency": 0.16666666666666666
-      },
-      {
-        "path": "c:\\users\\oleh\\documents\\github\\powershell\\tools\\wizard\\templates\\.claude\\skills\\sync-wizard-optimizations\\skill.md",
-        "count": 1,
-        "frequency": 0.16666666666666666
+        "frequency": 0.125
       }
     ],
     "c:\\users\\oleh\\appdata\\local\\temp": [
@@ -557,102 +560,102 @@
       {
         "path": "src\\main.cpp",
         "count": 68,
-        "frequency": 0.918918918918919
+        "frequency": 1.0149253731343284
       },
       {
         "path": "src\\message_store.cpp",
         "count": 22,
-        "frequency": 0.2972972972972973
-      },
-      {
-        "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\src\\main.cpp",
-        "count": 13,
-        "frequency": 0.17567567567567569
+        "frequency": 0.3283582089552239
       },
       {
         "path": "bridge\\index.mjs",
         "count": 12,
-        "frequency": 0.16216216216216217
+        "frequency": 0.1791044776119403
       },
       {
         "path": "tests\\native_tests.cpp",
         "count": 11,
-        "frequency": 0.14864864864864866
+        "frequency": 0.16417910447761194
       },
       {
-        "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\include\\message_store.h",
-        "count": 6,
-        "frequency": 0.08108108108108109
+        "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\src\\main.cpp",
+        "count": 9,
+        "frequency": 0.13432835820895522
       },
       {
         "path": "src\\ui_helpers.cpp",
         "count": 6,
-        "frequency": 0.08108108108108109
+        "frequency": 0.08955223880597014
       },
       {
-        "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\include\\bridge.h",
+        "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\include\\message_store.h",
         "count": 5,
-        "frequency": 0.06756756756756757
+        "frequency": 0.07462686567164178
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\src\\message_store.cpp",
         "count": 5,
-        "frequency": 0.06756756756756757
+        "frequency": 0.07462686567164178
+      },
+      {
+        "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\include\\bridge.h",
+        "count": 4,
+        "frequency": 0.05970149253731343
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\src\\memory_service.cpp",
         "count": 4,
-        "frequency": 0.05405405405405406
+        "frequency": 0.05970149253731343
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\src\\ai_common.cpp",
         "count": 4,
-        "frequency": 0.05405405405405406
+        "frequency": 0.05970149253731343
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\src\\ui_helpers.cpp",
         "count": 4,
-        "frequency": 0.05405405405405406
-      },
-      {
-        "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\src\\claude_cli.cpp",
-        "count": 3,
-        "frequency": 0.04054054054054054
-      },
-      {
-        "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\index\\knowledge_base.cpp",
-        "count": 3,
-        "frequency": 0.04054054054054054
+        "frequency": 0.05970149253731343
       },
       {
         "path": "readme.md",
         "count": 3,
-        "frequency": 0.04054054054054054
+        "frequency": 0.04477611940298507
       },
       {
         "path": "cmakelists.txt",
         "count": 3,
-        "frequency": 0.04054054054054054
+        "frequency": 0.04477611940298507
       },
       {
         "path": "team_plan.md",
         "count": 3,
-        "frequency": 0.04054054054054054
+        "frequency": 0.04477611940298507
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\src\\win32_util.cpp",
         "count": 2,
-        "frequency": 0.02702702702702703
+        "frequency": 0.029850746268656716
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\src\\win32_util.h",
         "count": 2,
-        "frequency": 0.02702702702702703
+        "frequency": 0.029850746268656716
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\include\\win32_util.h",
         "count": 2,
-        "frequency": 0.02702702702702703
+        "frequency": 0.029850746268656716
+      },
+      {
+        "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\src\\analysis_context.cpp",
+        "count": 2,
+        "frequency": 0.029850746268656716
+      },
+      {
+        "path": "c:\\users\\oleh\\documents\\github\\applehedgehog\\src\\codex_cli.cpp",
+        "count": 2,
+        "frequency": 0.029850746268656716
       }
     ],
     "c:\\users\\oleh\\documents\\github\\browser_ai_hand": [
@@ -890,154 +893,189 @@
       {
         "path": "donut-defense\\game.js",
         "count": 4,
-        "frequency": 0.0625
+        "frequency": 0.06153846153846154
+      },
+      {
+        "path": "package.json",
+        "count": 4,
+        "frequency": 0.06153846153846154
+      },
+      {
+        "path": "readme.md",
+        "count": 4,
+        "frequency": 0.06153846153846154
       },
       {
         "path": "final_team_plan.md",
         "count": 4,
-        "frequency": 0.0625
+        "frequency": 0.06153846153846154
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\donutgame\\donut-drop\\index.html",
         "count": 2,
-        "frequency": 0.03125
+        "frequency": 0.03076923076923077
       },
       {
         "path": "donut-defense\\style.css",
         "count": 2,
-        "frequency": 0.03125
+        "frequency": 0.03076923076923077
       },
       {
         "path": "index.html",
         "count": 2,
-        "frequency": 0.03125
-      },
-      {
-        "path": "package.json",
-        "count": 2,
-        "frequency": 0.03125
-      },
-      {
-        "path": "readme.md",
-        "count": 2,
-        "frequency": 0.03125
+        "frequency": 0.03076923076923077
       },
       {
         "path": "docs\\demo-runtime-seams.md",
         "count": 2,
-        "frequency": 0.03125
+        "frequency": 0.03076923076923077
       },
       {
         "path": "docs\\pixel-art-refresh-plan.md",
         "count": 2,
-        "frequency": 0.03125
+        "frequency": 0.03076923076923077
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\donutgame\\index.html",
         "count": 1,
-        "frequency": 0.015625
+        "frequency": 0.015384615384615385
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\donutgame\\game.js",
         "count": 1,
-        "frequency": 0.015625
+        "frequency": 0.015384615384615385
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\donutgame\\style.css",
         "count": 1,
-        "frequency": 0.015625
+        "frequency": 0.015384615384615385
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\donutgame\\donut-drop\\game.js",
         "count": 1,
-        "frequency": 0.015625
+        "frequency": 0.015384615384615385
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\donutgame\\donut-drop\\style.css",
         "count": 1,
-        "frequency": 0.015625
+        "frequency": 0.015384615384615385
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\donutgame\\manifest.json",
         "count": 1,
-        "frequency": 0.015625
+        "frequency": 0.015384615384615385
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\donutgame\\sw.js",
         "count": 1,
-        "frequency": 0.015625
+        "frequency": 0.015384615384615385
       },
       {
         "path": "\\c\\users\\oleh\\documents\\github\\donutgame\\index.html",
         "count": 1,
-        "frequency": 0.015625
+        "frequency": 0.015384615384615385
       },
       {
         "path": "\\c\\users\\oleh\\documents\\github\\donutgame\\style.css",
         "count": 1,
-        "frequency": 0.015625
+        "frequency": 0.015384615384615385
       },
       {
         "path": "\\c\\users\\oleh\\documents\\github\\donutgame\\game.js",
         "count": 1,
-        "frequency": 0.015625
+        "frequency": 0.015384615384615385
       },
       {
         "path": "\\c\\users\\oleh\\documents\\github\\donutgame\\manifest.json",
         "count": 1,
-        "frequency": 0.015625
+        "frequency": 0.015384615384615385
       }
     ],
     "c:\\users\\oleh\\documents\\github\\logs": [
       {
+        "path": "c:\\users\\oleh\\documents\\github\\logs\\src\\main.cpp",
+        "count": 9,
+        "frequency": 1.0
+      },
+      {
         "path": "tests\\test_scanner.py",
         "count": 3,
-        "frequency": 0.75
+        "frequency": 0.3333333333333333
       },
       {
         "path": "logs_db\\scanner.py",
         "count": 3,
-        "frequency": 0.75
+        "frequency": 0.3333333333333333
       },
       {
         "path": "logs_db\\database.py",
         "count": 3,
-        "frequency": 0.75
+        "frequency": 0.3333333333333333
+      },
+      {
+        "path": "c:\\users\\oleh\\documents\\github\\logs\\include\\gui_ids.hpp",
+        "count": 2,
+        "frequency": 0.2222222222222222
+      },
+      {
+        "path": "c:\\users\\oleh\\documents\\github\\logs\\src\\gui_automation.cpp",
+        "count": 2,
+        "frequency": 0.2222222222222222
+      },
+      {
+        "path": "c:\\users\\oleh\\documents\\github\\logs\\include\\gui_automation.hpp",
+        "count": 2,
+        "frequency": 0.2222222222222222
       },
       {
         "path": "logs_db\\cli.py",
         "count": 2,
-        "frequency": 0.5
+        "frequency": 0.2222222222222222
       },
       {
         "path": "logs_db\\query.py",
         "count": 2,
-        "frequency": 0.5
+        "frequency": 0.2222222222222222
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\logs\\readme.md",
         "count": 1,
-        "frequency": 0.25
+        "frequency": 0.1111111111111111
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_topdown\\src\\log_scanner.cpp",
         "count": 1,
-        "frequency": 0.25
+        "frequency": 0.1111111111111111
       },
       {
         "path": "c:\\users\\oleh\\.codex\\memories\\memory.md",
         "count": 1,
-        "frequency": 0.25
+        "frequency": 0.1111111111111111
       },
       {
         "path": "c:\\users\\oleh\\.codex\\skills\\repo-triage\\skill.md",
         "count": 1,
-        "frequency": 0.25
+        "frequency": 0.1111111111111111
       },
       {
         "path": "readme.md",
         "count": 1,
-        "frequency": 0.25
+        "frequency": 0.1111111111111111
+      },
+      {
+        "path": "src\\main.cpp",
+        "count": 1,
+        "frequency": 0.1111111111111111
+      },
+      {
+        "path": "src\\gui_automation.cpp",
+        "count": 1,
+        "frequency": 0.1111111111111111
+      },
+      {
+        "path": "include\\gui_automation.hpp",
+        "count": 1,
+        "frequency": 0.1111111111111111
       }
     ],
     "c:\\users\\oleh\\documents\\github\\lr11xx_devkit_ranging_demo": [
@@ -1173,204 +1211,204 @@
       {
         "path": "scripts\\mobile-validation\\ios_smoke.sh",
         "count": 7,
-        "frequency": 0.16666666666666666
+        "frequency": 0.16279069767441862
       },
       {
         "path": "scripts\\mobile-validation\\ios_screenshots.sh",
         "count": 7,
-        "frequency": 0.16666666666666666
+        "frequency": 0.16279069767441862
       },
       {
         "path": "scripts\\mobile-validation\\ios_screenshot_verify.sh",
         "count": 6,
-        "frequency": 0.14285714285714285
+        "frequency": 0.13953488372093023
       },
       {
         "path": "\\c\\users\\oleh\\documents\\github\\magichat\\host\\src\\app.js",
         "count": 3,
-        "frequency": 0.07142857142857142
+        "frequency": 0.06976744186046512
       },
       {
         "path": "host\\src\\app.js",
         "count": 3,
-        "frequency": 0.07142857142857142
+        "frequency": 0.06976744186046512
       },
       {
         "path": "tests\\ios-sim\\package.swift",
         "count": 3,
-        "frequency": 0.07142857142857142
+        "frequency": 0.06976744186046512
       },
       {
         "path": "agents.md",
         "count": 3,
-        "frequency": 0.07142857142857142
+        "frequency": 0.06976744186046512
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\magichat\\readme.md",
         "count": 2,
-        "frequency": 0.047619047619047616
+        "frequency": 0.046511627906976744
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\magichat\\host\\src\\app.js",
         "count": 2,
-        "frequency": 0.047619047619047616
+        "frequency": 0.046511627906976744
       },
       {
         "path": "\\c\\users\\oleh\\documents\\github\\magichat\\mobile\\android\\app\\src\\main\\java\\com\\magichat\\mobile\\network\\magichatapifactory.kt",
         "count": 2,
-        "frequency": 0.047619047619047616
+        "frequency": 0.046511627906976744
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\magichat\\mobile\\android\\app\\src\\main\\java\\com\\magichat\\mobile\\state\\magichatviewmodel.kt",
         "count": 2,
-        "frequency": 0.047619047619047616
+        "frequency": 0.046511627906976744
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\magichat\\mobile\\android\\app\\src\\main\\java\\com\\magichat\\mobile\\ui\\screens\\pairingscreen.kt",
         "count": 2,
-        "frequency": 0.047619047619047616
+        "frequency": 0.046511627906976744
       },
       {
         "path": "\\c\\users\\oleh\\documents\\github\\magichat\\relay\\src\\app.js",
         "count": 2,
-        "frequency": 0.047619047619047616
+        "frequency": 0.046511627906976744
       },
       {
         "path": "readme.md",
         "count": 2,
-        "frequency": 0.047619047619047616
+        "frequency": 0.046511627906976744
       },
       {
         "path": "mobile\\android\\app\\src\\main\\java\\com\\magichat\\mobile\\state\\magichatrepository.kt",
         "count": 2,
-        "frequency": 0.047619047619047616
+        "frequency": 0.046511627906976744
       },
       {
         "path": "mobile\\android\\app\\src\\main\\java\\com\\magichat\\mobile\\model\\models.kt",
         "count": 2,
-        "frequency": 0.047619047619047616
+        "frequency": 0.046511627906976744
       },
       {
         "path": "tests\\ios-sim\\tests\\magichatiossimsmoketests\\magichatiosvisualharnesstests.swift",
         "count": 2,
-        "frequency": 0.047619047619047616
+        "frequency": 0.046511627906976744
       },
       {
         "path": "scripts\\mobile-validation\\ios_screenshot_handoff.json",
         "count": 2,
-        "frequency": 0.047619047619047616
+        "frequency": 0.046511627906976744
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\magichat\\scripts\\remote-validation\\start_relay.sh",
         "count": 1,
-        "frequency": 0.023809523809523808
+        "frequency": 0.023255813953488372
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\magichat\\scripts\\print_pairing_code.js",
         "count": 1,
-        "frequency": 0.023809523809523808
+        "frequency": 0.023255813953488372
       }
     ],
     "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_topdown": [
       {
         "path": "plans.md",
-        "count": 22,
-        "frequency": 0.28205128205128205
+        "count": 25,
+        "frequency": 0.30864197530864196
       },
       {
         "path": "team_plan.md",
         "count": 17,
-        "frequency": 0.21794871794871795
+        "frequency": 0.20987654320987653
       },
       {
         "path": "install_windows_requirements_v8.ps1",
         "count": 14,
-        "frequency": 0.1794871794871795
+        "frequency": 0.1728395061728395
       },
       {
         "path": "method_application.py",
         "count": 12,
-        "frequency": 0.15384615384615385
+        "frequency": 0.14814814814814814
       },
       {
         "path": "install_windows_requirements_v8.cmd",
         "count": 10,
-        "frequency": 0.1282051282051282
+        "frequency": 0.12345679012345678
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\repo-triage\\skill.md",
+        "count": 10,
+        "frequency": 0.12345679012345678
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_topdown\\analysis_corrections.py",
         "count": 9,
-        "frequency": 0.11538461538461539
+        "frequency": 0.1111111111111111
       },
       {
         "path": "analysis_engine.py",
         "count": 9,
-        "frequency": 0.11538461538461539
+        "frequency": 0.1111111111111111
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_topdown\\signal_filters.py",
         "count": 7,
-        "frequency": 0.08974358974358974
+        "frequency": 0.08641975308641975
       },
       {
         "path": "final_team_plan.md",
         "count": 7,
-        "frequency": 0.08974358974358974
-      },
-      {
-        "path": "c:\\users\\oleh\\.codex\\skills\\repo-triage\\skill.md",
-        "count": 7,
-        "frequency": 0.08974358974358974
+        "frequency": 0.08641975308641975
       },
       {
         "path": "c_core\\src\\c_core_py_wrappers.cpp",
         "count": 7,
-        "frequency": 0.08974358974358974
+        "frequency": 0.08641975308641975
       },
       {
         "path": "cmakelists.txt",
         "count": 6,
-        "frequency": 0.07692307692307693
+        "frequency": 0.07407407407407407
+      },
+      {
+        "path": "memory\\session_memory.md",
+        "count": 6,
+        "frequency": 0.07407407407407407
       },
       {
         "path": "improve_correction_4.md",
         "count": 5,
-        "frequency": 0.0641025641025641
+        "frequency": 0.06172839506172839
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\verified-delivery\\skill.md",
+        "count": 5,
+        "frequency": 0.06172839506172839
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_topdown\\cmakelists.txt",
         "count": 4,
-        "frequency": 0.05128205128205128
+        "frequency": 0.04938271604938271
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_topdown\\config.json",
         "count": 4,
-        "frequency": 0.05128205128205128
+        "frequency": 0.04938271604938271
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_topdown\\src\\gui_automation.cpp",
         "count": 4,
-        "frequency": 0.05128205128205128
+        "frequency": 0.04938271604938271
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_topdown\\analysis_ranking.py",
         "count": 4,
-        "frequency": 0.05128205128205128
-      },
-      {
-        "path": "memory\\session_memory.md",
-        "count": 4,
-        "frequency": 0.05128205128205128
+        "frequency": 0.04938271604938271
       },
       {
         "path": "report_sections.py",
         "count": 4,
-        "frequency": 0.05128205128205128
-      },
-      {
-        "path": "c:\\users\\oleh\\.codex\\skills\\verified-delivery\\skill.md",
-        "count": 4,
-        "frequency": 0.05128205128205128
+        "frequency": 0.04938271604938271
       }
     ],
     "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_test_data": [
@@ -1491,102 +1529,102 @@
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\team_app\\app_window.cpp",
         "count": 106,
-        "frequency": 0.25980392156862747
+        "frequency": 0.24824355971896955
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\repo-triage\\skill.md",
+        "count": 26,
+        "frequency": 0.06088992974238876
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\team_app\\app_window.h",
         "count": 25,
-        "frequency": 0.061274509803921566
+        "frequency": 0.0585480093676815
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\mcp\\wizard_db.py",
         "count": 23,
-        "frequency": 0.056372549019607844
-      },
-      {
-        "path": "c:\\users\\oleh\\.codex\\skills\\repo-triage\\skill.md",
-        "count": 23,
-        "frequency": 0.056372549019607844
+        "frequency": 0.053864168618266976
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\team_app\\agent_process.cpp",
         "count": 22,
-        "frequency": 0.05392156862745098
+        "frequency": 0.05152224824355972
       },
       {
         "path": "src\\team_app\\app_window.cpp",
-        "count": 20,
-        "frequency": 0.049019607843137254
-      },
-      {
-        "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\extensions\\vscode-wizard-erasmus\\src\\wizard-service.ts",
-        "count": 19,
-        "frequency": 0.04656862745098039
+        "count": 21,
+        "frequency": 0.04918032786885246
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\team_app\\team_workflow_controller.cpp",
         "count": 19,
-        "frequency": 0.04656862745098039
+        "frequency": 0.04449648711943794
       },
       {
         "path": "src\\team_app\\console_shell.cpp",
         "count": 19,
-        "frequency": 0.04656862745098039
+        "frequency": 0.04449648711943794
       },
       {
         "path": "team_plan.md",
-        "count": 16,
-        "frequency": 0.0392156862745098
+        "count": 17,
+        "frequency": 0.03981264637002342
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\resume-interrupted-work\\skill.md",
+        "count": 17,
+        "frequency": 0.03981264637002342
+      },
+      {
+        "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\extensions\\vscode-wizard-erasmus\\src\\wizard-service.ts",
+        "count": 15,
+        "frequency": 0.0351288056206089
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\extensions\\vscode-wizard-erasmus\\package.json",
         "count": 15,
-        "frequency": 0.03676470588235294
-      },
-      {
-        "path": "c:\\users\\oleh\\.codex\\skills\\resume-interrupted-work\\skill.md",
-        "count": 15,
-        "frequency": 0.03676470588235294
+        "frequency": 0.0351288056206089
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\research\\memory_findings.md",
         "count": 14,
-        "frequency": 0.03431372549019608
+        "frequency": 0.03278688524590164
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\team_app\\agent_process.h",
         "count": 14,
-        "frequency": 0.03431372549019608
+        "frequency": 0.03278688524590164
       },
       {
         "path": "c:\\users\\oleh\\.claude\\settings.json",
         "count": 13,
-        "frequency": 0.031862745098039214
+        "frequency": 0.03044496487119438
       },
       {
         "path": "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\mcp\\codex_cli_wrapper.py",
         "count": 13,
-        "frequency": 0.031862745098039214
+        "frequency": 0.03044496487119438
       },
       {
         "path": "src\\team_app\\console_shell.h",
         "count": 13,
-        "frequency": 0.031862745098039214
+        "frequency": 0.03044496487119438
       },
       {
         "path": "src\\mcp\\tool_cache.py",
         "count": 13,
-        "frequency": 0.031862745098039214
+        "frequency": 0.03044496487119438
+      },
+      {
+        "path": "docs\\repo_navigation_index.md",
+        "count": 13,
+        "frequency": 0.03044496487119438
       },
       {
         "path": "c:\\users\\oleh\\.codex\\memories\\memory.md",
         "count": 12,
-        "frequency": 0.029411764705882353
-      },
-      {
-        "path": "docs\\repo_navigation_index.md",
-        "count": 12,
-        "frequency": 0.029411764705882353
+        "frequency": 0.02810304449648712
       }
     ],
     "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\mcp": [
@@ -2075,102 +2113,102 @@
       {
         "path": "site\\assets\\tools\\project-quote-estimator.js",
         "count": 12,
-        "frequency": 0.3157894736842105
+        "frequency": 0.3076923076923077
       },
       {
         "path": "site\\tools\\project-quote-estimator.html",
         "count": 6,
-        "frequency": 0.15789473684210525
+        "frequency": 0.15384615384615385
       },
       {
         "path": "docs\\proof-artifacts\\estimator-invoice-trigger-acceptance-2026-04-17.md",
         "count": 5,
-        "frequency": 0.13157894736842105
+        "frequency": 0.1282051282051282
+      },
+      {
+        "path": "readme.md",
+        "count": 4,
+        "frequency": 0.10256410256410256
+      },
+      {
+        "path": "docs\\prioritized-action-plan.md",
+        "count": 4,
+        "frequency": 0.10256410256410256
       },
       {
         "path": "scripts\\estimator-request-capture-server.js",
         "count": 4,
-        "frequency": 0.10526315789473684
-      },
-      {
-        "path": "readme.md",
-        "count": 3,
-        "frequency": 0.07894736842105263
-      },
-      {
-        "path": "docs\\prioritized-action-plan.md",
-        "count": 3,
-        "frequency": 0.07894736842105263
+        "frequency": 0.10256410256410256
       },
       {
         "path": "site\\index.html",
         "count": 3,
-        "frequency": 0.07894736842105263
+        "frequency": 0.07692307692307693
+      },
+      {
+        "path": "team_plan.md",
+        "count": 3,
+        "frequency": 0.07692307692307693
+      },
+      {
+        "path": "docs\\option-catalog.md",
+        "count": 2,
+        "frequency": 0.05128205128205128
       },
       {
         "path": "site\\guides\\index.html",
         "count": 2,
-        "frequency": 0.05263157894736842
+        "frequency": 0.05128205128205128
       },
       {
         "path": "site\\assets\\app.js",
         "count": 2,
-        "frequency": 0.05263157894736842
+        "frequency": 0.05128205128205128
       },
       {
         "path": "scripts\\check_launch_readiness.py",
         "count": 2,
-        "frequency": 0.05263157894736842
-      },
-      {
-        "path": "team_plan.md",
-        "count": 2,
-        "frequency": 0.05263157894736842
+        "frequency": 0.05128205128205128
       },
       {
         "path": "site\\privacy.html",
         "count": 2,
-        "frequency": 0.05263157894736842
+        "frequency": 0.05128205128205128
       },
       {
         "path": "site\\cookies.html",
         "count": 2,
-        "frequency": 0.05263157894736842
-      },
-      {
-        "path": "docs\\option-catalog.md",
-        "count": 1,
-        "frequency": 0.02631578947368421
+        "frequency": 0.05128205128205128
       },
       {
         "path": "docs\\gate-0-status.md",
         "count": 1,
-        "frequency": 0.02631578947368421
+        "frequency": 0.02564102564102564
       },
       {
         "path": "docs\\security-rules.md",
         "count": 1,
-        "frequency": 0.02631578947368421
+        "frequency": 0.02564102564102564
       },
       {
         "path": "site\\robots.txt",
         "count": 1,
-        "frequency": 0.02631578947368421
+        "frequency": 0.02564102564102564
       },
       {
         "path": "site\\about.html",
         "count": 1,
-        "frequency": 0.02631578947368421
+        "frequency": 0.02564102564102564
       },
       {
         "path": "site\\assets\\tools\\billable-rate-calculator.js",
         "count": 1,
-        "frequency": 0.02631578947368421
+        "frequency": 0.02564102564102564
       },
       {
         "path": "site\\tools\\billable-rate-calculator.html",
         "count": 1,
-        "frequency": 0.02631578947368421
+        "frequency": 0.02564102564102564
       }
     ],
     "c:\\users\\oleh\\documents\\github\\mempalace": [
@@ -2420,9 +2458,19 @@
     ],
     "c:\\users\\oleh\\appdata\\local\\temp\\wizard_team_app_tests\\fixtures\\projects\\_real_codex_simple_task": [
       {
+        "path": "c:\\users\\oleh\\.codex\\skills\\review-to-findings\\skill.md",
+        "count": 4,
+        "frequency": 0.12903225806451613
+      },
+      {
         "path": "codex_visual_smoke.txt",
-        "count": 1,
-        "frequency": 0.5
+        "count": 3,
+        "frequency": 0.0967741935483871
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\verified-delivery\\skill.md",
+        "count": 2,
+        "frequency": 0.06451612903225806
       }
     ],
     "c:\\users\\oleh\\documents\\github\\distancemeasure": [
@@ -2475,6 +2523,97 @@
         "path": "serialmonitor.rc",
         "count": 1,
         "frequency": 0.2
+      }
+    ],
+    "c:\\users\\oleh\\appdata\\local\\temp\\wizard-loop-live-fix-235302": [
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\resume-interrupted-work\\skill.md",
+        "count": 1,
+        "frequency": 1.0
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\sessions\\2026\\04\\28\\rollout-2026-04-28t22-29-44-019dd591-a0ab-7001-9551-b1ae2fcfaf3a.jsonl",
+        "count": 1,
+        "frequency": 1.0
+      },
+      {
+        "path": "c:\\users\\oleh\\documents\\github\\powershell\\docs\\wizard\\not_finished.md",
+        "count": 1,
+        "frequency": 1.0
+      }
+    ],
+    "c:\\users\\oleh\\appdata\\local\\temp\\wizard-loop-live-submitfix-000531": [
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\resume-interrupted-work\\skill.md",
+        "count": 1,
+        "frequency": 1.0
+      },
+      {
+        "path": "logs\\fresh.out.log",
+        "count": 1,
+        "frequency": 1.0
+      },
+      {
+        "path": "logs\\fresh.err.log",
+        "count": 1,
+        "frequency": 1.0
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\sessions\\2026\\04\\29\\rollout-2026-04-29t00-05-36-019dd5e9-6539-7372-8ef4-fd55d7de3cfe.jsonl",
+        "count": 1,
+        "frequency": 1.0
+      }
+    ],
+    "c:\\users\\oleh\\documents\\github\\open_ai\\codex": [
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\research-to-md\\skill.md",
+        "count": 2,
+        "frequency": 0.5
+      },
+      {
+        "path": "readme.md",
+        "count": 2,
+        "frequency": 0.5
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\repo-triage\\skill.md",
+        "count": 1,
+        "frequency": 0.25
+      },
+      {
+        "path": "c:\\users\\oleh\\.codex\\skills\\conversation-forensics\\skill.md",
+        "count": 1,
+        "frequency": 0.25
+      },
+      {
+        "path": "docs\\install.md",
+        "count": 1,
+        "frequency": 0.25
+      },
+      {
+        "path": "package.json",
+        "count": 1,
+        "frequency": 0.25
+      },
+      {
+        "path": "codex-rs\\tui\\src\\bottom_pane\\footer.rs",
+        "count": 1,
+        "frequency": 0.25
+      },
+      {
+        "path": "codex-rs\\tui\\src\\status.rs",
+        "count": 1,
+        "frequency": 0.25
+      },
+      {
+        "path": "codex-rs\\tui\\src\\bottom_pane\\status_line_setup.rs",
+        "count": 1,
+        "frequency": 0.25
+      },
+      {
+        "path": "codex-rs\\tui\\src\\chatwidget\\status_surfaces.rs",
+        "count": 1,
+        "frequency": 0.25
       }
     ],
     "c:\\users\\oleh\\documents\\github\\followadd": [
@@ -2541,9 +2680,9 @@
   },
   "per_project_tool_kinds": {
     "c:\\users\\oleh": {
-      "shell_command": 59,
+      "shell_command": 61,
       "Bash": 55,
-      "Read": 35,
+      "Read": 43,
       "ToolSearch": 4,
       "Grep": 4,
       "Glob": 3,
@@ -2552,10 +2691,12 @@
       "ExitPlanMode": 1
     },
     "c:\\users\\oleh\\documents\\github\\powershell": {
-      "Read": 27,
+      "Read": 34,
       "Bash": 17,
       "Glob": 13,
-      "Grep": 3
+      "shell_command": 8,
+      "Grep": 3,
+      "first_moves_predict": 1
     },
     "c:\\users\\oleh\\appdata\\local\\temp": {
       "Write": 1,
@@ -2583,12 +2724,11 @@
     },
     "c:\\users\\oleh\\documents\\github\\applehedgehog": {
       "shell_command": 252,
-      "Read": 232,
-      "Bash": 41,
-      "Glob": 20,
-      "Grep": 13,
-      "Edit": 4,
-      "Agent": 2
+      "Read": 198,
+      "Bash": 21,
+      "Grep": 12,
+      "Glob": 7,
+      "Edit": 4
     },
     "c:\\users\\oleh\\documents\\github\\browser_ai_hand": {
       "Read": 33,
@@ -2620,22 +2760,26 @@
       "Bash": 2
     },
     "c:\\users\\oleh\\documents\\github\\donutgame": {
-      "shell_command": 200,
-      "Read": 56,
+      "shell_command": 204,
+      "Read": 61,
       "Bash": 13,
       "WebSearch": 6,
       "ToolSearch": 3,
       "TaskUpdate": 3,
       "TaskCreate": 2,
       "Agent": 1,
-      "cognitive_pulse": 1
+      "cognitive_pulse": 1,
+      "first_moves_predict": 1
     },
     "c:\\users\\oleh\\documents\\github\\logs": {
-      "Read": 18,
-      "shell_command": 13,
-      "Bash": 5,
+      "Read": 36,
+      "shell_command": 27,
+      "Bash": 8,
       "Grep": 3,
-      "cognitive_pulse": 1
+      "view_image": 3,
+      "Glob": 2,
+      "cognitive_pulse": 1,
+      "project_detect": 1
     },
     "c:\\users\\oleh\\documents\\github\\lr11xx_devkit_ranging_demo": {
       "shell_command": 114,
@@ -2655,29 +2799,31 @@
     },
     "c:\\users\\oleh\\documents\\github\\magichat": {
       "Read": 104,
-      "shell_command": 94,
+      "shell_command": 103,
       "Bash": 42,
       "Glob": 7,
       "Grep": 6,
       "Agent": 2,
       "ToolSearch": 2,
       "mcp__plugin_serena_serena__list_dir": 1,
-      "cognitive_pulse": 1
+      "cognitive_pulse": 1,
+      "first_moves_predict": 1
     },
     "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_topdown": {
-      "Read": 267,
-      "shell_command": 233,
+      "Read": 284,
+      "shell_command": 242,
       "Bash": 108,
       "Glob": 26,
       "Grep": 19,
       "Agent": 9,
+      "update_plan": 5,
       "Write": 4,
       "Edit": 4,
-      "update_plan": 4,
+      "cognitive_pulse": 3,
       "ToolSearch": 2,
       "request_user_input": 2,
-      "cognitive_pulse": 1,
-      "get_project_notes": 1
+      "get_project_notes": 1,
+      "first_moves_predict": 1
     },
     "c:\\users\\oleh\\documents\\github\\serial_to_google_doc_test_data": {
       "Bash": 7,
@@ -2704,26 +2850,26 @@
       "smart_context": 1
     },
     "c:\\users\\oleh\\documents\\github\\wizard_erasmus": {
-      "Read": 1367,
-      "shell_command": 843,
-      "Bash": 578,
-      "Grep": 285,
-      "Glob": 223,
-      "Agent": 69,
+      "Read": 1399,
+      "shell_command": 918,
+      "Bash": 579,
+      "Grep": 278,
+      "Glob": 220,
+      "Agent": 67,
       "ToolSearch": 40,
       "WebSearch": 26,
       "Write": 18,
       "Edit": 17,
       "PowerShell": 10,
+      "cognitive_pulse": 10,
       "WebFetch": 8,
       "mcp__wizard__dab_find_window": 8,
+      "first_moves_predict": 8,
       "mcp__wizard__dab_screenshot": 7,
-      "cognitive_pulse": 7,
       "AskUserQuestion": 6,
       "mcp__wizard__read_instance_output": 6,
-      "mcp__wizard__cognitive_pulse": 5,
-      "mcp__wizard__dab_list_windows": 5,
-      "get_project_notes": 5
+      "smart_context": 6,
+      "mcp__wizard__cognitive_pulse": 5
     },
     "c:\\users\\oleh\\documents\\github\\wizard_erasmus\\src\\mcp": {
       "Read": 26,
@@ -2788,8 +2934,8 @@
       "Read": 3
     },
     "c:\\users\\oleh\\documents\\github\\autoearn": {
-      "shell_command": 76,
-      "Read": 60,
+      "shell_command": 79,
+      "Read": 67,
       "update_plan": 1
     },
     "c:\\users\\oleh\\documents\\github\\mempalace": {
@@ -2820,8 +2966,23 @@
       "update_plan": 2
     },
     "c:\\users\\oleh\\appdata\\local\\temp\\wizard_team_app_tests\\fixtures\\projects\\_real_codex_simple_task": {
-      "shell_command": 2,
-      "Read": 1
+      "shell_command": 51,
+      "first_moves_predict": 11,
+      "Read": 9
+    },
+    "c:\\users\\oleh\\appdata\\local\\temp\\wizard-loop-live-fix-235302": {
+      "shell_command": 7,
+      "Read": 3
+    },
+    "c:\\users\\oleh\\appdata\\local\\temp\\wizard-loop-live-submitfix-000531": {
+      "shell_command": 6,
+      "Read": 4
+    },
+    "c:\\users\\oleh\\documents\\github\\open_ai\\codex": {
+      "shell_command": 17,
+      "Read": 12,
+      "first_moves_predict": 3,
+      "cognitive_pulse": 1
     },
     "c:\\users\\oleh\\documents\\github\\followadd": {
       "shell_command": 6,
@@ -2847,35 +3008,38 @@
     }
   },
   "global_first_tool": {
-    "shell_command": 573,
-    "Read": 218,
-    "Bash": 191,
+    "shell_command": 604,
+    "Read": 239,
+    "Bash": 187,
     "Glob": 44,
-    "Agent": 37,
+    "Agent": 35,
     "ToolSearch": 14,
+    "first_moves_predict": 14,
     "cognitive_pulse": 12,
     "Grep": 8,
     "update_plan": 6,
     "get_project_notes": 4,
     "Write": 3,
     "PowerShell": 1,
+    "Skill": 1,
     "WebFetch": 1,
     "WebSearch": 1,
     "recall_lessons": 1
   },
   "global_tool_kinds": {
-    "Read": 3224,
-    "shell_command": 3038,
-    "Bash": 1179,
-    "Grep": 374,
-    "Glob": 345,
-    "Agent": 114,
+    "Read": 3311,
+    "shell_command": 3241,
+    "Bash": 1163,
+    "Grep": 366,
+    "Glob": 331,
+    "Agent": 110,
     "ToolSearch": 61,
     "Edit": 60,
     "WebSearch": 34,
     "Write": 29,
-    "update_plan": 20,
-    "cognitive_pulse": 19,
+    "first_moves_predict": 26,
+    "cognitive_pulse": 25,
+    "update_plan": 21,
     "PowerShell": 12,
     "WebFetch": 8,
     "mcp__wizard__dab_find_window": 8,
@@ -2883,17 +3047,16 @@
     "AskUserQuestion": 7,
     "mcp__wizard__dab_screenshot": 7,
     "get_project_notes": 7,
+    "smart_context": 7,
     "mcp__wizard__read_instance_output": 6,
-    "smart_context": 6,
+    "recall_lessons": 6,
     "TaskCreate": 5,
     "mcp__wizard__cognitive_pulse": 5,
     "mcp__wizard__dab_list_windows": 5,
     "mcp__plugin_serena_serena__get_symbols_overview": 4,
     "search_symbols": 4,
-    "TaskUpdate": 3,
-    "mcp__wizard__cache_clear": 3,
-    "mcp__plugin_serena_serena__search_for_pattern": 3,
-    "request_user_input": 3
+    "view_image": 4,
+    "TaskUpdate": 3
   },
   "intent_keyword_to_tool": {
     "commit": {
@@ -2909,28 +3072,28 @@
       "Write": 3
     },
     "fix": {
-      "Read": 1157,
-      "shell_command": 999,
+      "Read": 1192,
+      "shell_command": 1069,
       "Bash": 356,
       "Grep": 119,
       "Glob": 92,
       "Edit": 48,
       "WebSearch": 16,
+      "first_moves_predict": 14,
       "Agent": 12,
-      "ToolSearch": 9,
-      "cognitive_pulse": 8
+      "ToolSearch": 9
     },
     "test": {
-      "shell_command": 1847,
-      "Read": 1634,
+      "shell_command": 1915,
+      "Read": 1665,
       "Bash": 522,
       "Glob": 148,
       "Grep": 137,
       "Edit": 41,
       "Agent": 35,
+      "first_moves_predict": 13,
       "ToolSearch": 12,
-      "update_plan": 9,
-      "Write": 8
+      "update_plan": 9
     },
     "audit": {
       "shell_command": 358,
@@ -2945,11 +3108,11 @@
       "smart_context": 2
     },
     "implement": {
-      "shell_command": 1666,
-      "Read": 1632,
-      "Bash": 486,
+      "shell_command": 1697,
+      "Read": 1656,
+      "Bash": 483,
       "Grep": 183,
-      "Glob": 143,
+      "Glob": 141,
       "Edit": 50,
       "Agent": 42,
       "ToolSearch": 18,
@@ -2964,10 +3127,10 @@
       "Grep": 4
     },
     "research": {
-      "shell_command": 1019,
-      "Read": 711,
-      "Bash": 156,
-      "Glob": 56,
+      "shell_command": 1025,
+      "Read": 713,
+      "Bash": 150,
+      "Glob": 55,
       "Grep": 44,
       "WebSearch": 32,
       "ToolSearch": 7,
@@ -2976,20 +3139,20 @@
       "update_plan": 4
     },
     "explore": {
-      "shell_command": 196,
-      "Read": 101,
+      "shell_command": 217,
+      "Read": 131,
       "Bash": 25,
       "Agent": 23,
+      "cognitive_pulse": 7,
       "update_plan": 6,
       "Write": 5,
-      "cognitive_pulse": 5,
       "ToolSearch": 4,
       "ExitPlanMode": 3,
       "Edit": 3
     },
     "review": {
-      "shell_command": 1607,
-      "Read": 1213,
+      "shell_command": 1616,
+      "Read": 1216,
       "Bash": 184,
       "Grep": 82,
       "Glob": 25,
@@ -3000,8 +3163,8 @@
       "WebSearch": 5
     },
     "refactor": {
-      "shell_command": 215,
-      "Read": 186,
+      "shell_command": 220,
+      "Read": 189,
       "Bash": 85,
       "Grep": 28,
       "Glob": 18,

@@ -18,6 +18,7 @@ import functools
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import sys
 import threading
@@ -29,15 +30,50 @@ from typing import Any, Callable, Iterable, Optional
 _IS_WIN = sys.platform == "win32"
 
 
+def _cache_db_signal(db_path: Path) -> tuple[int, int]:
+    """Return (useful_rows, bytes) for a candidate shared cache DB.
+
+    Resolver-time checks must be cheap and fail-open: malformed, locked, or
+    schema-only DBs count as zero useful rows, but still report file size for
+    deterministic tie-breaking.
+    """
+    try:
+        size = db_path.stat().st_size
+    except OSError:
+        return 0, 0
+    rows = 0
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.25)
+        for table in ("tool_cache", "project_cache_state"):
+            try:
+                value = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                rows += int((value or (0,))[0] or 0)
+            except sqlite3.DatabaseError:
+                continue
+    except sqlite3.DatabaseError:
+        rows = 0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return rows, size
+
+
 def _resolve_default_cache_dir() -> Path:
     """Pick a user-level cache dir with Codex/Claude compatibility.
 
     Priority:
       1) explicit WIZARD_TOOL_CACHE_DIR override
-      2) if Codex context detected, prefer ~/.codex/cache
-      3) if Claude context detected, prefer ~/.claude/cache
-      4) if one legacy dir exists, keep using it
-      5) default to ~/.codex/cache for new installs
+      2) keep using whichever existing DB has useful cache/project rows
+      3) for new/schema-only DBs, prefer Codex's DB if present
+      4) otherwise keep using a legacy Claude DB if present
+      5) for new DBs, pick the active agent's default cache dir
+      6) if one legacy dir exists, keep using it
+      7) default to ~/.codex/cache for new installs
     """
     explicit = (
         os.environ.get("WIZARD_TOOL_CACHE_DIR")
@@ -61,8 +97,25 @@ def _resolve_default_cache_dir() -> Path:
         or os.environ.get("CLAUDE_SESSION_ID")
     )
 
+    codex_db = codex_cache / "tool_cache.sqlite"
+    claude_db = claude_cache / "tool_cache.sqlite"
+
+    # Keep one machine-wide DB once either agent has created it. This prevents
+    # Codex from cold-starting in an empty/schema-only ~/.codex/cache DB while
+    # Claude's populated legacy DB already holds the shared tool results.
+    codex_rows, codex_bytes = _cache_db_signal(codex_db)
+    claude_rows, claude_bytes = _cache_db_signal(claude_db)
+    if codex_rows > 0 or claude_rows > 0:
+        if codex_rows >= claude_rows and codex_rows > 0:
+            return codex_cache
+        return claude_cache
+    if codex_bytes > 0:
+        return codex_cache
+    if claude_bytes > 0:
+        return claude_cache
+
     if in_codex:
-        return codex_cache if codex_cache.exists() or not claude_cache.exists() else claude_cache
+        return codex_cache
     if in_claude:
         return claude_cache if claude_cache.exists() or not codex_cache.exists() else codex_cache
     if codex_cache.exists() and not claude_cache.exists():
@@ -145,6 +198,16 @@ def _conn() -> sqlite3.Connection:
             c.execute("CREATE INDEX IF NOT EXISTS cache_miss_reasons_tag ON cache_miss_reasons(tag)")
         except sqlite3.OperationalError:
             pass
+        # 2026-04 Grep telemetry: privacy-safe repeat fingerprint. The
+        # fingerprint is salted locally and never stores raw patterns/paths.
+        try:
+            c.execute("ALTER TABLE cache_miss_reasons ADD COLUMN key_hash TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            c.execute("CREATE INDEX IF NOT EXISTS cache_miss_reasons_key_hash ON cache_miss_reasons(key_hash)")
+        except sqlite3.OperationalError:
+            pass
         _LOCAL.conn = c
     return c
 
@@ -209,12 +272,29 @@ CREATE TABLE IF NOT EXISTS cache_miss_reasons (
     tool_name TEXT NOT NULL,
     reason TEXT NOT NULL,
     ts REAL NOT NULL,
-    tag TEXT
+    tag TEXT,
+    key_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS cache_miss_reasons_tool ON cache_miss_reasons(tool_name);
 CREATE INDEX IF NOT EXISTS cache_miss_reasons_reason ON cache_miss_reasons(reason);
 CREATE INDEX IF NOT EXISTS cache_miss_reasons_ts ON cache_miss_reasons(ts);
 CREATE INDEX IF NOT EXISTS cache_miss_reasons_tag ON cache_miss_reasons(tag);
+
+CREATE TABLE IF NOT EXISTS project_cache_state (
+    project_dir TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    remote_url TEXT,
+    first_seen_at REAL NOT NULL,
+    last_warmed_at REAL NOT NULL,
+    warm_count INTEGER NOT NULL DEFAULT 0,
+    baseline_paths TEXT NOT NULL DEFAULT '[]',
+    hot_paths TEXT NOT NULL DEFAULT '[]',
+    last_agent TEXT NOT NULL DEFAULT 'unknown',
+    last_session TEXT
+);
+CREATE INDEX IF NOT EXISTS project_cache_state_last_warmed
+    ON project_cache_state(last_warmed_at);
 """
 
 _MISS_REASONS = frozenset({
@@ -224,6 +304,18 @@ _MISS_REASONS = frozenset({
     "tree_mutated",
     "disabled_for_tool",
     "key_not_canonical",
+    "stored",
+    "skip_tiny",
+    "skip_empty",
+    "skip_error",
+    "skip_size_gate",
+})
+_STORE_EVENT_REASONS = frozenset({
+    "stored",
+    "skip_tiny",
+    "skip_empty",
+    "skip_error",
+    "skip_size_gate",
 })
 
 
@@ -231,10 +323,64 @@ def _today() -> str:
     return time.strftime("%Y-%m-%d")
 
 
+def _normalize_miss_tag(tag: Optional[str]) -> Optional[str]:
+    if not tag:
+        return None
+    text = str(tag).strip().lower()
+    if not text:
+        return None
+    out = []
+    for ch in text[:96]:
+        if ch.isalnum() or ch in (":", "-", "_", "+"):
+            out.append(ch)
+        elif ch.isspace():
+            out.append("-")
+        else:
+            out.append("-")
+    compact = "".join(out).strip("-")
+    return compact or None
+
+
+def _telemetry_salt() -> bytes:
+    env = os.environ.get("WIZARD_TOOL_CACHE_TELEMETRY_SALT")
+    if env:
+        return env.encode("utf-8", "ignore")
+    path = CACHE_DIR / "telemetry_salt"
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        if path.is_file():
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                return text.encode("utf-8", "ignore")
+        text = secrets.token_hex(32)
+        path.write_text(text, encoding="utf-8")
+        return text.encode("utf-8")
+    except Exception:
+        # Last-resort fallback still avoids storing raw patterns/paths; it is
+        # less private than the persisted salt only if the local cache DB is
+        # exfiltrated and the attacker can brute-force likely low-entropy keys.
+        return b"wizard-tool-cache-telemetry-v1"
+
+
+def _key_fingerprint(key: Optional[str] = None, key_hash: Optional[str] = None) -> Optional[str]:
+    if key_hash:
+        return _normalize_miss_tag(key_hash)
+    if not key:
+        return None
+    try:
+        digest = hashlib.sha256(_telemetry_salt() + str(key).encode("utf-8", "ignore")).hexdigest()
+        return digest[:24]
+    except Exception:
+        return None
+
+
 def record_miss_reason(
     tool_name: Optional[str],
     reason: str,
     tag: Optional[str] = None,
+    *,
+    key: Optional[str] = None,
+    key_hash: Optional[str] = None,
 ) -> None:
     """Log why a cache lookup missed. Fail-open, bounded cost.
 
@@ -258,9 +404,15 @@ def record_miss_reason(
     try:
         c = _conn()
         c.execute(
-            "INSERT INTO cache_miss_reasons(tool_name, reason, ts, tag) "
-            "VALUES(?, ?, ?, ?)",
-            ((tool_name or "unknown"), reason, time.time(), tag),
+            "INSERT INTO cache_miss_reasons(tool_name, reason, ts, tag, key_hash) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (
+                (tool_name or "unknown"),
+                reason,
+                time.time(),
+                _normalize_miss_tag(tag),
+                _key_fingerprint(key=key, key_hash=key_hash),
+            ),
         )
     except Exception:
         pass
@@ -302,6 +454,23 @@ def _current_project_dir() -> str:
         or os.environ.get("CLAUDE_PROJECT_DIR")
         or os.getcwd()
     )
+
+
+def _absolute_search_root(path_value: Any) -> str:
+    raw = str(path_value or "").strip()
+    base = _current_project_dir()
+    try:
+        if raw:
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                path = Path(base).expanduser() / path
+        else:
+            path = Path(base).expanduser()
+        return _normalize_path(str(path.resolve(strict=False)))
+    except Exception:
+        if raw and os.path.isabs(raw):
+            return _normalize_path(raw)
+        return _normalize_path(os.path.abspath(os.path.join(base, raw or ".")))
 
 
 def _canonicalize(value: Any) -> Any:
@@ -357,18 +526,9 @@ def _normalize_bash_command(command: str) -> str:
 
 
 def _normalize_glob_args(clean: dict) -> dict:
-    """B5 (telemetry row 7 — Glob no_entry 21/1.2%): drop ``path`` when it
-    is unset, ``None``, or the empty string. Glob treats all three of
-    those as "search from the working directory" at the tool surface,
-    so they are already semantically identical — only the cache key
-    shape was distinct. Folding them collapses three keys into one
-    per pattern.
-    """
+    """Normalize Glob search roots to absolute paths for system-wide reuse."""
     out = dict(clean)
-    if "path" in out:
-        p = out["path"]
-        if p is None or (isinstance(p, str) and p == ""):
-            out.pop("path", None)
+    out["path"] = _absolute_search_root(out.get("path"))
     return out
 
 
@@ -384,10 +544,9 @@ def _normalize_grep_args(clean: dict) -> dict:
     2. ``-n`` defaults to ``True``; an explicit ``-n: True`` must
        hash identically to its absence. An explicit ``-n: False`` is
        a real override and is preserved.
-    3. ``path`` is often a relative string (``src/mcp/hooks`` vs.
-       ``Src/MCP/Hooks``). ``_canonicalize`` only case-folds absolute
-       paths; for Grep, case-fold relative paths too on the one
-       platform (Windows) where the filesystem is case-insensitive.
+    3. ``path`` is often missing or relative. Convert the search root to an
+       absolute path so the system-wide cache can safely share hits for the
+       same real tree and never collide for ``src`` across different repos.
 
     Guarded to Grep only so tools with their own meaning for ``path``
     (e.g. a user-defined MCP tool that treats ``path`` as an opaque
@@ -402,10 +561,8 @@ def _normalize_grep_args(clean: dict) -> dict:
     # (2) drop -n when it equals the documented default (True).
     if out.get("-n") is True:
         out.pop("-n", None)
-    # (3) fold relative path case on Windows.
-    p = out.get("path")
-    if isinstance(p, str) and p:
-        out["path"] = _normalize_path(p)
+    # (3) absolute search root: missing path means current project/workdir.
+    out["path"] = _absolute_search_root(out.get("path"))
     return out
 
 
@@ -571,6 +728,7 @@ def _load_entry(
     *,
     bump_hit: bool,
     record_miss: bool,
+    miss_tag: Optional[str] = None,
 ) -> Optional[CacheHit]:
     try:
         c = _conn()
@@ -583,7 +741,7 @@ def _load_entry(
         if not row:
             if record_miss:
                 _bump_stats(hit=False)
-                record_miss_reason(tool_name_hint, "no_entry")
+                record_miss_reason(tool_name_hint, "no_entry", tag=miss_tag, key=key)
             return None
         (tool_name, output_text, deps_json, created_at, last_hit_at,
          hit_count, bytes_out, ttl, source_agent) = row
@@ -592,13 +750,13 @@ def _load_entry(
             c.execute("DELETE FROM tool_cache WHERE key = ?", (key,))
             if record_miss:
                 _bump_stats(hit=False)
-                record_miss_reason(tool_name, "ttl_expired")
+                record_miss_reason(tool_name, "ttl_expired", key=key)
             return None
         if not _deps_fresh(deps_json):
             c.execute("DELETE FROM tool_cache WHERE key = ?", (key,))
             if record_miss:
                 _bump_stats(hit=False)
-                record_miss_reason(tool_name, "file_dep_changed")
+                record_miss_reason(tool_name, "file_dep_changed", key=key)
             return None
         effective_last_hit = last_hit_at
         effective_hit_count = hit_count
@@ -624,8 +782,18 @@ def _load_entry(
         return None
 
 
-def get(key: str, tool_name_hint: Optional[str] = None) -> Optional[CacheHit]:
-    return _load_entry(key, tool_name_hint, bump_hit=True, record_miss=True)
+def get(
+    key: str,
+    tool_name_hint: Optional[str] = None,
+    miss_tag: Optional[str] = None,
+) -> Optional[CacheHit]:
+    return _load_entry(
+        key,
+        tool_name_hint,
+        bump_hit=True,
+        record_miss=True,
+        miss_tag=miss_tag,
+    )
 
 
 def probe(key: str, tool_name_hint: Optional[str] = None) -> Optional[CacheHit]:
@@ -730,6 +898,393 @@ def _normalize_trust(trust: Optional[str]) -> str:
     return "prod"
 
 
+_PROJECT_BASELINE_FILES = (
+    "CLAUDE.md",
+    "AGENTS.md",
+    "README.md",
+    "README.txt",
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "CMakeLists.txt",
+    ".mcp.json",
+    "docs/repo_navigation_index.md",
+    "docs/mcp_navigation_index.md",
+    "memory/MEMORY.md",
+    "memory/DECISIONS.md",
+)
+_PROJECT_READ_MAX_BYTES = 1024 * 1024
+
+
+def _project_root_for(path: str) -> Path:
+    base = Path(path or os.getcwd()).expanduser()
+    try:
+        base = base.resolve()
+    except OSError:
+        base = base.absolute()
+    if base.is_file():
+        base = base.parent
+    for candidate in (base, *base.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return base
+
+
+def _is_github_project(root: Path) -> bool:
+    norm = _normalize_path(str(root)).replace("\\", "/")
+    if "/documents/github/" in norm:
+        return True
+    return (root / ".git").exists()
+
+
+def _read_git_remote(root: Path) -> str:
+    config = root / ".git" / "config"
+    if not config.is_file():
+        return ""
+    try:
+        text = config.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    in_origin = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            in_origin = 'remote "origin"' in line
+            continue
+        if in_origin and line.startswith("url"):
+            _, _, value = line.partition("=")
+            return value.strip()
+    return ""
+
+
+def _coerce_project_path(root: Path, raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    path = Path(raw.strip())
+    if not path.is_absolute():
+        path = root / path
+    try:
+        if not path.is_file():
+            return ""
+        return str(path.resolve())
+    except OSError:
+        return ""
+
+
+def _project_override_paths(root: Path) -> list[str]:
+    out: list[str] = []
+    for name in (".first_moves.json", ".first_moves.local.json"):
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        for raw in payload.get("always_read") or []:
+            coerced = _coerce_project_path(root, raw)
+            if coerced:
+                out.append(coerced)
+    return out
+
+
+def _project_hint_paths(root: Path) -> list[str]:
+    hints_path = root / "data" / "codex_cache_hints.json"
+    if not hints_path.is_file():
+        return []
+    try:
+        payload = json.loads(hints_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    raw = payload.get("warm_files") if isinstance(payload, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw[:40]:
+        coerced = _coerce_project_path(root, item)
+        if coerced:
+            out.append(coerced)
+    return out
+
+
+def _project_baseline_paths(root: Path) -> list[str]:
+    out: list[str] = []
+    for rel in _PROJECT_BASELINE_FILES:
+        path = root / rel
+        if path.is_file():
+            out.append(str(path))
+    if not any(Path(p).name.lower().startswith("readme") for p in out):
+        try:
+            for path in sorted(root.glob("README*"))[:2]:
+                if path.is_file():
+                    out.append(str(path))
+        except OSError:
+            pass
+    out.extend(_project_override_paths(root))
+    return out
+
+
+def _decode_path_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(payload, list):
+        return []
+    return [item for item in payload if isinstance(item, str) and item]
+
+
+def _path_within_root(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _project_existing_hot_paths(norm_project: str, root: Path, limit: int = 8) -> list[str]:
+    try:
+        rows = _conn().execute(
+            """
+            SELECT canonical_input
+            FROM tool_cache
+            WHERE project_dir = ?
+              AND tool_name = 'Read'
+              AND source_trust = 'prod'
+            ORDER BY hit_count DESC, last_hit_at DESC
+            LIMIT ?
+            """,
+            (norm_project, limit),
+        ).fetchall()
+    except Exception:
+        return []
+    out: list[str] = []
+    for (raw,) in rows:
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            continue
+        path = payload.get("file_path") if isinstance(payload, dict) else ""
+        if not isinstance(path, str) or not path:
+            continue
+        candidate = Path(path)
+        if candidate.is_file() and _path_within_root(candidate, root):
+            try:
+                out.append(str(candidate.resolve()))
+            except OSError:
+                continue
+    return out
+
+
+def _project_state_paths(norm_project: str) -> tuple[list[str], list[str], bool]:
+    try:
+        row = _conn().execute(
+            "SELECT baseline_paths, hot_paths FROM project_cache_state WHERE project_dir = ?",
+            (norm_project,),
+        ).fetchone()
+    except Exception:
+        return [], [], False
+    if not row:
+        return [], [], False
+    return _decode_path_list(row[0]), _decode_path_list(row[1]), True
+
+
+def _dedupe_existing_paths(
+    paths: Iterable[str],
+    limit: int,
+    root: Optional[Path] = None,
+) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in paths:
+        if not raw:
+            continue
+        try:
+            path = Path(raw).expanduser()
+            if not path.is_file():
+                continue
+            if root is not None and not _path_within_root(path, root):
+                continue
+            text = str(path.resolve())
+        except OSError:
+            continue
+        norm = _normalize_path(text)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _store_project_read(path: str, project_dir: str, agent: str) -> tuple[str, int]:
+    key = canonical_key("Read", {"file_path": path})
+    if probe(key, tool_name_hint="Read") is not None:
+        return "existing", 0
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return "missing", 0
+    if size <= 0 or size > _PROJECT_READ_MAX_BYTES:
+        return "skipped_size", size
+    try:
+        raw = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "unreadable", size
+    envelope = {
+        "type": "text",
+        "file": {"filePath": path, "content": raw},
+    }
+    output = json.dumps(envelope, ensure_ascii=False)
+    canonical_input = json.dumps({"file_path": path}, sort_keys=True, ensure_ascii=False)
+    put(
+        key=key,
+        tool_name="Read",
+        canonical_input=canonical_input,
+        output_text=output,
+        file_deps=[path],
+        project_dir=project_dir,
+        ttl=0,
+        source_agent=agent,
+    )
+    if probe(key, tool_name_hint="Read") is None:
+        return "skipped_store", size
+    return "stored", len(raw)
+
+
+def warm_project_context(
+    project_dir: str,
+    *,
+    prompt: str = "",
+    max_files: int = 20,
+    source_agent: Optional[str] = None,
+) -> dict[str, Any]:
+    """Warm and remember reusable per-project context for GitHub repos.
+
+    The first visit to a GitHub project stores baseline Read entries and a
+    project_cache_state row. Later Claude/Codex/agent sessions reuse the same
+    DB, so the opening `Read AGENTS/README/navigation` pass is not cold again.
+    """
+    if not project_dir:
+        return {"status": "skipped", "reason": "missing_project_dir"}
+    try:
+        root = _project_root_for(project_dir)
+        if not _is_github_project(root):
+            return {"status": "skipped", "reason": "not_github_project", "project_dir": str(root)}
+        norm_project = _normalize_path(str(root))
+        state_baseline, state_hot, had_state = _project_state_paths(norm_project)
+        baseline = _project_baseline_paths(root)
+        hint_paths = _project_hint_paths(root)
+        existing_hot = _project_existing_hot_paths(norm_project, root)
+        candidates = _dedupe_existing_paths(
+            [*baseline, *hint_paths, *state_baseline, *state_hot, *existing_hot],
+            max(1, int(max_files or 1)),
+            root,
+        )
+        agent = _normalize_agent(source_agent)
+        if agent == "unknown":
+            agent = _normalize_agent(os.environ.get("WIZARD_AGENT")) or "unknown"
+        warmed: list[dict[str, Any]] = []
+        counts = {"stored": 0, "existing": 0, "skipped": 0}
+        for path in candidates:
+            status, nbytes = _store_project_read(path, str(root), agent)
+            if status == "stored":
+                counts["stored"] += 1
+            elif status == "existing":
+                counts["existing"] += 1
+            else:
+                counts["skipped"] += 1
+            warmed.append({"path": path, "status": status, "bytes": nbytes})
+
+        now = time.time()
+        hot_paths = _dedupe_existing_paths([*existing_hot, *state_hot, *candidates], max_files, root)
+        c = _conn()
+        c.execute(
+            """
+            INSERT INTO project_cache_state(
+                project_dir, display_name, repo_root, remote_url,
+                first_seen_at, last_warmed_at, warm_count,
+                baseline_paths, hot_paths, last_agent, last_session
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+            ON CONFLICT(project_dir) DO UPDATE SET
+                display_name = excluded.display_name,
+                repo_root = excluded.repo_root,
+                remote_url = excluded.remote_url,
+                last_warmed_at = excluded.last_warmed_at,
+                warm_count = project_cache_state.warm_count + 1,
+                baseline_paths = excluded.baseline_paths,
+                hot_paths = excluded.hot_paths,
+                last_agent = excluded.last_agent,
+                last_session = excluded.last_session
+            """,
+            (
+                norm_project,
+                root.name,
+                str(root),
+                _read_git_remote(root),
+                now,
+                now,
+                json.dumps(baseline, ensure_ascii=False),
+                json.dumps(hot_paths, ensure_ascii=False),
+                agent,
+                _detect_session_scope(),
+            ),
+        )
+        return {
+            "status": "ok",
+            "project_dir": str(root),
+            "first_warm": not had_state,
+            "candidate_count": len(candidates),
+            "stored": counts["stored"],
+            "existing": counts["existing"],
+            "skipped": counts["skipped"],
+            "paths": warmed,
+            "prompt_hash": hashlib.sha1(prompt.encode("utf-8", "ignore")).hexdigest()[:12] if prompt else "",
+        }
+    except Exception as exc:
+        return {"status": "error", "error": type(exc).__name__}
+
+
+def project_cache_projects(limit: int = 20) -> list[dict[str, Any]]:
+    try:
+        rows = _conn().execute(
+            """
+            SELECT project_dir, display_name, remote_url, first_seen_at,
+                   last_warmed_at, warm_count, baseline_paths, hot_paths,
+                   last_agent, last_session
+            FROM project_cache_state
+            ORDER BY last_warmed_at DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit or 1)),),
+        ).fetchall()
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        (project, name, remote, first_seen, last_warmed, warm_count,
+         baseline, hot, agent, session) = row
+        out.append({
+            "project_dir": project,
+            "display_name": name,
+            "remote_url": remote or "",
+            "first_seen_at": first_seen,
+            "last_warmed_at": last_warmed,
+            "warm_count": warm_count,
+            "baseline_count": len(_decode_path_list(baseline)),
+            "hot_count": len(_decode_path_list(hot)),
+            "last_agent": agent,
+            "last_session": session or "",
+        })
+    return out
+
+
 def put(
     key: str,
     tool_name: str,
@@ -741,7 +1296,7 @@ def put(
     source_agent: Optional[str] = None,
     session_scope: Optional[str] = None,
     source_trust: Optional[str] = None,
-) -> None:
+) -> bool:
     try:
         # Phase C (2026-04-19) size-aware write gate. Mirrors the check
         # already performed by posttool_cache_hook.should_store() so
@@ -765,9 +1320,9 @@ def put(
             score = hit_prob_score(tool_name, project_dir)
             if score < _HIT_PROB_THRESHOLD:
                 record_miss_reason(
-                    tool_name, "disabled_for_tool", tag="size_gate"
+                    tool_name, "skip_size_gate", tag="size_gate", key=key
                 )
-                return
+                return False
         now = time.time()
         deps_records: list[dict] = []
         if file_deps:
@@ -820,8 +1375,9 @@ def put(
             c.execute("ROLLBACK")
             raise
         _maybe_evict()
+        return True
     except Exception:
-        pass
+        return False
 
 
 def _bump_invalidations(n: int) -> None:
@@ -1083,11 +1639,12 @@ def miss_reason_stats(since_days: int = 7) -> dict:
       - ttl_expired dominates → raise TTL for that tool
       - file_dep_changed dominates Read → narrow dep tracking
       - disabled_for_tool dominates Bash → expand _BASH_WHITELIST
-      - no_entry dominates Grep → the tool isn't repeatable in practice; expected
+      - no_entry dominates Grep with high repeat fingerprints → improve
+        canonicalization or store policy before raising TTL
 
-    Phase C: also reports ``by_tag`` counts so we can see how much of
-    ``disabled_for_tool`` traffic is structural (size_gate / full_clear_blocked)
-    versus legitimate whitelist misses.
+    Also reports ``by_tag`` / ``by_reason_tag`` counts and salted repeat
+    fingerprints. Fingerprints prove repeat shape/key behavior without storing
+    raw Grep patterns or paths.
     """
     try:
         c = _conn()
@@ -1102,22 +1659,53 @@ def miss_reason_stats(since_days: int = 7) -> dict:
             """,
             (cutoff,),
         ).fetchall()
+        repeat_rows = c.execute(
+            """
+            SELECT tool_name, reason, COALESCE(tag, '') AS tag, key_hash, COUNT(*) AS n
+            FROM cache_miss_reasons
+            WHERE ts >= ? AND key_hash IS NOT NULL
+            GROUP BY tool_name, reason, tag, key_hash
+            HAVING COUNT(*) > 1
+            ORDER BY n DESC, tool_name, reason
+            LIMIT 50
+            """,
+            (cutoff,),
+        ).fetchall()
         per_tool: dict = {}
         by_reason: dict = {r: 0 for r in _MISS_REASONS}
         by_tag: dict = {}
-        total = 0
+        by_reason_tag: dict = {}
+        total_events = 0
+        total_misses = 0
         for tool, reason, tag, n in rows:
             bucket = per_tool.setdefault(tool, {})
             bucket[reason] = bucket.get(reason, 0) + n
             by_reason[reason] = by_reason.get(reason, 0) + n
             if tag:
                 by_tag[tag] = by_tag.get(tag, 0) + n
-            total += n
+                reason_bucket = by_reason_tag.setdefault(reason, {})
+                reason_bucket[tag] = reason_bucket.get(tag, 0) + n
+            total_events += n
+            if reason not in _STORE_EVENT_REASONS:
+                total_misses += n
+        repeat_fingerprints = [
+            {
+                "tool_name": tool,
+                "reason": reason,
+                "tag": tag or None,
+                "key_hash": key_hash,
+                "count": int(n),
+            }
+            for tool, reason, tag, key_hash, n in repeat_rows
+        ]
         return {
             "window_days": since_days,
-            "total_misses_logged": total,
+            "total_misses_logged": total_misses,
+            "total_events_logged": total_events,
             "by_reason": by_reason,
             "by_tag": by_tag,
+            "by_reason_tag": by_reason_tag,
+            "repeat_fingerprints": repeat_fingerprints,
             "per_tool": per_tool,
         }
     except Exception as exc:
@@ -1264,6 +1852,7 @@ def stats(since_days: int = 7, agent: Optional[str] = None,
                 {"tool": t, "entries": n, "hits": h or 0, "bytes": b or 0}
                 for (t, n, h, b) in per_tool_rows
             ],
+            "project_cache": project_cache_projects(),
             "top_keys": [
                 {
                     "tool": t,
