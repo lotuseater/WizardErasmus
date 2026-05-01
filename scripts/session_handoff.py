@@ -1083,16 +1083,46 @@ def build_resume_command(
 DEFAULT_VISIBLE_TERMINAL_WINDOW = "WizardLoopSessions"
 
 
-def _default_wizard_pwsh_launcher() -> str:
-    explicit = os.environ.get("WIZARD_PWSH_LAUNCHER", "").strip()
+def _default_wizard_pwsh_exe() -> str:
+    explicit = os.environ.get("WIZARD_PWSH_EXE", "").strip()
     if explicit:
         return explicit
+    legacy_launcher = os.environ.get("WIZARD_PWSH_LAUNCHER", "").strip()
+    if legacy_launcher:
+        launcher_path = Path(legacy_launcher)
+        if launcher_path.suffix.casefold() == ".exe":
+            return legacy_launcher
+        sibling_pwsh = launcher_path.with_name("pwsh.exe")
+        if launcher_path.name.casefold() == "wizard-pwsh.cmd" and sibling_pwsh.is_file():
+            return str(sibling_pwsh)
     userprofile = os.environ.get("USERPROFILE", "")
     if userprofile:
-        candidate = Path(userprofile) / "bin" / "wizard-pwsh.cmd"
+        candidate = (
+            Path(userprofile)
+            / "Documents"
+            / "GitHub"
+            / "PowerShell"
+            / "src"
+            / "powershell-win-core"
+            / "bin"
+            / "Release"
+            / "net11.0"
+            / "win7-x64"
+            / "publish"
+            / "pwsh.exe"
+        )
+        if candidate.is_file():
+            return str(candidate)
+        candidate = Path(userprofile) / "bin" / "pwsh.exe"
         if candidate.is_file():
             return str(candidate)
     return "pwsh"
+
+
+def _wizard_pwsh_child_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["WIZARD_PWSH_CONTROL"] = "1"
+    return env
 
 
 def _windows_terminal_command(
@@ -1105,11 +1135,16 @@ def _windows_terminal_command(
     command_text = subprocess.list2cmdline(list(command))
     if not keep_open:
         command_text = f"& {command_text}; exit 0"
-    shell_args = [_default_wizard_pwsh_launcher()]
+    shell_args = [_default_wizard_pwsh_exe()]
     if keep_open:
         shell_args.append("-NoExit")
     shell_args.extend(["-Command", command_text])
     return ["wt.exe", "-w", window_name, "new-tab", "-d", cwd, *shell_args]
+
+
+def _windows_new_console_command(command: Sequence[str]) -> list[str]:
+    command_text = subprocess.list2cmdline(list(command))
+    return [_default_wizard_pwsh_exe(), "-NoExit", "-Command", command_text]
 
 
 def launch_resume(
@@ -1135,6 +1170,8 @@ def launch_resume(
     launch_command = (
         _windows_terminal_command(command, cwd, window_name=terminal_window, keep_open=not loop)
         if visible_terminal and os.name == "nt"
+        else _windows_new_console_command(command)
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE")
         else command
     )
     result = {
@@ -1148,14 +1185,13 @@ def launch_resume(
     if dry_run:
         return result
     kwargs: dict[str, Any] = {"cwd": cwd or None}
+    if os.name == "nt":
+        kwargs["env"] = _wizard_pwsh_child_env()
     if visible_terminal and os.name == "nt":
         proc = subprocess.Popen(launch_command, **kwargs)
         result["pid"] = proc.pid
         return result
     if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
-        command_text = subprocess.list2cmdline(list(command))
-        launch_command = ["powershell.exe", "-NoExit", "-Command", command_text]
-        result["launch_command"] = launch_command
         kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
     proc = subprocess.Popen(launch_command, **kwargs)
     result["pid"] = proc.pid

@@ -342,8 +342,8 @@ def test_build_resume_loop_command_rejects_managed_sidecar_without_resume_target
 
 
 def test_windows_terminal_launch_command_preserves_argv_boundaries(monkeypatch):
-    launcher = r"C:\Tools\wizard-pwsh.cmd"
-    monkeypatch.setenv("WIZARD_PWSH_LAUNCHER", launcher)
+    launcher = r"C:\Tools\pwsh.exe"
+    monkeypatch.setenv("WIZARD_PWSH_EXE", launcher)
     command = session_handoff._windows_terminal_command(
         ["codex", "resume", "019d-test", "loop"],
         r"C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus",
@@ -355,11 +355,32 @@ def test_windows_terminal_launch_command_preserves_argv_boundaries(monkeypatch):
 
 
 def test_windows_terminal_launch_command_can_keep_non_loop_tabs_open(monkeypatch):
-    launcher = r"C:\Tools\wizard-pwsh.cmd"
-    monkeypatch.setenv("WIZARD_PWSH_LAUNCHER", launcher)
+    launcher = r"C:\Tools\pwsh.exe"
+    monkeypatch.setenv("WIZARD_PWSH_EXE", launcher)
     command = session_handoff._windows_terminal_command(["codex", "resume", "019d-test"], r"C:\Repo")
 
     assert command[6:] == [launcher, "-NoExit", "-Command", "codex resume 019d-test"]
+
+
+def test_windows_new_console_launch_uses_custom_pwsh_not_stock_powershell(monkeypatch):
+    launcher = r"C:\Tools\pwsh.exe"
+    monkeypatch.setenv("WIZARD_PWSH_EXE", launcher)
+
+    command = session_handoff._windows_new_console_command(["codex", "resume", "019d-test"])
+
+    assert command == [launcher, "-NoExit", "-Command", "codex resume 019d-test"]
+    assert "powershell.exe" not in command
+
+
+def test_legacy_wizard_pwsh_cmd_launcher_resolves_to_sibling_exe(monkeypatch, tmp_path):
+    launcher = tmp_path / "wizard-pwsh.cmd"
+    pwsh = tmp_path / "pwsh.exe"
+    launcher.write_text("@echo off\n", encoding="utf-8")
+    pwsh.write_text("", encoding="utf-8")
+    monkeypatch.delenv("WIZARD_PWSH_EXE", raising=False)
+    monkeypatch.setenv("WIZARD_PWSH_LAUNCHER", str(launcher))
+
+    assert session_handoff._default_wizard_pwsh_exe() == str(pwsh)
 
 
 def test_windows_terminal_launch_command_allows_named_tab_window():
