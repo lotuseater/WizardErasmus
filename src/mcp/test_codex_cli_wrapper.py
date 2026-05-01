@@ -660,6 +660,20 @@ def test_resolve_real_codex_executable_prefers_env_override(monkeypatch, tmp_pat
     assert resolved == override
 
 
+def test_resolve_real_codex_executable_prefers_native_over_cmd_override(monkeypatch, tmp_path):
+    shim = tmp_path / "codex.cmd"
+    native = tmp_path / "codex.exe"
+    shim.write_text("", encoding="utf-8")
+    native.write_text("", encoding="utf-8")
+    monkeypatch.setattr(codex_cli_wrapper.os, "name", "nt")
+    monkeypatch.setenv("WIZARD_CODEX_REAL_EXE", str(shim))
+    monkeypatch.setenv("WIZARD_CODEX_STANDARD_NPM_NATIVE_EXE", str(native))
+
+    resolved = codex_cli_wrapper.resolve_real_codex_executable()
+
+    assert resolved == native
+
+
 def test_build_windows_command_wraps_cmd_shim(monkeypatch):
     monkeypatch.setattr(codex_cli_wrapper.os, "name", "nt")
 

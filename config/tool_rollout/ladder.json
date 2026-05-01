@@ -14,7 +14,10 @@
     "codex_history_report",
     "memory_hygiene_report",
     "cache_hotspots",
-    "cache_stats"
+    "cache_stats",
+    "first_moves_predict",
+    "first_moves_logic_advice",
+    "first_moves_stats"
   ],
   "safe_filtered_promotion_candidate_tools": [
     "kb_status",
@@ -31,7 +34,10 @@
     "codex_history_report",
     "memory_hygiene_report",
     "cache_hotspots",
-    "cache_stats"
+    "cache_stats",
+    "first_moves_predict",
+    "first_moves_logic_advice",
+    "first_moves_stats"
   ],
   "safe_filtered_visual_inspection_tools": [
     "dab_find_window",
@@ -223,6 +229,43 @@
       },
       "new_tool_canary": "Use cache_stats and summarize the hit or miss picture in one line.",
       "micro_task_canary": "Use cache_stats and say whether the cache is active."
+    },
+    {
+      "id": "first_moves_predict",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "first_moves_predict",
+      "tool_args": {
+        "project_root": ".",
+        "prompt": "study this repo before broad exploration",
+        "use_embedding": false
+      },
+      "new_tool_canary": "Use first_moves_predict for the current repo and list the top two suggested reads.",
+      "micro_task_canary": "Use first_moves_predict with use_embedding=false and say whether it returns ranked moves."
+    },
+    {
+      "id": "first_moves_stats",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "first_moves_stats",
+      "tool_args": {
+        "project_root": "."
+      },
+      "new_tool_canary": "Use first_moves_stats for the current repo and summarize whether hit data exists.",
+      "micro_task_canary": "Use first_moves_stats and say whether a first_moves DB exists."
+    },
+    {
+      "id": "first_moves_logic_advice",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "first_moves_logic_advice",
+      "tool_args": {
+        "project_root": ".",
+        "prompt": "study this repo before broad exploration",
+        "logic_mode": "cached"
+      },
+      "new_tool_canary": "Use first_moves_logic_advice for the current repo and summarize whether cached logic advice returns candidates.",
+      "micro_task_canary": "Use first_moves_logic_advice with logic_mode=cached and say whether it returns advice."
     },
     {
       "id": "codex_preflight",

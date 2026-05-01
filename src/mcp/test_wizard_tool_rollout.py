@@ -19,7 +19,8 @@ READ_MOSTLY_BASELINE = (
     "kb_status,search_symbols,smart_context,recall_lessons,"
     "get_project_notes,recall_procedure,cognitive_pulse,prepare_context,"
     "error_diagnosis,tool_usage_stats,project_detect,codex_history_report,"
-    "memory_hygiene_report,cache_hotspots,cache_stats"
+    "memory_hygiene_report,cache_hotspots,cache_stats,"
+    "first_moves_predict,first_moves_logic_advice,first_moves_stats"
 )
 
 
@@ -229,7 +230,9 @@ def test_install_and_rollback_system_wrapper(monkeypatch, tmp_path):
     ])
     assert rc == 0
     assert (wrapper_dir / "codex.cmd").exists()
+    assert (wrapper_dir / "codex.ps1").exists()
     assert (wrapper_dir / "codex-agent.cmd").exists()
+    assert (wrapper_dir / "codex-agent.ps1").exists()
     installed_settings = json.loads(settings_path.read_text(encoding="utf-8"))
     assert installed_settings["chatgpt.cliExecutable"] == str(wrapper_dir / "codex.cmd")
     assert user_path_state["value"].split(os.pathsep)[0] == str(wrapper_dir.resolve())
@@ -239,6 +242,7 @@ def test_install_and_rollback_system_wrapper(monkeypatch, tmp_path):
     assert env_payload["WIZARD_CODEX_WRAPPER_MODE"] == "system"
     assert env_payload["WIZARD_CODEX_DISABLE_PREFLIGHT"] == "1"
     assert "--agent-bridge" in (wrapper_dir / "codex-agent.cmd").read_text(encoding="utf-8")
+    assert "--agent-bridge" in (wrapper_dir / "codex-agent.ps1").read_text(encoding="utf-8")
 
     rc = MODULE.main([
         "rollback-system-wrapper",
@@ -249,6 +253,8 @@ def test_install_and_rollback_system_wrapper(monkeypatch, tmp_path):
     assert rolled_back_settings == {"window.zoomLevel": 1}
     assert user_path_state["value"] == r"C:\Windows\System32;C:\Users\Oleh\.dotnet\tools"
     assert not (wrapper_dir / "codex-agent.cmd").exists()
+    assert not (wrapper_dir / "codex-agent.ps1").exists()
+    assert not (wrapper_dir / "codex.ps1").exists()
 
 
 def test_fresh_shell_codex_probe_parses_wrapper_first(monkeypatch, tmp_path):

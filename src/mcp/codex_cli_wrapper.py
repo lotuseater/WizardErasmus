@@ -435,10 +435,28 @@ def _search_editor_extension_binary() -> Path | None:
     return best_candidate
 
 
+def _existing_env_path(name: str) -> Path | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    try:
+        if candidate.is_file():
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
 def resolve_real_codex_executable() -> Path:
     override = os.environ.get("WIZARD_CODEX_REAL_EXE")
     if override:
-        return Path(override).expanduser()
+        candidate = Path(override).expanduser()
+        if os.name == "nt" and _needs_cmd_wrapper(candidate):
+            native = _existing_env_path("WIZARD_CODEX_STANDARD_NPM_NATIVE_EXE")
+            if native is not None:
+                return native
+        return candidate
 
     path_candidate = _search_path_for_codex()
     if path_candidate:
