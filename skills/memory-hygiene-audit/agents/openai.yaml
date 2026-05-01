@@ -1,4 +1,4 @@
-# skill_md_sha256: 3a2443cbd695f5a278ff4305bd7c131e54047636d82635e427a2d8ce0d452cb5
+# skill_md_sha256: 7c7e663d1156dcbdec946178f32807f31226e36abb67e7fba2eb57cfac22addc
 display_name: Memory Hygiene Audit
 short_description: Audit memory drift, duplicates, orphan notes, and episodic imbalance
 default_prompt: Use this skill to audit Codex or Wizard memory hygiene and propose safe cleanup or promotion steps

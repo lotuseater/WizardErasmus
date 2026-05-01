@@ -1,4 +1,4 @@
-# skill_md_sha256: 0c519fe6b13780dde802b2280b4b64d50a4efb743b7c82a211f06927e03d872b
+# skill_md_sha256: 57eefc15b5e12799033ca1f0366c3e01a2a3f7aab53a98dd2b951eb131f70c34
 display_name: Visual App Inspector
 short_description: Inspect live desktop app instances, restored sessions, and cross-surface GUI state before trusting saved artifacts.
 default_prompt: Inspect the real app instance or restored session first, prefer any app-native harness, compare live UI against wrapper and console state, and isolate crashes or cross-session contamination with fresh evidence.

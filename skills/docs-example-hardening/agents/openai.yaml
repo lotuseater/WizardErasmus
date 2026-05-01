@@ -1,4 +1,4 @@
-# skill_md_sha256: ff928e9d6bec7389bfdd37cbeec7ae02e567eeca7588273734dacb53b2f06e79
+# skill_md_sha256: 4ace36b0d3d6bcc7e203e5784d59cfb2d598c3fd0ee5720d2ef64a0dcbef5dcd
 display_name: Docs Example Hardening
 short_description: Make README and docs examples match the real working command path.
 default_prompt: Run the documented example exactly as written, fix the real issue it exposes, then harden the docs and examples.

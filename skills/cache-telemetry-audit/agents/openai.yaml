@@ -1,4 +1,4 @@
-# skill_md_sha256: d8497f3c4d0e6863add2dfa18ea94d6277ea4aa4508d86e2f75e596c1245f7b5
+# skill_md_sha256: 8f6c61ec5615229876a4362846a527e6e8c7922495e29741d540ac41827347eb
 display_name: Cache Telemetry Audit
 short_description: Audit cache hit and miss telemetry to choose safe next improvements
 default_prompt: Use this skill to analyze cache telemetry, separate real hotspots from noise, and recommend the next safe cache changes

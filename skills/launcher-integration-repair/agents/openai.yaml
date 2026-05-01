@@ -1,4 +1,4 @@
-# skill_md_sha256: bd6ef8945641887a75fc2f7754273747a8a04774fd729af09cb992f99143b117
+# skill_md_sha256: 378da4545102b1ebec10bd1490ba2a8c7cc53fab99e116c454fee3dd8f62adec
 display_name: Launcher Integration Repair
 short_description: Repair the real Codex or editor launch chain, settings, and wrapper wiring.
 default_prompt: Inspect the real Codex launch chain, identify the broken integration point, and fix the user-facing launcher path.

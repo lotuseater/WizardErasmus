@@ -1,4 +1,4 @@
-# skill_md_sha256: 7f2a92eae7c64b929ab7d770a9ab4d4744c50eeb226c578323856c38047a37e3
+# skill_md_sha256: 7bd3da9a6b112786ad903cbcdf429744929b95da4d45543169066ed194b41e5b
 display_name: Review To Findings
 short_description: Turn reviews of code, commits, or another agent’s work into concrete findings and notes.
 default_prompt: Review the relevant changes, list the concrete findings first, and save a repo-visible Markdown note if the task asks for one.
