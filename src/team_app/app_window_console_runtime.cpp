@@ -90,6 +90,22 @@ unsigned long envDelayMs(const char* name) {
     }
 }
 
+unsigned long long envUnsignedLongLongOrDefaultLocal(const char* name,
+                                                     unsigned long long fallback) {
+    if (!name) {
+        return fallback;
+    }
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    try {
+        return std::stoull(raw);
+    } catch (...) {
+        return fallback;
+    }
+}
+
 bool terminateProcessByPidLocal(unsigned int pid, DWORD timeout_ms) {
     if (pid == 0) {
         return true;
@@ -184,9 +200,10 @@ bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_
     mutable_cmd.push_back(L'\0');
 
     std::map<std::wstring, std::wstring> env_overrides;
-    const std::string child_prefix = trimCopy(automation_prefix).empty()
-        ? std::string("_auto_gui_wrapper_console")
-        : trimCopy(automation_prefix) + "_console";
+    const std::string configured_child_prefix = trimCopy(automation_prefix);
+    const std::string child_prefix = configured_child_prefix.empty()
+        ? team_app::buildWrapperConsoleAutomationPrefix("", wrapper_parent_pid)
+        : configured_child_prefix;
     const std::filesystem::path child_dir_name =
         std::filesystem::u8path("wrapper_console_" +
                                 std::to_string(wrapper_parent_pid));
@@ -541,6 +558,7 @@ void AppWindow::reconnectConsoleRuntime(const std::string& reason) {
     appendRunLogEvent("console_wrapper_reconnect_requested", reason);
     closeOwnedConsoleRuntime();
     console_runtime_launch_failed_ = false;
+    console_profile_sync_needed_on_connect_ = true;
     initializeConsoleWrapperMode();
 }
 
@@ -689,11 +707,17 @@ void AppWindow::syncConsoleStartupProfileFromUi() {
     console_profile_sync_pending_ = true;
     console_profile_sync_needed_on_connect_ = false;
     console_last_profile_sync_retry_tick_ = static_cast<unsigned long long>(GetTickCount64());
-    // 30s instead of 5s: the post-trust handshake spawns a console runtime
-    // that may still be initializing its automation poller when the GUI
-    // pushes the startup profile, and a 5s budget is too tight for the
-    // common case (TestMultiWorkerFileWriteWorkflow flake repro).
-    if (!sendCommandToConsoleRuntime(command, 30000, response, error) ||
+    const unsigned long long profile_sync_timeout_ms =
+        envUnsignedLongLongOrDefaultLocal(
+            "WIZARD_TEAM_APP_CONSOLE_PROFILE_SYNC_TIMEOUT_MS",
+            5000ULL);
+    // Keep each UI-thread attempt short; transient startup lag is handled by
+    // the retry path below instead of blocking wrapper automation for 30s.
+    if (!sendCommandToConsoleRuntime(
+            command,
+            static_cast<unsigned long>(profile_sync_timeout_ms),
+            response,
+            error) ||
         response.value("status", std::string{}) != "ok") {
         // Treat target-instance timeouts as transient too — the runtime is
         // alive (we just spawned it) but its automation loop has not yet

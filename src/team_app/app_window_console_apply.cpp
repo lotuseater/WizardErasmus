@@ -706,9 +706,14 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         }
     }
 
+    nlohmann::json default_profile_state =
+        jsonObjectValueOr(snapshot, "default_profile");
+    if (default_profile_state.is_object()) {
+        default_profile_state.erase("user_explicit");
+    }
     nlohmann::json profile_state = {
         {"team_mode", jsonStringValueOr(snapshot, "team_mode")},
-        {"default_profile", jsonObjectValueOr(snapshot, "default_profile")},
+        {"default_profile", default_profile_state},
         {"fenrus_launcher_selection",
          jsonStringValueOr(snapshot, "fenrus_launcher_selection", "default")},
         {"fenrus_launcher_follows_shared_profile",

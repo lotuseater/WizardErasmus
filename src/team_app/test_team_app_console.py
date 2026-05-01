@@ -15,7 +15,9 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
         client = AutomationClient(prefix)
         try:
             wait_for_active_instance(
-                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+                lambda entry: entry.get("runtime_mode") == "console"
+                and entry.get("wrapper_parent_pid") == proc.pid
+                and str(entry.get("automation_prefix", "")).startswith(f"{prefix}_console"),
                 PIPELINE_TIMEOUT,
                 "hidden console runtime never appeared in the beacon",
             )
@@ -23,6 +25,7 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             prompt = f"Please inspect {project_dir} and continue the work there."
             self.assertEqual(client.ui_set_text("prompt", prompt)["status"], "ok")
             self.assertEqual(client.ui_click("go")["status"], "ok")
+            approve_trust_if_prompted(client, timeout=PIPELINE_TIMEOUT)
             client.wait_for_chat_text(f"Target project: {project_dir}", PIPELINE_TIMEOUT)
             client.wait_for_chat_text("Erasmus is creating the initial plan.", PIPELINE_TIMEOUT)
             chat = client.get_chat()
@@ -81,7 +84,7 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
         prefix = make_automation_prefix("gui_wrapper_close")
         proc = launch_app(automation_prefix=prefix)
         client = AutomationClient(prefix)
-        child_prefix = f"{prefix}_console"
+        child_prefix = wrapper_console_prefix(prefix, proc.pid)
         try:
             wait_for_active_instance(
                 lambda entry: entry.get("automation_prefix") == child_prefix,
@@ -119,7 +122,7 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
     def test_force_killing_gui_also_kills_hidden_console(self):
         prefix = make_automation_prefix("gui_wrapper_force_kill")
         proc = launch_app(automation_prefix=prefix)
-        child_prefix = f"{prefix}_console"
+        child_prefix = wrapper_console_prefix(prefix, proc.pid)
         try:
             child_entry = wait_for_active_instance(
                 lambda entry: str(entry.get("automation_prefix", "")).startswith(child_prefix),
@@ -148,7 +151,7 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
         prefix = make_automation_prefix("gui_wrapper_snapshot_stale")
         proc = launch_app(automation_prefix=prefix)
         client = AutomationClient(prefix)
-        child_prefix = f"{prefix}_console"
+        child_prefix = wrapper_console_prefix(prefix, proc.pid)
         try:
             child_entry = wait_for_active_instance(
                 lambda entry: str(entry.get("automation_prefix", "")).startswith(child_prefix),
@@ -188,21 +191,21 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             clean_auto_files(prefix)
             clean_auto_files(child_prefix)
 
-    def test_gui_launch_cleans_up_stale_hidden_console_with_same_prefix(self):
+    def test_gui_launch_uses_wrapper_specific_hidden_console_prefix(self):
         if not self.CONSOLE_EXE.exists():
             raise unittest.SkipTest(
                 f"{self.CONSOLE_EXE} not built; run cmake --build build first"
             )
 
         prefix = make_automation_prefix("gui_wrapper_stale_child_cleanup")
-        child_prefix = f"{prefix}_console"
-        stale_artifact_dir = artifact_dir_for(child_prefix) / "stale_child" / "transient"
-        stale_run_dir = run_artifact_dir_for(child_prefix) / "stale_child" / "runs"
+        stale_child_prefix = f"{prefix}_console"
+        stale_artifact_dir = artifact_dir_for(stale_child_prefix) / "stale_child" / "transient"
+        stale_run_dir = run_artifact_dir_for(stale_child_prefix) / "stale_child" / "runs"
         stale_artifact_dir.mkdir(parents=True, exist_ok=True)
         stale_run_dir.mkdir(parents=True, exist_ok=True)
 
         stale_env = os.environ.copy()
-        stale_env["WIZARD_TEAM_APP_AUTOMATION_PREFIX"] = child_prefix
+        stale_env["WIZARD_TEAM_APP_AUTOMATION_PREFIX"] = stale_child_prefix
         stale_env["WIZARD_TEAM_APP_HEADLESS_PROMPTS"] = "1"
         stale_env["WIZARD_TEAM_APP_KEEP_AUTOMATION_ARTIFACTS"] = "1"
         stale_env["WIZARD_TEAM_APP_TEMP_DIR"] = str(stale_artifact_dir)
@@ -224,33 +227,32 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
                 PIPELINE_TIMEOUT,
                 "stale hidden console never appeared in the beacon",
             )
-            self.assertEqual(stale_entry.get("automation_prefix"), child_prefix)
+            self.assertEqual(stale_entry.get("automation_prefix"), stale_child_prefix)
 
             proc = launch_app(automation_prefix=prefix)
+            child_prefix = wrapper_console_prefix(prefix, proc.pid)
             new_child = wait_for_active_instance(
                 lambda entry: entry.get("automation_prefix") == child_prefix and entry.get("pid") != stale_proc.pid,
                 PIPELINE_TIMEOUT,
-                "new hidden console runtime never appeared after stale-child cleanup",
-            )
-            wait_for_process_exit(
-                stale_proc.pid,
-                PIPELINE_TIMEOUT,
-                "stale hidden console survived GUI startup cleanup",
+                "new hidden console runtime never appeared with wrapper-specific prefix",
             )
             self.assertNotEqual(new_child.get("pid"), stale_proc.pid)
+            self.assertNotEqual(new_child.get("automation_prefix"), stale_child_prefix)
         finally:
             if proc is not None and proc.poll() is None:
                 kill_app(proc)
             if stale_proc.poll() is None:
                 kill_app(stale_proc, cooldown=0.0)
             clean_auto_files(prefix)
-            clean_auto_files(child_prefix)
+            clean_auto_files(stale_child_prefix)
+            if proc is not None:
+                clean_auto_files(wrapper_console_prefix(prefix, proc.pid))
 
     def test_gui_restarts_hidden_console_after_child_exit_before_submit(self):
         prefix = make_automation_prefix("gui_wrapper_child_restart")
         proc = launch_app(automation_prefix=prefix, keep_artifacts=True)
         client = AutomationClient(prefix)
-        child_prefix = f"{prefix}_console"
+        child_prefix = wrapper_console_prefix(prefix, proc.pid)
         try:
             wait_for_wrapper_snapshot_ready(client)
             configure_fake_codex_backend(client)
@@ -270,6 +272,7 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
 
             self.assertEqual(client.ui_set_text("prompt", "hej")["status"], "ok")
             self.assertEqual(client.ui_click("go")["status"], "ok")
+            approve_trust_if_prompted(client, timeout=PIPELINE_TIMEOUT)
 
             new_child = wait_for_active_instance(
                 lambda entry: entry.get("automation_prefix") == child_prefix
@@ -288,7 +291,7 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
                 "replacement hidden console runtime never advanced beyond planning",
             )
 
-            restore_state_path = run_artifact_dir_for(child_prefix) / "session_restore.json"
+            restore_state_path = Path(new_child["run_artifact_dir"]) / "session_restore.json"
             deadline = time.time() + PIPELINE_TIMEOUT
             payload = {}
             while time.time() < deadline:
@@ -370,6 +373,7 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             configure_fake_codex_backend(client, team_mode="agent")
             self.assertEqual(client.ui_set_text("prompt", "hej")["status"], "ok")
             self.assertEqual(client.ui_click("go")["status"], "ok")
+            approve_trust_if_prompted(client, timeout=PIPELINE_TIMEOUT)
             client.wait_for(
                 lambda state: state.get("phase") in ("execution", "validation", "complete"),
                 PIPELINE_TIMEOUT,
@@ -397,32 +401,14 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             self.assertTrue(gui_preview, gui_inspect)
             self.assertTrue(gui_inspect.get("session_preview_rev"))
 
-            child = AutomationClient(child_prefix)
-            deadline = time.time() + PIPELINE_TIMEOUT
-            child_preview = {}
-            last_exc: Exception | None = None
-            while time.time() < deadline:
-                try:
-                    child_inspect = child.send(
-                        "inspect",
-                        timeout=1.5,
-                        include_chat=True,
-                        include_summary=True,
-                        include_session_preview=True,
-                        include_terminals=True,
-                    )
-                except TimeoutError as exc:
-                    last_exc = exc
-                    time.sleep(POLL_INTERVAL)
-                    continue
-                child_preview = child_inspect.get("session_preview") or {}
-                if child_preview:
-                    break
-                time.sleep(POLL_INTERVAL)
-            if not child_preview:
-                if last_exc is not None:
-                    raise last_exc
-                raise AssertionError("hidden console never returned session_preview")
+            child = connect_hidden_console_runtime(
+                proc,
+                prefix,
+                "hidden console runtime never appeared in the beacon",
+            )
+            child_prefix = child.automation_prefix
+            child_preview = child.session_preview(timeout=PIPELINE_TIMEOUT)
+            self.assertTrue(child_preview, "hidden console never returned session_preview")
 
             self.assertEqual(gui_preview.get("selected_agent_id"), child_preview.get("selected_agent_id"))
             self.assertEqual(
@@ -510,7 +496,9 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
         capture_path = run_artifact_dir_for(prefix) / "single_agent_terminal_capture.json"
         try:
             wait_for_active_instance(
-                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+                lambda entry: entry.get("runtime_mode") == "console"
+                and entry.get("wrapper_parent_pid") == proc.pid
+                and str(entry.get("automation_prefix", "")).startswith(f"{prefix}_console"),
                 PIPELINE_TIMEOUT,
                 "hidden console runtime never appeared in the beacon",
             )
@@ -518,6 +506,7 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             configure_fake_codex_backend(client, team_mode="agent")
             self.assertEqual(client.ui_set_text("prompt", "hej")["status"], "ok")
             self.assertEqual(client.ui_click("go")["status"], "ok")
+            approve_trust_if_prompted(client, timeout=PIPELINE_TIMEOUT)
 
             client.wait_for(
                 lambda state: state.get("phase") in ("execution", "validation", "complete"),
@@ -560,19 +549,25 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
         prefix = make_automation_prefix("hej_complete")
         proc = launch_app(automation_prefix=prefix, keep_artifacts=True)
         client = AutomationClient(prefix)
-        restore_state_path = run_artifact_dir_for(f"{prefix}_console") / "session_restore.json"
+        restore_state_path = None
         try:
-            wait_for_active_instance(
-                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+            child_entry = wait_for_active_instance(
+                lambda entry: entry.get("runtime_mode") == "console"
+                and entry.get("wrapper_parent_pid") == proc.pid
+                and str(entry.get("automation_prefix", "")).startswith(f"{prefix}_console"),
                 PIPELINE_TIMEOUT,
                 "hidden console runtime never appeared in the beacon",
             )
+            restore_state_path = Path(child_entry["run_artifact_dir"]) / "session_restore.json"
             configure_fake_codex_backend(client)
             self.assertEqual(client.ui_set_text("prompt", "hej")["status"], "ok")
             self.assertEqual(client.ui_click("go")["status"], "ok")
+            approve_trust_if_prompted(client, timeout=PIPELINE_TIMEOUT)
 
             wait_for_active_instance(
-                lambda item: item.get("automation_prefix") == f"{prefix}_console"
+                lambda item: item.get("runtime_mode") == "console"
+                and item.get("wrapper_parent_pid") == proc.pid
+                and str(item.get("automation_prefix", "")).startswith(f"{prefix}_console")
                 and item.get("phase") == "complete",
                 PIPELINE_TIMEOUT,
                 "hidden console runtime never reached complete in the beacon",
@@ -720,6 +715,7 @@ class TestMultiInstanceIsolation(TimeoutTestCase):
 
         self.client_a.ui_set_text("prompt", "Instance A multi-instance isolation task")
         self.client_a.ui_click("go")
+        approve_trust_if_prompted(self.client_a, timeout=PIPELINE_TIMEOUT)
         self.client_a.wait_for(lambda snap: snap["agents"] >= 6, PIPELINE_TIMEOUT, "instance A did not start")
 
         snap_b = self.client_b.snapshot()
@@ -732,6 +728,7 @@ class TestMultiInstanceIsolation(TimeoutTestCase):
 
         self.client_b.ui_set_text("prompt", "Instance B multi-instance isolation task")
         self.client_b.ui_click("go")
+        approve_trust_if_prompted(self.client_b, timeout=PIPELINE_TIMEOUT)
         self.client_b.wait_for(lambda snap: snap["agents"] >= 6, PIPELINE_TIMEOUT, "instance B did not start")
 
         snap_a = self.client_a.snapshot()
@@ -773,6 +770,7 @@ class TestMultiInstanceOverlap(TimeoutTestCase):
         for client, prompt in zip(self.clients, prompts):
             self.assertEqual(client.ui_set_text("prompt", prompt)["status"], "ok")
             self.assertEqual(client.ui_click("go")["status"], "ok")
+            approve_trust_if_prompted(client, timeout=PIPELINE_TIMEOUT)
 
         active_snapshots = []
         for client in self.clients:

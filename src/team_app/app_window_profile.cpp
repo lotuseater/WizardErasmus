@@ -324,7 +324,7 @@ LaunchProfile AppWindow::buildProfileFromToolbar(bool use_default) const {
 std::string AppWindow::currentToolbarProfilePayload() const {
     const TeamRunMode run_mode =
         teamRunModeFromComboIndex(ComboBox_GetCurSel(team_mode_combo_));
-    const LaunchProfile profile = buildProfileFromToolbar(false);
+    const LaunchProfile profile = buildProfileFromToolbar(true);
     const int fenrus_index = fenrus_combo_ ? ComboBox_GetCurSel(fenrus_combo_) : 0;
     const std::string fenrus_selection = fenrus_index <= 0
         ? std::string("default")

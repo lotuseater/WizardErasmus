@@ -719,9 +719,10 @@ bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_
     mutable_cmd.push_back(L'\0');
 
     std::map<std::wstring, std::wstring> env_overrides;
-    const std::string child_prefix = trimCopy(automation_prefix).empty()
-        ? std::string("_auto_gui_wrapper_console")
-        : trimCopy(automation_prefix) + "_console";
+    const std::string configured_child_prefix = trimCopy(automation_prefix);
+    const std::string child_prefix = configured_child_prefix.empty()
+        ? team_app::buildWrapperConsoleAutomationPrefix("", wrapper_parent_pid)
+        : configured_child_prefix;
     const std::filesystem::path child_dir_name =
         std::filesystem::u8path("wrapper_console_" +
                                 std::to_string(wrapper_parent_pid));
@@ -2821,6 +2822,12 @@ void AppWindow::processStartupAutomationRequests() {
 
     if (console_wrapper_mode_ &&
         !trimCopy(pending_console_runtime_task_).empty()) {
+        if (!console_runtime_connected_ ||
+            console_profile_sync_pending_ ||
+            console_profile_sync_needed_on_connect_) {
+            startup_requests_completed_ = false;
+            return;
+        }
         const std::string task = trimCopy(pending_console_runtime_task_);
         pending_console_runtime_task_.clear();
         queueTeamCreation(task);

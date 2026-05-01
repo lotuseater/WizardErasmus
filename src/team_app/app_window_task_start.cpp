@@ -206,12 +206,18 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
                 10000,
                 response,
                 error)) {
-            if (error == "console runtime is not connected") {
+            const bool runtime_process_exited =
+                console_runtime_pid_ != 0 &&
+                !isProcessRunningPortable(console_runtime_pid_);
+            if (error == "console runtime is not connected" ||
+                runtime_process_exited) {
                 pending_console_runtime_task_ = task_utf8;
                 startup_requests_completed_ = false;
                 setStatusText(0, L"Waiting for console runtime...");
                 appendRunLogEvent("console_task_buffered",
-                                  "go_click_disconnected | prompt=" +
+                                  "go_click_disconnected | error=" +
+                                      tailExcerpt(error, 180) +
+                                      " | prompt=" +
                                       tailExcerpt(task_utf8, 220));
                 reconnectConsoleRuntime("go_click_create_team_disconnected");
                 return;

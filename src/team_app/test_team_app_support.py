@@ -511,6 +511,10 @@ def wait_for_active_instance(predicate, timeout: float, message: str) -> dict:
     raise TimeoutError(f"{message}: last={last}")
 
 
+def wrapper_console_prefix(parent_prefix: str, parent_pid: int) -> str:
+    return f"{parent_prefix}_console_{parent_pid}"
+
+
 def wait_for_active_instance_absence(predicate, timeout: float, message: str) -> None:
     deadline = time.time() + timeout
     last: list[dict] = []
