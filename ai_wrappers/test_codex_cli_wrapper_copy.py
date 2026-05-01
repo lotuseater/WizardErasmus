@@ -15,6 +15,12 @@ import pytest
 import ai_wrappers.codex_cli_wrapper_copy as wrapper_copy
 
 
+@pytest.fixture(autouse=True)
+def isolated_self_loop_markers(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_LOOP_SELF_HOSTED_HOME", str(tmp_path / "loop-markers"))
+    monkeypatch.delenv("WIZARD_LOOP_SELF_HOSTED", raising=False)
+
+
 def test_loop_argv_dispatches_to_wrapper_loop(monkeypatch):
     captured: dict = {}
 
@@ -47,6 +53,26 @@ def test_resume_loop_normalizes_child_and_loop_args(monkeypatch):
     rc = wrapper_copy.main(["resume", "loop", "--period", "60"])
     assert rc == 0
     assert captured["loop_args"] == ["--period", "60"]
+    assert captured["child_args"] == ["resume"]
+
+
+def test_loop_resume_dispatches_to_wrapper_loop(monkeypatch):
+    captured: dict = {}
+
+    def fake_run_loop(loop_args, *, child_args, env=None, **_kwargs):
+        captured["loop_args"] = list(loop_args)
+        captured["child_args"] = list(child_args)
+        return 0
+
+    def fake_delegate(argv):  # must not be called
+        raise AssertionError(f"delegate should not run for loop resume; got {argv!r}")
+
+    monkeypatch.setattr(wrapper_copy, "_run_wrapper_loop", fake_run_loop)
+    monkeypatch.setattr(wrapper_copy, "_delegate_to_original", fake_delegate)
+
+    rc = wrapper_copy.main(["loop", "resume"])
+    assert rc == 0
+    assert captured["loop_args"] == []
     assert captured["child_args"] == ["resume"]
 
 

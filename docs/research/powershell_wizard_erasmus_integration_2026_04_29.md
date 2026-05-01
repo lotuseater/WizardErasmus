@@ -28,6 +28,34 @@ WizardErasmus already benefits from this in two important places:
 
 The remaining gap is that several pieces are still generic or text-heuristic driven. PowerShell can become the structured, low-noise runtime substrate for WizardErasmus if we tighten repo adapters, session discovery, terminal semantics, signal publishing, hook warmup, and maintenance cmdlets.
 
+## 2026-04-30 Managed Terminal Update
+
+The managed-terminal launch path is now the expected default for Team App and
+loop workers. `WIZARD_USE_MANAGED_TERMINAL_CMDLET` is default-on; setting it to
+`0` is only a kill switch for debugging the legacy in-process spawn path.
+
+Implemented and verified:
+
+- `Start-WizardManagedTerminal` assigns stable hash-derived automatic Windows
+  Terminal tab colors with a much larger color space than the original fixed
+  palette, and reports `WtTabColor`.
+- Spawned shells receive an isolated `PSModuleAnalysisCachePath` unless the
+  caller explicitly supplies one.
+- WizardErasmus preserves this metadata in launcher sidecars, team-app managed
+  terminal snapshots, prompt lines, and UI hints.
+- The loop driver now lets an empty visible Codex prompt override recent
+  PowerShell control-pipe freshness, preventing controller-side status reads
+  from suppressing a required continuation nudge.
+- The Team App test launcher skips stale PowerShell publishes that do not carry
+  the required managed-terminal markers, while explicit `WIZARD_PWSH_EXE`
+  continues to win.
+- Real Codex canaries passed for both a simple byte-exact file task and the
+  five-worker story/dialog task using auto-selected custom Release PowerShell.
+- After replacing the fixed tab-color palette with hash-derived colors, the
+  updated module was copied into both Debug and Release `PSHOME` module
+  directories. A Release-module self-check produced `#1F1FDB`, outside the old
+  palette, and the real Codex simple-file canary passed again.
+
 ## Findings
 
 1. `Invoke-RepoBuild` and `Invoke-RepoTest` are useful but generic. WizardErasmus needs a repo-specific route that knows CMake presets, CTest, focused pytest, and live loop canaries.

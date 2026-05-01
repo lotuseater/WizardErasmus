@@ -23,6 +23,7 @@ from ai_wrappers import self_loop_attach
 def _isolated_marker_dir(tmp_path, monkeypatch):
     """Sandbox marker dir per test so we never touch ~/.wizard."""
     monkeypatch.setenv("WIZARD_LOOP_SELF_HOSTED_HOME", str(tmp_path / "marks"))
+    monkeypatch.setattr(self_loop_attach, "_pid_is_alive", lambda pid: int(pid) == os.getpid())
     yield
 
 

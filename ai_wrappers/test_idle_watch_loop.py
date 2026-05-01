@@ -2991,6 +2991,7 @@ def test_run_wrapper_loop_rehosts_controller_before_launching_target(monkeypatch
     assert rc == 0
     assert captured["cmd"][:4] == [r"C:\tools\wt.exe", "-w", "wizard-loops", "new-tab"]
     assert captured["cmd"][captured["cmd"].index("--title") + 1] == "Codex Loop Controller"
+    assert "--tabColor" in captured["cmd"]
     encoded_index = captured["cmd"].index("-EncodedCommand")
     script = base64.b64decode(captured["cmd"][encoded_index + 1]).decode("utf-16le")
     assert "$env:WIZARD_LOOP_REHOSTED = '1'" in script
@@ -3357,14 +3358,70 @@ def test_build_wt_new_tab_command_contains_required_segments():
         cwd=r"C:\repo",
         wt_window="wizard-loops",
         wt_exe=r"C:\tools\wt.exe",
+        tab_color="#123ABC",
     )
     assert cmd[0] == r"C:\tools\wt.exe"
     assert cmd[1:3] == ["-w", "wizard-loops"]
     assert cmd[3] == "new-tab"
     assert "-d" in cmd and cmd[cmd.index("-d") + 1] == r"C:\repo"
     assert "--title" in cmd and cmd[cmd.index("--title") + 1] == "Codex Loop 42"
+    assert "--tabColor" in cmd and cmd[cmd.index("--tabColor") + 1] == "#123ABC"
     assert r"C:\Tools\pwsh.exe" in cmd
     assert "-EncodedCommand" in cmd
+
+
+def test_wizard_tab_color_is_stable_and_varies_by_session():
+    first = iwl._wizard_tab_color("codex", "session-1", "Codex Loop")
+    second = iwl._wizard_tab_color("codex", "session-1", "Codex Loop")
+    other = iwl._wizard_tab_color("codex", "session-2", "Codex Loop")
+    nearby = {
+        iwl._wizard_tab_color("codex", f"session-{index}", "Codex Loop")
+        for index in range(1, 13)
+    }
+
+    assert first == second
+    assert first.startswith("#") and len(first) == 7
+    assert other.startswith("#") and len(other) == 7
+    assert first != other
+    assert len(nearby) == 12
+
+
+def test_default_wizard_pwsh_skips_publish_without_managed_terminal_features(tmp_path, monkeypatch):
+    stale = tmp_path / "Release" / "pwsh.exe"
+    fresh = tmp_path / "Debug" / "pwsh.exe"
+    stale.parent.mkdir(parents=True)
+    fresh.parent.mkdir(parents=True)
+    stale.write_text("stub", encoding="utf-8")
+    fresh.write_text("stub", encoding="utf-8")
+    stale_module = stale.parent / "Modules" / "Microsoft.PowerShell.Wizard" / "Start-WizardManagedTerminal.ps1"
+    fresh_module = fresh.parent / "Modules" / "Microsoft.PowerShell.Wizard" / "Start-WizardManagedTerminal.ps1"
+    stale_module.parent.mkdir(parents=True)
+    fresh_module.parent.mkdir(parents=True)
+    stale_module.write_text("function Start-WizardManagedTerminal {}", encoding="utf-8")
+    fresh_module.write_text(
+        "WtTabColor`nPSModuleAnalysisCachePath`n--tabColor`n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("WIZARD_PWSH_EXE", raising=False)
+    monkeypatch.setattr(iwl, "_wizard_pwsh_candidate_paths", lambda: [stale, fresh])
+    monkeypatch.setattr(iwl, "_is_wizard_pwsh_executable", lambda _path: True)
+
+    assert iwl._default_wizard_pwsh_exe() == str(fresh)
+
+
+def test_default_wizard_pwsh_keeps_explicit_override_even_if_publish_is_stale(tmp_path, monkeypatch):
+    explicit = tmp_path / "Release" / "pwsh.exe"
+    explicit.parent.mkdir(parents=True)
+    explicit.write_text("stub", encoding="utf-8")
+    module = explicit.parent / "Modules" / "Microsoft.PowerShell.Wizard" / "Start-WizardManagedTerminal.ps1"
+    module.parent.mkdir(parents=True)
+    module.write_text("function Start-WizardManagedTerminal {}", encoding="utf-8")
+
+    monkeypatch.setenv("WIZARD_PWSH_EXE", str(explicit))
+    monkeypatch.setattr(iwl, "_is_wizard_pwsh_executable", lambda _path: True)
+
+    assert iwl._default_wizard_pwsh_exe() == str(explicit)
 
 
 def test_loop_control_pipe_name_sanitizes_session_id():
@@ -4623,6 +4680,12 @@ def test_cmdlet_spawn_enabled_default_on(monkeypatch):
     assert iwl._cmdlet_spawn_enabled() is True
 
 
+def test_cmdlet_spawn_enabled_via_env_one(monkeypatch):
+    monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
+    monkeypatch.setenv("WIZARD_USE_MANAGED_TERMINAL_CMDLET", "1")
+    assert iwl._cmdlet_spawn_enabled() is True
+
+
 def test_cmdlet_spawn_disabled_via_env(monkeypatch):
     """Setting WIZARD_USE_MANAGED_TERMINAL_CMDLET=0 forces legacy path."""
     monkeypatch.setattr(iwl.os, "name", "nt", raising=False)
@@ -4656,6 +4719,10 @@ def test_launch_pwsh_uses_cmdlet_when_default(monkeypatch):
                 "TerminalDisplayHost": "windows_terminal", "WtExe": r"C:\Tools\wt.exe",
                 "ShellExecutable": r"C:\Tools\pwsh.exe",
                 "WtWindowTarget": "wizard-loops", "WtTabTitle": kw["title"],
+                "WtTabColor": "#2563EB",
+                "PSModuleAnalysisCachePath": r"C:\Cache\sess-cmdlet-1.cache",
+                "PSModuleAnalysisCachePathSource": "default",
+                "AnalysisCacheIsolated": True,
                 "WtCommandLine": r"C:\Tools\wt.exe -w wizard-loops new-tab ...",
                 "Title": kw["title"], "SessionId": kw["session_id"]}
 
@@ -4681,6 +4748,10 @@ def test_launch_pwsh_uses_cmdlet_when_default(monkeypatch):
     assert last_update[1]["wt_exe"] == r"C:\Tools\wt.exe"
     assert last_update[1]["wt_window_target"] == "wizard-loops"
     assert last_update[1]["wt_tab_title"] == result["window_title"]
+    assert last_update[1]["wt_tab_color"] == "#2563EB"
+    assert last_update[1]["powershell_analysis_cache_path"] == r"C:\Cache\sess-cmdlet-1.cache"
+    assert last_update[1]["powershell_analysis_cache_source"] == "default"
+    assert last_update[1]["analysis_cache_isolated"] is True
     assert last_update[1]["wt_commandline"].startswith(r"C:\Tools\wt.exe")
     assert result["spawn_mode"] == "wt_new_tab"
 
@@ -4805,6 +4876,72 @@ def test_spawn_via_cmdlet_passes_resolved_pwsh_exe(monkeypatch):
     assert "-PwshExe 'C:\\Tools\\pwsh.exe'" in invoke
 
 
+def test_spawn_via_cmdlet_defers_default_analysis_cache_to_cmdlet(monkeypatch, tmp_path):
+    captured: dict = {}
+
+    class Completed:
+        returncode = 0
+        stdout = '{"Pid":7777,"Channel":"wt_new_tab","WtWindow":"wizard-loops"}'
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return Completed()
+
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
+    monkeypatch.delenv("PSModuleAnalysisCachePath", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(iwl.subprocess, "run", fake_run)
+
+    result = iwl._spawn_via_cmdlet(
+        provider="codex",
+        child_args=["resume"],
+        session_id="sess-cmdlet-cache",
+        title="Codex Loop Test",
+        cwd=r"C:\Repo",
+        wt_window="wizard-loops",
+        new_window=False,
+        extra_env={},
+    )
+
+    assert result is not None
+    assert "PSModuleAnalysisCachePath" not in captured["kwargs"]["env"]
+    assert "PSModuleAnalysisCachePath" not in captured["cmd"][-1]
+
+
+def test_spawn_via_cmdlet_preserves_explicit_analysis_cache(monkeypatch, tmp_path):
+    captured: dict = {}
+
+    class Completed:
+        returncode = 0
+        stdout = '{"Pid":7777,"Channel":"wt_new_tab","WtWindow":"wizard-loops"}'
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return Completed()
+
+    explicit = str(tmp_path / "explicit.cache")
+    monkeypatch.setenv("WIZARD_PWSH_EXE", r"C:\Tools\pwsh.exe")
+    monkeypatch.setenv("PSModuleAnalysisCachePath", explicit)
+    monkeypatch.setattr(iwl.subprocess, "run", fake_run)
+
+    result = iwl._spawn_via_cmdlet(
+        provider="codex",
+        child_args=["resume"],
+        session_id="sess-cmdlet-cache",
+        title="Codex Loop Test",
+        cwd=r"C:\Repo",
+        wt_window="wizard-loops",
+        new_window=False,
+        extra_env={},
+    )
+
+    assert result is not None
+    assert captured["kwargs"]["env"]["PSModuleAnalysisCachePath"] == explicit
+    assert f"'PSModuleAnalysisCachePath' = '{explicit}'" in captured["cmd"][-1]
+
+
 def test_spawn_via_cmdlet_passes_current_window(monkeypatch):
     captured: dict = {}
 
@@ -4910,7 +5047,9 @@ def test_launch_pwsh_custom_popen_uses_direct_wt_without_cmd_wrapper(monkeypatch
     assert last_update["terminal_display_host"] == "windows_terminal"
     assert last_update["wt_exe"] == r"C:\fake\wt.exe"
     assert last_update["wt_window_target"] == "wizard-loops"
+    assert last_update["wt_tab_color"].startswith("#")
     assert last_update["spawn_via"] == "windows_terminal"
+    assert "--tabColor" in captured["cmd"]
 
 
 def test_launch_pwsh_refuses_cmdlet_failure_in_normal_runtime(monkeypatch):

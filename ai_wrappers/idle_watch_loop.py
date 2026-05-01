@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -519,6 +520,18 @@ def active_prompt_text(snapshot: str) -> str:
 def effective_active_prompt_text(snapshot: str) -> str:
     """Return text already queued at the active prompt, if visible."""
     return active_prompt_text(snapshot)
+
+
+def _has_visible_empty_prompt(snapshot: str) -> bool:
+    region = current_prompt_region(snapshot)
+    if not region:
+        return False
+    for raw_line in reversed(region.splitlines()):
+        line = _strip_right_edge_artifact(raw_line).strip()
+        if not line:
+            continue
+        return bool(re.match(r"^[›>]\s*$", line))
+    return False
 
 
 def _is_loop_owned_prompt_text(value: str, nudge: str) -> bool:
@@ -1835,7 +1848,7 @@ class IdleWatchLoop:
 
     def _looks_like_idle_prompt(self, snapshot: str, *, allow_stable_active_status: bool = False) -> bool:
         prompt_text = effective_active_prompt_text(snapshot)
-        if not prompt_text:
+        if not prompt_text and not _has_visible_empty_prompt(snapshot):
             return False
         region = current_prompt_region(snapshot)
         if (
@@ -2660,6 +2673,35 @@ def _loop_control_pipe_name(session_id: str) -> str:
     return f"wizard-loop-{safe or 'session'}"
 
 
+def _wizard_tab_color(provider: str, session_id: str, title: str) -> str:
+    seed = f"{provider or ''}\n{session_id or ''}\n{title or ''}".encode("utf-8")
+    digest = hashlib.sha256(seed).digest()
+    hue = int.from_bytes(digest[:2], "little") % 360
+    saturation = 0.58 + ((digest[2] % 18) / 100.0)
+    lightness = 0.38 + ((digest[3] % 14) / 100.0)
+
+    chroma = (1.0 - abs((2.0 * lightness) - 1.0)) * saturation
+    h_prime = hue / 60.0
+    x = chroma * (1.0 - abs((h_prime % 2.0) - 1.0))
+    if h_prime < 1.0:
+        red1, green1, blue1 = chroma, x, 0.0
+    elif h_prime < 2.0:
+        red1, green1, blue1 = x, chroma, 0.0
+    elif h_prime < 3.0:
+        red1, green1, blue1 = 0.0, chroma, x
+    elif h_prime < 4.0:
+        red1, green1, blue1 = 0.0, x, chroma
+    elif h_prime < 5.0:
+        red1, green1, blue1 = x, 0.0, chroma
+    else:
+        red1, green1, blue1 = chroma, 0.0, x
+    match = lightness - (chroma / 2.0)
+    red = round((red1 + match) * 255)
+    green = round((green1 + match) * 255)
+    blue = round((blue1 + match) * 255)
+    return f"#{red:02X}{green:02X}{blue:02X}"
+
+
 def _powershell_encoded_command(script: str) -> str:
     return base64.b64encode(script.encode("utf-16le")).decode("ascii")
 
@@ -2704,6 +2746,30 @@ def _wizard_pwsh_candidate_paths() -> list[Path]:
     return candidates
 
 
+def _wizard_pwsh_has_managed_terminal_features(path_text: str) -> bool:
+    """Check the published Wizard module next to pwsh.exe for required tab features."""
+    try:
+        module_script = (
+            Path(path_text).expanduser().resolve().parent
+            / "Modules"
+            / "Microsoft.PowerShell.Wizard"
+            / "Start-WizardManagedTerminal.ps1"
+        )
+    except (OSError, ValueError):
+        return True
+    if not module_script.is_file():
+        return True
+    try:
+        text = module_script.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    return (
+        "WtTabColor" in text and
+        "PSModuleAnalysisCachePath" in text and
+        "--tabColor" in text
+    )
+
+
 def _is_wizard_pwsh_executable(path_text: str) -> bool:
     raw = str(path_text or "").strip()
     if not raw:
@@ -2736,8 +2802,13 @@ def _default_wizard_pwsh_exe() -> str:
     for candidate in _wizard_pwsh_candidate_paths():
         if explicit_path is not None and candidate == explicit_path:
             continue
-        if candidate.is_file() and _is_wizard_pwsh_executable(str(candidate)):
-            return str(candidate)
+        candidate_text = str(candidate)
+        if (
+            candidate.is_file() and
+            _is_wizard_pwsh_executable(candidate_text) and
+            _wizard_pwsh_has_managed_terminal_features(candidate_text)
+        ):
+            return candidate_text
     return ""
 
 
@@ -2865,6 +2936,7 @@ def _build_wt_new_tab_command(
     cwd: str,
     wt_window: str,
     wt_exe: str,
+    tab_color: str = "",
 ) -> list[str]:
     """Construct `wt.exe -w <window> new-tab -d <cwd> --title T pwsh ...`.
 
@@ -2883,6 +2955,11 @@ def _build_wt_new_tab_command(
         cwd or os.getcwd(),
         "--title",
         title,
+        *(
+            ["--tabColor", tab_color]
+            if re.fullmatch(r"#[0-9A-Fa-f]{6}", str(tab_color or ""))
+            else []
+        ),
         *inner,
     ]
 
@@ -2920,6 +2997,8 @@ def _build_loop_controller_rehost_command(
         cwd or os.getcwd(),
         "--title",
         title,
+        "--tabColor",
+        _wizard_tab_color("controller", wt_window, title),
         pwsh_exe,
         "-NoLogo",
         "-NoExit",
@@ -3048,11 +3127,24 @@ def _spawn_via_cmdlet(
 
     Returns the parsed cmdlet result on success, None on any failure
     (cmdlet missing, pwsh not on PATH, JSON parse error, non-zero
-    exit). Caller falls through to the legacy spawn path on None.
+    exit). Normal runtime callers treat None as a hard launch failure
+    instead of silently falling back to a stock shell.
     """
     pwsh_exe = _default_wizard_pwsh_exe()
     if not pwsh_exe:
         return None
+    extra_env = dict(extra_env or {})
+    analysis_cache = (
+        extra_env.get("PSModuleAnalysisCachePath") or
+        os.environ.get("PSModuleAnalysisCachePath") or
+        ""
+    ).strip()
+    if analysis_cache:
+        extra_env.setdefault("PSModuleAnalysisCachePath", analysis_cache)
+        try:
+            Path(analysis_cache).parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
     quoted_args = ", ".join(_powershell_single_quote(arg) for arg in child_args)
     args_expr = f"@({quoted_args})" if quoted_args else "@()"
     parts = [
@@ -3077,11 +3169,15 @@ def _spawn_via_cmdlet(
         )
         parts.append(f"-Env @{{{env_pairs}}}")
     invoke = " ".join(parts) + " | ConvertTo-Json -Compress -Depth 6"
+    run_env = dict(os.environ)
+    if analysis_cache:
+        run_env.setdefault("PSModuleAnalysisCachePath", analysis_cache)
     try:
         completed = subprocess.run(
             [pwsh_exe, "-NoLogo", "-NoProfile", "-Command", invoke],
             capture_output=True,
             text=True,
+            env=run_env,
             timeout=20,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
@@ -3187,6 +3283,11 @@ def _launch_pwsh_for_loop(
                 cmdlet_result.get("wtTabTitle") or
                 launch_title
             ).strip()
+            cmdlet_wt_tab_color = str(
+                cmdlet_result.get("WtTabColor") or
+                cmdlet_result.get("wtTabColor") or
+                ""
+            ).strip()
             cmdlet_wt_commandline = str(
                 cmdlet_result.get("WtCommandLine") or
                 cmdlet_result.get("wtCommandLine") or
@@ -3199,6 +3300,24 @@ def _launch_pwsh_for_loop(
                 cmdlet_result.get("pwshExe") or
                 pwsh_exe
             ).strip()
+            cmdlet_analysis_cache = str(
+                cmdlet_result.get("PSModuleAnalysisCachePath") or
+                cmdlet_result.get("psModuleAnalysisCachePath") or
+                cmdlet_result.get("AnalysisCachePath") or
+                cmdlet_result.get("analysisCachePath") or
+                ""
+            ).strip()
+            cmdlet_analysis_cache_source = str(
+                cmdlet_result.get("PSModuleAnalysisCachePathSource") or
+                cmdlet_result.get("psModuleAnalysisCachePathSource") or
+                cmdlet_result.get("AnalysisCacheSource") or
+                cmdlet_result.get("analysisCacheSource") or
+                ""
+            ).strip()
+            cmdlet_analysis_cache_isolated = cmdlet_result.get(
+                "AnalysisCacheIsolated",
+                cmdlet_result.get("analysisCacheIsolated"),
+            )
             if not cmdlet_display_host and str(cmdlet_channel).startswith("wt_"):
                 cmdlet_display_host = "windows_terminal"
             session_updates: dict[str, object] = {
@@ -3218,10 +3337,24 @@ def _launch_pwsh_for_loop(
             if cmdlet_display_host == "windows_terminal":
                 session_updates["wt_window_target"] = cmdlet_wt_window_target
                 session_updates["wt_tab_title"] = cmdlet_wt_tab_title
+                if cmdlet_wt_tab_color:
+                    session_updates["wt_tab_color"] = cmdlet_wt_tab_color
                 if cmdlet_wt_exe:
                     session_updates["wt_exe"] = cmdlet_wt_exe
                 if cmdlet_wt_commandline:
                     session_updates["wt_commandline"] = cmdlet_wt_commandline
+            if cmdlet_analysis_cache:
+                session_updates["powershell_analysis_cache_path"] = cmdlet_analysis_cache
+            if cmdlet_analysis_cache_source:
+                session_updates["powershell_analysis_cache_source"] = cmdlet_analysis_cache_source
+            if cmdlet_analysis_cache_isolated is not None:
+                if isinstance(cmdlet_analysis_cache_isolated, str):
+                    session_updates["analysis_cache_isolated"] = (
+                        cmdlet_analysis_cache_isolated.strip().lower()
+                        in {"1", "true", "yes", "on"}
+                    )
+                else:
+                    session_updates["analysis_cache_isolated"] = bool(cmdlet_analysis_cache_isolated)
             if os.name == "nt":
                 session_updates["loop_target_pwsh_pipe"] = cmdlet_pipe or cmdlet_env.get("WIZARD_PWSH_CONTROL_PIPE", "")
             if cmdlet_hwnd is not None:
@@ -3286,6 +3419,7 @@ def _launch_pwsh_for_loop(
     spawned_wt_window = ""
     if os.name == "nt" and not new_window and wt_exe:
         wt_window_target = "0" if current_window else wt_window
+        wt_tab_color = _wizard_tab_color(provider, str(session["session_id"]), launch_title)
         command = _build_wt_new_tab_command(
             pwsh_exe=pwsh_exe,
             launch_script=launch_script,
@@ -3293,6 +3427,7 @@ def _launch_pwsh_for_loop(
             cwd=os.getcwd(),
             wt_window=wt_window_target,
             wt_exe=wt_exe,
+            tab_color=wt_tab_color,
         )
         spawn_mode = "wt_current_tab" if current_window else "wt_new_tab"
         spawned_wt_window = wt_window_target
@@ -3325,6 +3460,7 @@ def _launch_pwsh_for_loop(
             "wt_exe": str(wt_exe),
             "wt_window_target": spawned_wt_window,
             "wt_tab_title": launch_title,
+            "wt_tab_color": wt_tab_color,
             "wt_commandline": subprocess.list2cmdline([str(item) for item in command]),
             "spawn_via": "windows_terminal",
         })

@@ -182,7 +182,7 @@ def test_build_dab_injector_native_powershell_sends_enter_when_prompt_still_has_
     monkeypatch.setattr(
         dab_bridge,
         "_native_pwsh_write",
-        lambda pipe, text, submit: calls.append((pipe, text, submit)) or {"status": "ok", "written": len(text)},
+        lambda pipe, text, submit: calls.append((pipe, text, submit)) or {"status": "ok", "written": len(text) + (1 if submit else 0)},
     )
     reads = iter([
         {"status": "ok", "text": "Codex\n› go on"},
@@ -199,7 +199,7 @@ def test_build_dab_injector_native_powershell_sends_enter_when_prompt_still_has_
     injector = dab_bridge.build_dab_injector(99, observer=lambda: "before", session_id=str(session["session_id"]))
     injector("go on")
 
-    assert calls == [("wizard-pwsh-4242", "go on", True), ("wizard-pwsh-4242", "\r", False)]
+    assert calls == [("wizard-pwsh-4242", "go on", True), ("wizard-pwsh-4242", "", True)]
 
 
 def test_build_dab_injector_prefers_last_console_read_pid(monkeypatch, tmp_path):
