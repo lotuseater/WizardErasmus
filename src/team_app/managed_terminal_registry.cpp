@@ -67,9 +67,13 @@ bool terminalWritable(const runtime::SessionSnapshot& session) {
     return terminalLive(session);
 }
 
-std::string terminalControlMode(const runtime::SessionSnapshot& session) {
+std::string terminalControlMode(const runtime::SessionSnapshot& session,
+                                const json& sidecar) {
     if (!terminalWritable(session)) {
         return "none";
+    }
+    if (!sanitizeUtf8(sidecar.value("loop_target_pwsh_pipe", std::string{})).empty()) {
+        return "wizard_pwsh_pipe";
     }
     switch (session.transport) {
     case runtime::SessionTransport::InteractiveTerminal:
@@ -172,6 +176,7 @@ std::vector<json> loadManagedTerminalSidecars() {
 json buildManagedEntry(const runtime::SessionSnapshot& session,
                        const json& sidecar,
                        const std::string& agent_id) {
+    const bool has_sidecar = sidecar.is_object() && !sidecar.empty();
     json entry{
         {"agent_id", sanitizeUtf8(agent_id)},
         {"runtime_role", sanitizeUtf8(session.role)},
@@ -182,22 +187,39 @@ json buildManagedEntry(const runtime::SessionSnapshot& session,
         {"runtime_working_directory", sanitizeUtf8(session.working_directory)},
         {"runtime_session_thread_id", sanitizeUtf8(session.session_thread_id)},
         {"runtime_stream_json_session_id", sanitizeUtf8(session.stream_json_session_id)},
-        {"matched_by", session.process_pid == 0u ? "runtime_only" : "process_pid"},
+        {"matched_by", has_sidecar
+            ? (session.process_pid == 0u ? "runtime_only" : "process_pid")
+            : (session.process_pid == 0u ? "runtime_only" : "runtime_process_only")},
         {"managed_session_id", sanitizeUtf8(sidecar.value("session_id", std::string{}))},
         {"provider", providerNameForSession(session, sidecar)},
         {"command_name", sanitizeUtf8(sidecar.value("command_name", std::string{}))},
         {"window_title", sanitizeUtf8(sidecar.value("window_title", std::string{}))},
         {"transport", sanitizeUtf8(sidecar.value("transport", std::string{}))},
-        {"state", sanitizeUtf8(sidecar.value("state", std::string{}))},
+        {"state", sanitizeUtf8(sidecar.value("state", has_sidecar ? std::string{} : "runtime_only"))},
         {"semantic_adapter", sanitizeUtf8(sidecar.value("semantic_adapter", std::string{}))},
         {"semantic_state", sanitizeUtf8(sidecar.value("semantic_state", std::string{}))},
         {"cwd", sanitizeUtf8(sidecar.value("cwd", std::string{}))},
         {"last_text_source", sanitizeUtf8(sidecar.value("last_text_source", std::string{}))},
         {"last_delivery_mode", sanitizeUtf8(sidecar.value("last_delivery_mode", std::string{}))},
         {"last_no_focus_failure", sanitizeUtf8(sidecar.value("last_no_focus_failure", std::string{}))},
+        {"pwsh_pipe", sanitizeUtf8(sidecar.value("loop_target_pwsh_pipe", std::string{}))},
+        {"driver_pwsh_pipe", sanitizeUtf8(sidecar.value("loop_driver_pwsh_pipe", std::string{}))},
+        {"loop_target_pwsh_pid", jsonUint32OrZero(sidecar, "loop_target_pwsh_pid")},
+        {"spawn_via", sanitizeUtf8(sidecar.value("spawn_via", std::string{}))},
+        {"terminal_display_host", sanitizeUtf8(sidecar.value("terminal_display_host", std::string{}))},
+        {"pwsh_exe", sanitizeUtf8(sidecar.value("pwsh_exe", std::string{}))},
+        {"wt_exe", sanitizeUtf8(sidecar.value("wt_exe", std::string{}))},
+        {"wt_window_target", sanitizeUtf8(sidecar.value("wt_window_target", std::string{}))},
+        {"wt_tab_title", sanitizeUtf8(sidecar.value("wt_tab_title", std::string{}))},
+        {"wt_tab_color", sanitizeUtf8(sidecar.value("wt_tab_color", std::string{}))},
+        {"powershell_analysis_cache_path",
+            sanitizeUtf8(sidecar.value("powershell_analysis_cache_path", std::string{}))},
+        {"powershell_analysis_cache_source",
+            sanitizeUtf8(sidecar.value("powershell_analysis_cache_source", std::string{}))},
+        {"analysis_cache_isolated", sidecar.value("analysis_cache_isolated", false)},
         {"terminal_live", terminalLive(session)},
         {"terminal_writable", terminalWritable(session)},
-        {"terminal_control_mode", terminalControlMode(session)},
+        {"terminal_control_mode", terminalControlMode(session, sidecar)},
         {"terminal_view_mode", terminalViewMode(session)},
         {"_sidecar_path", sanitizeUtf8(sidecar.value("_sidecar_path", std::string{}))},
     };

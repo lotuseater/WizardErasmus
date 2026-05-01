@@ -688,8 +688,17 @@ void AgentProcess::appendExecTraceLocked(const QueuedTask& task, const std::wstr
     if (flat.size() > kPromptPreviewChars) {
         flat = flat.substr(0, kPromptPreviewChars) + "...";
     }
+    for (size_t pos = 0; (pos = flat.find("<<", pos)) != std::string::npos; pos += 2) {
+        flat.replace(pos, 2, "((");
+    }
+    for (size_t pos = 0; (pos = flat.find(">>", pos)) != std::string::npos; pos += 2) {
+        flat.replace(pos, 2, "))");
+    }
     trace << "[Team App] prompt: " << flat << "\n";
     appendPlainLocked(trace.str());
+    if (activeTask_) {
+        activeTask_->search_pos = outputBuffer.size();
+    }
 }
 
 
@@ -747,6 +756,10 @@ bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initia
     }
     if (streamJsonTransport_) {
         return spawnStreamJson(initialPrompt, cwd);
+    }
+    if (backend == SessionBackend::LegacyPipe && initialPrompt.empty()) {
+        status = AgentStatus::Running;
+        return true;
     }
     if (backend == SessionBackend::ConPty) {
         return spawnConPty(initialPrompt, cwd);
@@ -906,6 +919,9 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
         }
         trace << "[Team App] prompt: " << flat << "\n";
         appendPlainLocked(trace.str());
+        if (activeTask_) {
+            activeTask_->search_pos = outputBuffer.size();
+        }
     }
 
     startReader();
@@ -1121,6 +1137,31 @@ void AgentProcess::processCodexExecLineLocked(std::string line) {
             appendPlainLocked(line.str());
         } else {
             appendPlainLocked("[Team App] turn completed\n");
+        }
+        if (activeTask_) {
+            std::string response = trim(currentRunResponse_);
+            if (!response.empty()) {
+                if (team_app::looksLikeProviderCapacityFailure(response)) {
+                    failedRun_ = FailedRun{
+                        .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                        .tag = activeTask_->tag,
+                        .detail = response,
+                        .exit_code = 0,
+                        .likely_transient = false,
+                    };
+                    status = AgentStatus::Error;
+                } else {
+                    completedPrompts_.push_back({
+                        .tag = activeTask_->tag,
+                        .response = response,
+                    });
+                    failedRun_.reset();
+                    status = AgentStatus::Running;
+                }
+                activeTask_.reset();
+                currentRunTask_.reset();
+                currentRunResponse_.clear();
+            }
         }
         return;
     }
@@ -1754,7 +1795,72 @@ bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag
         return false;
     }
 
-    if (streamJsonTransport_ || codexExecTransport_ || launch_profile.preset == LaunchPreset::Gemini) {
+    if (backend == SessionBackend::LegacyPipe) {
+        if (runFinished_.load()) {
+            if (readerThread.joinable()) {
+                if (hOutputRead) {
+                    CloseHandle(hOutputRead);
+                    hOutputRead = nullptr;
+                }
+                readerThread.join();
+            }
+            resetChildHandles();
+            runFinished_ = false;
+            if (status == AgentStatus::Error) {
+                return false;
+            }
+        }
+
+        {
+            std::lock_guard lock(outputMutex);
+            if (childProcessRunning() || activeTask_) {
+                if (prioritize) {
+                    queuedTasks_.push_front(QueuedTask{ prompt, tag, resume_context });
+                } else {
+                    queuedTasks_.push_back(QueuedTask{ prompt, tag, resume_context });
+                }
+                std::ostringstream note;
+                note << "[Team App] queued ";
+                if (prioritize) {
+                    note << "priority ";
+                }
+                note << "legacy turn";
+                if (!tag.empty()) {
+                    note << " tag=" << tag;
+                }
+                note << "\n";
+                appendPlainLocked(note.str());
+                return true;
+            }
+            if (!tag.empty()) {
+                activeTask_ = ActiveTask{
+                    .tag = tag,
+                    .search_pos = outputBuffer.size(),
+                    .skip_echo_pair = false,
+                    .resume_context = resume_context,
+                };
+            }
+            currentRunTask_ = QueuedTask{prompt, tag, resume_context};
+            currentRunResponse_.clear();
+            failedRun_.reset();
+            serverTurnStarted_ = true;
+            awaitingServerReply_ = true;
+            serverTurnStartedTick_ = static_cast<unsigned long long>(GetTickCount64());
+        }
+
+        const bool started = spawnLegacy(composeWrappedPrompt(prompt, tag), workingDirectory_);
+        if (!started) {
+            std::lock_guard lock(outputMutex);
+            activeTask_.reset();
+            currentRunTask_.reset();
+            awaitingServerReply_ = false;
+            serverTurnStarted_ = false;
+            serverTurnStartedTick_ = 0;
+        }
+        return started;
+    }
+
+    if (streamJsonTransport_ || codexExecTransport_) {
         if (runFinished_.load() && !finalizeFinishedRun()) {
             if (status == AgentStatus::Error) {
                 return false;
@@ -1871,9 +1977,18 @@ void AgentProcess::scanCompletedTasksLocked() {
             continue;
         }
 
+        const std::string content = trim(outputBuffer.substr(contentStart, end - contentStart));
+        const std::string content_lower = team_app::toLowerCopy(content);
+        if (content_lower == "and end your answer with" ||
+            content_lower.find("do not use those tokens") != std::string::npos ||
+            content_lower.find("start your answer") != std::string::npos) {
+            searchPos = end + endToken.size();
+            continue;
+        }
+
         completedPrompts_.push_back({
             .tag = activeTask_->tag,
-            .response = trim(outputBuffer.substr(contentStart, end - contentStart)),
+            .response = content,
         });
         activeTask_.reset();
         return;

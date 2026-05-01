@@ -76,6 +76,66 @@ std::string summaryBodyOrFallback(const std::string& text,
     return trimmed.empty() ? std::string(fallback) : text;
 }
 
+const TreeAgent* findAgentById(const std::vector<TreeAgent>& agents,
+                               const std::string& agent_id) {
+    for (const auto& agent : agents) {
+        if (agent.id == agent_id) {
+            return &agent;
+        }
+        if (const TreeAgent* child = findAgentById(agent.children, agent_id)) {
+            return child;
+        }
+    }
+    return nullptr;
+}
+
+const Workstream* findWorkstreamForAgent(const TeamWorkflowState& wf,
+                                         const std::string& agent_id) {
+    for (const auto& [_, workstream] : wf.workstreams) {
+        if (workstream.agent_id == agent_id) {
+            return &workstream;
+        }
+    }
+    return nullptr;
+}
+
+std::string workerLaneFallbackSummary(const TeamWorkflowState& wf,
+                                      const std::string& worker_id) {
+    std::ostringstream out;
+    out << "Worker completion text was not captured as a standalone final message.";
+
+    const auto finished_it = wf.worker_finished.find(worker_id);
+    if (finished_it != wf.worker_finished.end()) {
+        out << " finished=" << (finished_it->second ? "yes" : "no") << ".";
+    }
+
+    if (const TreeAgent* agent = findAgentById(wf.tree_agents, worker_id)) {
+        if (!trimCopy(agent->status).empty()) {
+            out << " status=" << agent->status << ".";
+        }
+    }
+
+    if (const Workstream* workstream = findWorkstreamForAgent(wf, worker_id)) {
+        if (workstream->accepted) {
+            out << " lane=accepted.";
+        }
+        if (!trimCopy(workstream->meta.status).empty()) {
+            out << " workstream_status=" << workstream->meta.status << ".";
+        }
+        const std::string assignment = trimCopy(workstream->assignment.empty()
+                                                    ? workstream->execution_contract
+                                                    : workstream->assignment);
+        if (!assignment.empty()) {
+            out << "\nAssignment/contract:\n" << assignment;
+        }
+    }
+
+    if (!trimCopy(wf.synthesis_result).empty()) {
+        out << "\nSee the Erasmus synthesis below for the reconstructed final result.";
+    }
+    return out.str();
+}
+
 void appendHeading(std::ostringstream& out, std::string_view text) {
     out << text << "\n";
 }
@@ -256,11 +316,12 @@ std::string buildStructuredSummaryText(const TeamWorkflowState& wf,
         appendHeading(out, "## Worker Results");
         for (const auto& worker_id : workerIdsForCount(wf.active_worker_count)) {
             out << "### " << worker_id << "\n";
-            out << summaryBodyOrFallback(
-                       wf.last_completed_response.contains(worker_id)
-                           ? wf.last_completed_response.at(worker_id)
-                           : std::string{},
-                       "No worker completion summary was captured for this lane.")
+            const std::string worker_result =
+                wf.last_completed_response.contains(worker_id)
+                    ? wf.last_completed_response.at(worker_id)
+                    : std::string{};
+            out << summaryBodyOrFallback(worker_result,
+                                         workerLaneFallbackSummary(wf, worker_id))
                 << "\n\n";
         }
     }

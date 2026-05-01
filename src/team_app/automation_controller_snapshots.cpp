@@ -239,6 +239,8 @@ json AutomationController::buildLightweightV1Snapshot(State state,
     snapshot["health"] = std::move(health);
 
     snapshot["pending_resumes"] = wf.pending_agent_resumes.size();
+    snapshot["trust_status"] = wf.trust_status;
+    snapshot["pending_trust_project"] = wf.pending_trust_project;
     if (!snapshot.contains("session_id")) {
         snapshot["session_id"] = wf.session_id;
     }

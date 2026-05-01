@@ -87,9 +87,17 @@ TEST(TeamPromptBuilderTest, FullModePlanPromptsPreserveExplicitSerialMultiVoiceU
 
     EXPECT_NE(initial_prompt.find("If the user explicitly wants different workers, perspectives, voices, or turn-taking contributions"),
               std::string::npos);
+    EXPECT_NE(initial_prompt.find("For ordered shared-file writing, repeat the exact target file in every worker section"),
+              std::string::npos);
+    EXPECT_NE(initial_prompt.find("Worker 2 depends on Worker 1"),
+              std::string::npos);
     EXPECT_NE(initial_prompt.find("for example `Worker-1` or `Worker 1`"),
               std::string::npos);
     EXPECT_NE(review_prompt.find("Do not collapse that kind of user-requested staging"),
+              std::string::npos);
+    EXPECT_NE(review_prompt.find("do not request DECISION: REVISE solely because later worker sections lack `Dependencies:` labels"),
+              std::string::npos);
+    EXPECT_NE(review_prompt.find("requested order, file target, and one-contribution-per-worker ownership"),
               std::string::npos);
     EXPECT_NE(review_prompt.find("accept either `Worker-1` or `Worker 1` notation"),
               std::string::npos);
@@ -196,6 +204,35 @@ TEST(TeamPromptBuilderTest, OperationalValidationAndSynthesisStayBoundedForExact
     EXPECT_NE(synthesis.find("Keep the answer compact"), std::string::npos);
     EXPECT_NE(validation.find("Do not inspect the repo or expand the task"), std::string::npos);
     EXPECT_NE(validation.find("FOLLOW_UP: NONE"), std::string::npos);
+}
+
+TEST(TeamPromptBuilderTest, OperationalPlanReviewAcceptsIndependentExactCommandLanes) {
+    TeamWorkflowState wf;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Work only in: /repo/fixtures/real_codex_visual_full\n\n"
+        "Full mode. Return only a short plan that starts with `WORKER_COUNT: 5`.\n"
+        "Operational coordination only. No coding, no repo exploration, no extra skills, no memory pass.\n"
+        "Keep this exact mapping:\n"
+        "1: worker_1_output.txt => python timed_writer.py --worker-id 1 --output worker_1_output.txt --iterations 3 --interval-seconds 3\n"
+        "2: worker_2_output.txt => python timed_writer.py --worker-id 2 --output worker_2_output.txt --iterations 3 --interval-seconds 3\n";
+
+    const std::string initial_prompt = team_app::buildInitialPlanningPrompt(wf);
+    const std::string revision_prompt = team_app::buildPlanRevisionPrompt(wf);
+    const std::string review_prompt = team_app::buildFenrusPlanReviewPrompt(wf);
+
+    EXPECT_NE(initial_prompt.find("Preserve the exact worker count and worker-to-command mapping"),
+              std::string::npos);
+    EXPECT_NE(initial_prompt.find("do not invent serial dependencies"),
+              std::string::npos);
+    EXPECT_NE(initial_prompt.find("Dependencies: none"),
+              std::string::npos);
+    EXPECT_NE(revision_prompt.find("use `Dependencies: none` instead of serial dependencies"),
+              std::string::npos);
+    EXPECT_NE(review_prompt.find("Do not request DECISION: REVISE solely because independent exact-command lanes have `Dependencies: none`"),
+              std::string::npos);
+    EXPECT_NE(review_prompt.find("exact supplied worker-to-command mapping is preserved"),
+              std::string::npos);
 }
 
 TEST(TeamPromptBuilderTest, UnbornHeadEnvironmentNoteAddsGitBootstrapGuidance) {

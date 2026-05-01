@@ -372,7 +372,7 @@ class AutomationClient:
         self.seq = self._max_known_seq()
 
     def _max_known_seq(self) -> int:
-        max_seq = 0
+        max_seq = int(time.time() * 1000)
         if not self.resp_file.exists():
             return max_seq
         for line in self.resp_file.read_text(encoding="utf-8", errors="replace").splitlines():

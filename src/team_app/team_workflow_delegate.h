@@ -168,6 +168,18 @@ public:
         std::string last_text_source;
         std::string last_delivery_mode;
         std::string last_no_focus_failure;
+        std::string pwsh_pipe;
+        std::string driver_pwsh_pipe;
+        std::string spawn_via;
+        std::string terminal_display_host;
+        std::string pwsh_exe;
+        std::string wt_exe;
+        std::string wt_window_target;
+        std::string wt_tab_title;
+        std::string wt_tab_color;
+        std::string powershell_analysis_cache_path;
+        std::string powershell_analysis_cache_source;
+        bool analysis_cache_isolated = false;
         bool terminal_live = false;
         bool terminal_writable = false;
         std::string terminal_control_mode;

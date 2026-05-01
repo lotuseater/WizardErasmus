@@ -317,6 +317,21 @@ void TeamWorkflowController::rebuildPlanWorkflowGraph(const std::string& erasmus
         workstream.meta.owner = worker_id;
         workstream.meta.status = "planned";
         workstream.meta.dependencies = parseDependencyTargets(section, allowed_workers);
+        if (isExplicitSerialSharedFileContributionTask(s_)) {
+            if (const auto expected_line_count =
+                    expectedSerialSharedFileLineCountForWorker(worker_id);
+                expected_line_count && *expected_line_count > 1) {
+                const std::string previous_worker =
+                    "worker-" + std::to_string(*expected_line_count - 1);
+                if (std::find(allowed_workers.begin(), allowed_workers.end(), previous_worker) !=
+                        allowed_workers.end() &&
+                    std::find(workstream.meta.dependencies.begin(),
+                              workstream.meta.dependencies.end(),
+                              previous_worker) == workstream.meta.dependencies.end()) {
+                    workstream.meta.dependencies.push_back(previous_worker);
+                }
+            }
+        }
         workstream.meta.created_tick = plan.meta.created_tick;
         workstream.meta.updated_tick = plan.meta.created_tick;
         workstream.meta.source_prompt = erasmus_plan;
@@ -457,6 +472,14 @@ void TeamWorkflowController::scheduleExecutionWork(const std::string& reason) {
         if (s_.worker_finished[worker_id]) {
             syncWorkstreamStatus(worker_id, "approved", "workstream accepted");
             continue;
+        }
+
+        if (isExplicitSerialSharedFileContributionTask(s_) &&
+            promoteSerialSharedFileAcceptanceIfReady(
+                worker_id,
+                "Team App verified the shared-file artifact during scheduling and accepted the serial lane",
+                "scheduler_serial_shared_file_artifact_accepted")) {
+            return;
         }
 
         std::string blocker_detail;

@@ -140,6 +140,16 @@ def build_response(prompt: str, state: dict) -> str:
     if "validate" in lower:
         return "Validation complete. VERDICT: PASS"
 
+    if (
+        "create a file" in lower
+        and ("execute" in lower or "executor" in lower or "assigned to you" in lower)
+        and "worker count" not in lower
+        and "subworker count" not in lower
+        and "review" not in lower
+    ):
+        created = maybe_create_requested_file(prompt)
+        return "VERDICT: PASS\nExecution complete. All artifacts generated and verified. " + created
+
     # Priority 2: Check for specific roles at the START of the prompt
     if starts.startswith("you are fenrus"):
         if "review" in lower or "team plan" in lower or "synthesis" in lower:

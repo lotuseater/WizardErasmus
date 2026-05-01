@@ -826,7 +826,8 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
          {"launcher_preset", "codex"},
          {"fenrus_launcher", "default"},
          {"dangerous_mode", false},
-         {"command", "codex"},
+         {"command", "python"},
+         {"args", "src/team_app/fake_agent.py --profile-sync-marker"},
          {"model", "gpt-5.5"},
          {"reasoning_effort", "high"}});
     EXPECT_EQ(set_startup_profile.value("status", std::string{}), "ok");
@@ -837,6 +838,12 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         "codex");
     EXPECT_FALSE(
         set_startup_profile["default_profile"].value("dangerous_mode", true));
+    EXPECT_EQ(
+        set_startup_profile["default_profile"].value("command", std::string{}),
+        "python");
+    EXPECT_EQ(
+        set_startup_profile["default_profile"].value("args", std::string{}),
+        "src/team_app/fake_agent.py --profile-sync-marker");
 
     const json inspect_startup_profile = sendAutomationRequest(
         cmd_path,
@@ -854,6 +861,12 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
     EXPECT_EQ(
         startup_snapshot["default_profile"].value("reasoning_effort", std::string{}),
         "high");
+    EXPECT_EQ(
+        startup_snapshot["default_profile"].value("command", std::string{}),
+        "python");
+    EXPECT_EQ(
+        startup_snapshot["default_profile"].value("args", std::string{}),
+        "src/team_app/fake_agent.py --profile-sync-marker");
     EXPECT_FALSE(
         startup_snapshot["default_profile"].value("dangerous_mode", true));
     EXPECT_EQ(

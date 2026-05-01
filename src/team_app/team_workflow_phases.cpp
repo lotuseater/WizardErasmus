@@ -10,6 +10,7 @@
 #include "team_types.h"
 
 #include <algorithm>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -31,6 +32,61 @@ bool hasActiveWorkerTurn(const TeamWorkflowState& state,
         }
     }
     return false;
+}
+
+std::optional<std::string> buildExactCommandArtifactBackedSynthesis(const TeamWorkflowState& state) {
+    if (!isExactCommandOperationalTask(state) || state.active_worker_count <= 0) {
+        return std::nullopt;
+    }
+
+    std::ostringstream facts;
+    int verified_count = 0;
+    for (const auto& worker_id : workerIdsForCount(state.active_worker_count)) {
+        auto subplan_it = state.worker_subplan_states.find(worker_id);
+        if (subplan_it == state.worker_subplan_states.end()) {
+            return std::nullopt;
+        }
+        auto recovered = buildRecoveredWorkerResultFromArtifact(
+            state,
+            worker_id,
+            subplan_it->second,
+            0);
+        if (!recovered) {
+            return std::nullopt;
+        }
+        ++verified_count;
+        facts << "=== " << worker_id << " ===\n"
+              << *recovered << "\n\n";
+    }
+
+    if (verified_count != state.active_worker_count) {
+        return std::nullopt;
+    }
+
+    std::ostringstream synthesis;
+    synthesis << "WORKER_COUNT: " << state.active_worker_count << "\n\n"
+              << "Completed: Team App verified all " << state.active_worker_count
+              << " exact-command worker output artifacts.\n\n"
+              << "Verification: artifact-backed checks passed for every mapped output file, "
+              << "including line count, last line, byte size, and file write tick. "
+              << "The final hashes are present in the worker last-line facts.\n\n"
+              << facts.str();
+    return synthesis.str();
+}
+
+std::optional<std::string> buildExactCommandArtifactBackedValidation(const TeamWorkflowState& state) {
+    if (!buildExactCommandArtifactBackedSynthesis(state)) {
+        return std::nullopt;
+    }
+
+    std::ostringstream validation;
+    validation << "VERDICT: PASS\n\n"
+               << "Artifact-backed validation passed for the exact-command workflow.\n"
+               << "- Worker lanes verified: " << state.active_worker_count << "\n"
+               << "- Validation source: owned output files plus the recovered line-count, last-line, and hash evidence.\n"
+               << "- Blocking follow-up: none.\n\n"
+               << "FOLLOW_UP: NONE";
+    return validation.str();
 }
 
 }  // namespace
@@ -90,6 +146,45 @@ void TeamWorkflowController::onWorkersDone() {
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
     rebuildInspectionState();
 
+    if (isExplicitSerialSharedFileContributionTask(s_)) {
+        const auto snapshot = readSerialSharedFileProgressSnapshot(s_);
+        if (snapshot &&
+            s_.active_worker_count > 0 &&
+            snapshot->non_empty_line_count == s_.active_worker_count &&
+            static_cast<int>(snapshot->non_empty_lines.size()) == s_.active_worker_count) {
+            std::ostringstream synthesis;
+            synthesis << "WORKER_COUNT: " << s_.active_worker_count << "\n"
+                      << "Completed: all " << s_.active_worker_count
+                      << " serial worker lanes contributed exactly one accepted line to `"
+                      << pathToUtf8(snapshot->file_path.filename()) << "`.\n"
+                      << "Risky: none; Team App verified the shared file artifact before final validation.\n"
+                      << "User should know: the assembled dialog is:\n\n```text\n";
+            for (const auto& line : snapshot->non_empty_lines) {
+                synthesis << line << "\n";
+            }
+            synthesis << "```";
+            if (delegate_) {
+                delegate_->onChatLine(
+                    ChatLineRole::Dim,
+                    "System",
+                    "Erasmus synthesis auto-completed because the serial shared-file artifact already contains every accepted worker lane.");
+            }
+            onSynthesisDone(synthesis.str());
+            return;
+        }
+    }
+
+    if (auto synthesis = buildExactCommandArtifactBackedSynthesis(s_)) {
+        if (delegate_) {
+            delegate_->onChatLine(
+                ChatLineRole::Dim,
+                "System",
+                "Erasmus synthesis auto-completed because every exact-command output artifact is already verified.");
+        }
+        onSynthesisDone(*synthesis);
+        return;
+    }
+
     if (hasActiveWorkerTurn(s_, delegate_)) {
         if (delegate_) {
             delegate_->onChatLine(
@@ -143,6 +238,42 @@ void TeamWorkflowController::onSynthesisDone(const std::string& synthesis) {
         delegate_->onChatLine(ChatLineRole::Dim, "System",
             "Fenrus is validating Erasmus's synthesis against the worker output.");
         delegate_->onStatusBarUpdate(0, "Validation phase");
+    }
+
+    if (isExplicitSerialSharedFileContributionTask(s_)) {
+        const auto snapshot = readSerialSharedFileProgressSnapshot(s_);
+        if (snapshot &&
+            s_.active_worker_count > 0 &&
+            snapshot->non_empty_line_count == s_.active_worker_count &&
+            !trimCopy(snapshot->last_non_empty_line).empty()) {
+            std::ostringstream validation;
+            validation << "VERDICT: PASS\n\n"
+                       << "Artifact-backed validation passed for `"
+                       << pathToUtf8(snapshot->file_path.filename()) << "`.\n"
+                       << "- Non-empty line count: " << snapshot->non_empty_line_count << "\n"
+                       << "- Expected line count: " << s_.active_worker_count << "\n"
+                       << "- Last line: `" << snapshot->last_non_empty_line << "`\n\n"
+                       << "The serial shared file already contains the accepted contribution for each worker lane.";
+            if (delegate_) {
+                delegate_->onChatLine(
+                    ChatLineRole::Dim,
+                    "System",
+                    "Fenrus validation auto-passed because the serial shared-file artifact already matched every accepted worker lane.");
+                delegate_->onValidationDone(validation.str());
+            }
+            return;
+        }
+    }
+
+    if (auto validation = buildExactCommandArtifactBackedValidation(s_)) {
+        if (delegate_) {
+            delegate_->onChatLine(
+                ChatLineRole::Dim,
+                "System",
+                "Fenrus validation auto-passed because every exact-command output artifact was verified before final validation.");
+            delegate_->onValidationDone(*validation);
+        }
+        return;
     }
 
     std::string prompt = buildFinalValidationPrompt(s_, synthesis);

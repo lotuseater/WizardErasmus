@@ -232,7 +232,8 @@ std::vector<std::string> splitCsv(const std::string& raw) {
 std::string defaultSafeFilteredToolsCsv() {
     return "kb_status,search_symbols,smart_context,recall_lessons,get_project_notes,"
            "recall_procedure,cognitive_pulse,prepare_context,error_diagnosis,tool_usage_stats,"
-           "project_detect,codex_history_report,memory_hygiene_report,cache_hotspots,cache_stats";
+           "project_detect,codex_history_report,memory_hygiene_report,cache_hotspots,cache_stats,"
+           "first_moves_predict,first_moves_logic_advice,first_moves_stats";
 }
 
 std::string promotionCandidateSafeFilteredToolsCsv() {

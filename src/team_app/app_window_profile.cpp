@@ -599,6 +599,12 @@ bool AppWindow::applyStartupProfileForAutomation(const nlohmann::json& request,
         changed_default_profile = true;
     }
 
+    if (const std::optional<std::string> args =
+            optionalJsonStringField(request, {"args"})) {
+        default_profile_.args = *args;
+        changed_default_profile = true;
+    }
+
     if (const std::optional<std::string> model =
             optionalJsonStringField(request, {"model"})) {
         default_profile_.model = *model;

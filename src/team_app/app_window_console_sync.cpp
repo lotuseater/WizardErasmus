@@ -107,6 +107,8 @@ void AppWindow::requestConsoleSelectionSync(const std::string& agent_id,
 
     console_selection_sync_agent_id_ = resolved_agent;
     console_selection_sync_switch_to_terminal_ = switch_to_terminal;
+    console_last_selected_agent_id_ = resolved_agent;
+    console_last_selected_switch_to_terminal_ = switch_to_terminal;
     console_selection_sync_dirty_ = true;
     if (!terminal_refresh_posted_) {
         terminal_refresh_posted_ = true;
@@ -234,7 +236,11 @@ void AppWindow::startConsoleInspectRequest() {
         static_cast<unsigned long long>(GetTickCount64());
     const bool include_chat = current_tab_ == 0 || console_last_chat_payload_.empty();
     const bool include_summary =
-        current_tab_ == 2 || trimCopy(console_last_summary_text_).empty();
+        current_tab_ == 2 ||
+        trimCopy(console_last_summary_text_).empty() ||
+        wf_->phase == Phase::Synthesis ||
+        wf_->phase == Phase::Validation ||
+        wf_->phase == Phase::Complete;
     const std::string selected_terminal_id = trimCopy(selected_terminal_agent_id_);
     const bool terminal_tab_active = current_tab_ == 1;
     const bool terminal_cache_empty = remote_terminal_snapshots_.empty();

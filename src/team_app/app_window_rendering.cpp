@@ -817,6 +817,10 @@ void AppWindow::ensureSummaryVisibleContent() {
         setSummaryPlaceholderText(L"Waiting for the console runtime summary.");
         return;
     }
+    if (console_wrapper_mode_) {
+        renderSummaryView();
+        return;
+    }
 
     bool settled = areAllTreeAgentsSettled();
     if (!settled && wf_->phase != Phase::Complete && wf_->phase != Phase::Idle) {

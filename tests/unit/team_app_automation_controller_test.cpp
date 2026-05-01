@@ -731,6 +731,8 @@ TEST(TeamAppAutomationControllerTest, SnapshotLightReturnsCompactStatusWithWorkf
     wf.active_worker_count = 2;
     wf.workers_done = 1;
     wf.workers_errored = 0;
+    wf.trust_status = "prompt_required";
+    wf.pending_trust_project = "C:/repo/untrusted";
     wf.pending_agent_resumes["worker-3"] = team_app::PendingResume{};
     wf.inspection_state.last_control_plane_heartbeat_tick = 9876;
     wf.inspection_state.last_wait_reason = "waiting for fenrus review";
@@ -757,6 +759,8 @@ TEST(TeamAppAutomationControllerTest, SnapshotLightReturnsCompactStatusWithWorkf
     EXPECT_EQ(response["health"].value("control_plane_wait_reason", std::string{}),
               "waiting for fenrus review");
     EXPECT_EQ(response.value("pending_resumes", 0), 1);
+    EXPECT_EQ(response.value("trust_status", std::string{}), "prompt_required");
+    EXPECT_EQ(response.value("pending_trust_project", std::string{}), "C:/repo/untrusted");
 }
 
 TEST(TeamAppAutomationControllerTest,

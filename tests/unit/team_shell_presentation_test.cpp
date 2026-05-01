@@ -75,4 +75,37 @@ TEST(TeamShellPresentationTest, BuildsReadableTerminalTextAndStructuredSummary) 
     EXPECT_NE(meta.find("lines: 17"), std::string::npos);
 }
 
+TEST(TeamShellPresentationTest, WorkerResultsFallbackShowsLaneStatusInsteadOfEmptyPlaceholder) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Complete;
+    wf.run_mode = TeamRunMode::Full;
+    wf.active_worker_count = 2;
+    wf.current_task_utf8 = "Create separate worker files.";
+    wf.synthesis_result = "Erasmus reconstructed both worker outputs from artifacts.";
+    wf.validation_result = "VERDICT: PASS";
+    wf.last_completed_response["worker-1"] = "Worker 1 wrote worker_1_output.txt.";
+    wf.worker_finished["worker-2"] = true;
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "done"),
+        makeAgent("worker-2", "Worker 2", "worker", "done"),
+    };
+
+    team_app::Workstream workstream;
+    workstream.id = "workstream-2";
+    workstream.agent_id = "worker-2";
+    workstream.assignment = "Worker 2 owns worker_2_output.txt and writes the second file.";
+    workstream.accepted = true;
+    workstream.meta.status = "approved";
+    wf.workstreams[workstream.id] = workstream;
+
+    const std::string summary = team_app::buildStructuredSummaryText(wf);
+
+    EXPECT_EQ(summary.find("No worker completion summary was captured"), std::string::npos);
+    EXPECT_NE(summary.find("### worker-2"), std::string::npos);
+    EXPECT_NE(summary.find("Worker completion text was not captured"), std::string::npos);
+    EXPECT_NE(summary.find("finished=yes"), std::string::npos);
+    EXPECT_NE(summary.find("lane=accepted"), std::string::npos);
+    EXPECT_NE(summary.find("worker_2_output.txt"), std::string::npos);
+}
+
 } // namespace

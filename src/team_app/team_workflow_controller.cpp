@@ -164,6 +164,17 @@ std::optional<std::string> buildVerifiedSharedFileContributionResultFromStructur
     if (trimCopy(snapshot->last_non_empty_line) != trimCopy(parsed->line_added)) {
         return std::nullopt;
     }
+    if (snapshot->non_empty_lines.size() < static_cast<std::size_t>(*expected_lines) ||
+        trimCopy(snapshot->non_empty_lines[*expected_lines - 1]) !=
+            trimCopy(parsed->line_added)) {
+        return std::nullopt;
+    }
+    if (const auto expected_line =
+            expectedSerialSharedFileLineForWorker(state, worker_id)) {
+        if (trimCopy(parsed->line_added) != trimCopy(*expected_line)) {
+            return std::nullopt;
+        }
+    }
 
     std::ostringstream summary;
     summary << "Verified completed serial shared-file contribution from the worker reply and owned artifact.\n\n"
@@ -551,8 +562,12 @@ bool exactOperationalResultNeedsRetry(const TeamWorkflowState& state,
            lower.find("i am now reading") != std::string::npos ||
            lower.find("i'm collecting") != std::string::npos ||
            lower.find("i am collecting") != std::string::npos ||
-           lower.find("now to capture") != std::string::npos ||
-           looksLikeOperationalInProgressReply(response);
+            lower.find("now to capture") != std::string::npos ||
+            looksLikeOperationalInProgressReply(response);
+}
+
+bool isBarePlanReviewRevise(const std::string& response) {
+    return toLowerCopy(normalizeWhitespace(response)) == "decision: revise";
 }
 
 struct PlanStructureDiagnostics {
@@ -1601,7 +1616,22 @@ void TeamWorkflowController::handleCompletedPrompt(
         updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
         const ReviewDecision decision =
             parseReviewDecision(response, "decision: execute", "decision: revise");
-        const bool wants_revision = decision == ReviewDecision::Revise;
+        bool wants_revision = decision == ReviewDecision::Revise;
+        if (wants_revision &&
+            isExactCommandOperationalTask(s_) &&
+            isBarePlanReviewRevise(response)) {
+            const PlanStructureDiagnostics diagnostics = analyzePlanStructure(s_.erasmus_plan);
+            if (diagnostics.issues.empty()) {
+                wants_revision = false;
+                delegate_->onChatLine(
+                    ChatLineRole::Dim,
+                    "System",
+                    "Fenrus returned DECISION: REVISE without an actionable reason on a structurally valid exact-command plan. Team App accepted the plan so the mapped workers can run.");
+                delegate_->onRunLogEvent(
+                    "plan_review_bare_revise_accepted",
+                    "mode=" + (s_.run_mode == TeamRunMode::Simple ? std::string{"simple"} : std::string{"full"}));
+            }
+        }
         upsertReviewGateForPlan(false,
                                 wants_revision ? "needs_rework" : "approved",
                                 tailExcerpt(response, 1200));

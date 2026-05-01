@@ -104,6 +104,19 @@ TEST(TeamAppManagedTerminalRegistryTest, JoinsRuntimeSessionsWithManagedSidecars
                   {"semantic_state", "plan_mode"},
                   {"cwd", "C:/repo"},
                   {"process_pid", 4242},
+                  {"loop_target_pwsh_pid", 4242},
+                  {"loop_target_pwsh_pipe", "wizard-loop-target-4242"},
+                  {"loop_driver_pwsh_pipe", "wizard-loop-driver-4242"},
+                  {"spawn_via", "start_wizard_managed_terminal"},
+                  {"terminal_display_host", "windows_terminal"},
+                  {"pwsh_exe", "C:/Wizard/pwsh.exe"},
+                  {"wt_exe", "C:/Tools/wt.exe"},
+                  {"wt_window_target", "wizard-loops"},
+                  {"wt_tab_title", "Codex Loop 4242"},
+                  {"wt_tab_color", "#2563EB"},
+                  {"powershell_analysis_cache_path", "C:/Cache/codex-4242.cache"},
+                  {"powershell_analysis_cache_source", "default"},
+                  {"analysis_cache_isolated", true},
                   {"last_text_source", "uia"},
                   {"last_delivery_mode", "background_success"},
               });
@@ -138,9 +151,23 @@ TEST(TeamAppManagedTerminalRegistryTest, JoinsRuntimeSessionsWithManagedSidecars
     EXPECT_EQ(entry.value("provider", std::string{}), "codex");
     EXPECT_EQ(entry.value("semantic_state", std::string{}), "plan_mode");
     EXPECT_EQ(entry.value("last_text_source", std::string{}), "uia");
+    EXPECT_EQ(entry.value("pwsh_pipe", std::string{}), "wizard-loop-target-4242");
+    EXPECT_EQ(entry.value("driver_pwsh_pipe", std::string{}), "wizard-loop-driver-4242");
+    EXPECT_EQ(entry.value("loop_target_pwsh_pid", 0u), 4242u);
+    EXPECT_EQ(entry.value("spawn_via", std::string{}), "start_wizard_managed_terminal");
+    EXPECT_EQ(entry.value("terminal_display_host", std::string{}), "windows_terminal");
+    EXPECT_EQ(entry.value("pwsh_exe", std::string{}), "C:/Wizard/pwsh.exe");
+    EXPECT_EQ(entry.value("wt_exe", std::string{}), "C:/Tools/wt.exe");
+    EXPECT_EQ(entry.value("wt_window_target", std::string{}), "wizard-loops");
+    EXPECT_EQ(entry.value("wt_tab_title", std::string{}), "Codex Loop 4242");
+    EXPECT_EQ(entry.value("wt_tab_color", std::string{}), "#2563EB");
+    EXPECT_EQ(entry.value("powershell_analysis_cache_path", std::string{}),
+              "C:/Cache/codex-4242.cache");
+    EXPECT_EQ(entry.value("powershell_analysis_cache_source", std::string{}), "default");
+    EXPECT_TRUE(entry.value("analysis_cache_isolated", false));
     EXPECT_TRUE(entry.value("terminal_live", false));
     EXPECT_TRUE(entry.value("terminal_writable", false));
-    EXPECT_EQ(entry.value("terminal_control_mode", std::string{}), "queued_turn");
+    EXPECT_EQ(entry.value("terminal_control_mode", std::string{}), "wizard_pwsh_pipe");
     EXPECT_EQ(entry.value("terminal_view_mode", std::string{}), "live_terminal");
 }
 
@@ -174,6 +201,8 @@ TEST(TeamAppManagedTerminalRegistryTest, KeepsRuntimeOnlyEntriesWithoutMatchingS
 
     EXPECT_EQ(managed[0].value("agent_id", std::string{}), "worker-1");
     EXPECT_EQ(managed[0].value("provider", std::string{}), "codex");
+    EXPECT_EQ(managed[0].value("matched_by", std::string{}), "runtime_only");
+    EXPECT_EQ(managed[0].value("state", std::string{}), "runtime_only");
     EXPECT_FALSE(managed[0].value("terminal_live", true));
     EXPECT_FALSE(managed[0].value("terminal_writable", true));
     EXPECT_EQ(managed[0].value("terminal_control_mode", std::string{}), "none");
@@ -181,6 +210,8 @@ TEST(TeamAppManagedTerminalRegistryTest, KeepsRuntimeOnlyEntriesWithoutMatchingS
 
     EXPECT_EQ(managed[1].value("agent_id", std::string{}), "worker-2");
     EXPECT_EQ(managed[1].value("provider", std::string{}), "claude");
+    EXPECT_EQ(managed[1].value("matched_by", std::string{}), "runtime_process_only");
+    EXPECT_EQ(managed[1].value("state", std::string{}), "runtime_only");
     EXPECT_TRUE(managed[1].value("terminal_live", false));
     EXPECT_TRUE(managed[1].value("terminal_writable", false));
     EXPECT_EQ(managed[1].value("terminal_control_mode", std::string{}), "stdin");

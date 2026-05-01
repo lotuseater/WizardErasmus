@@ -87,6 +87,81 @@ TEST(TeamWorkflowControllerTest, SpawnWorkersHonorsExplicitWorkerCount) {
     EXPECT_EQ(erasmus->children[1].id, "worker-2");
 }
 
+TEST(TeamWorkflowControllerTest, SpawnWorkersAcceptsMarkdownBoldWorkerHeadings) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.current_task_utf8 = "Write an ordered two-line result.";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "planning", {
+            makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+            makeAgent("worker-2", "Worker 2", "worker", "waiting"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.spawnWorkers(
+        "WORKER_COUNT: 2\n\n"
+        "**Worker 1**\n"
+        "Create the first line.\n\n"
+        "**Worker 2**\n"
+        "Dependencies: Worker 1\n"
+        "Create the second line.\n");
+
+    EXPECT_EQ(wf.active_worker_count, 2);
+    ASSERT_EQ(wf.workstreams.size(), 2u);
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
+    auto worker2 = std::find_if(
+        wf.workstreams.begin(),
+        wf.workstreams.end(),
+        [](const auto& item) { return item.second.agent_id == "worker-2"; });
+    ASSERT_NE(worker2, wf.workstreams.end());
+    ASSERT_EQ(worker2->second.meta.dependencies.size(), 1u);
+    EXPECT_EQ(worker2->second.meta.dependencies.front(), "worker-1");
+}
+
+TEST(TeamWorkflowControllerTest, SpawnWorkersAcceptsBacktickQuotedDependencies) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.current_task_utf8 = "Write an ordered two-line result.";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "planning", {
+            makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+            makeAgent("worker-2", "Worker 2", "worker", "waiting"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.spawnWorkers(
+        "WORKER_COUNT: 2\n\n"
+        "Worker 1\n"
+        "- Create the first line.\n\n"
+        "Worker 2\n"
+        "- Dependencies: `Worker 1`\n"
+        "- Create the second line.\n");
+
+    EXPECT_EQ(wf.active_worker_count, 2);
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
+    auto worker2 = std::find_if(
+        wf.workstreams.begin(),
+        wf.workstreams.end(),
+        [](const auto& item) { return item.second.agent_id == "worker-2"; });
+    ASSERT_NE(worker2, wf.workstreams.end());
+    ASSERT_EQ(worker2->second.meta.dependencies.size(), 1u);
+    EXPECT_EQ(worker2->second.meta.dependencies.front(), "worker-1");
+}
+
 TEST(TeamWorkflowControllerTest, FenrusSupervisesWhileErasmusPlanningTurnIsActive) {
     TeamWorkflowState wf;
     wf.phase = Phase::Planning;
@@ -847,9 +922,7 @@ TEST(TeamWorkflowControllerTest,
     EXPECT_EQ(wf.workstreams["workstream-2"].meta.status, "approved");
     EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "done");
-    ASSERT_FALSE(delegate.dispatches.empty());
-    EXPECT_EQ(delegate.dispatches.back().agent_id, "erasmus");
-    EXPECT_NE(delegate.dispatches.back().tag.find("erasmus-synthesis"), std::string::npos);
+    EXPECT_TRUE(delegate.dispatches.empty());
 }
 
 TEST(TeamWorkflowControllerTest,
@@ -994,6 +1067,66 @@ TEST(TeamWorkflowControllerTest,
     EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "worker-4-task-"));
     EXPECT_NE(wf.last_completed_response["worker-3"].find("Verified completed serial shared-file contribution"),
               std::string::npos);
+}
+
+TEST(TeamWorkflowControllerTest,
+     HandleCompletedPromptRejectsSerialSharedFileReplyWhenOwnedLineIsMissing) {
+    const auto fixture_dir = makeArtifactFixtureDir("rejects_serial_shared_file_wrong_owned_line");
+    {
+        std::ofstream output(fixture_dir / "story_dialog.txt", std::ios::binary);
+        ASSERT_TRUE(output.good());
+        output << "Explorer: The bridge has vanished.\n"
+               << "Skeptic: Bridges do not vanish; people hide them.\n"
+               << "Mediator: Follow the lights, and argue after breakfast.\n";
+    }
+
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Work only in: " + pathUtf8(fixture_dir) + "\n\n"
+        "Full mode. Return only a short plan that starts with `WORKER_COUNT: 5`.\n"
+        "Create `story_dialog.txt` in the working directory.\n"
+        "Write a simple coherent five-line dialog where each worker contributes exactly one line in turn.\n"
+        "Worker 3 appends line 3 continuing the exchange.\n"
+        "Keep the file to exactly five non-empty lines total.\n";
+    wf.target_project_path = pathUtf8(fixture_dir);
+    wf.active_worker_count = 5;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "done"),
+        makeAgent("worker-2", "Worker 2", "worker", "done"),
+        makeAgent("worker-3", "Worker 3", "worker", "working"),
+        makeAgent("worker-4", "Worker 4", "worker", "waiting"),
+    };
+    wf.worker_finished["worker-1"] = true;
+    wf.worker_finished["worker-2"] = true;
+    wf.worker_subplan_states["worker-3"].assignment =
+        "Worker 3\nDependencies: Worker 2\nAppend line 3: `Builder: Then I will build us a louder one.` to `story_dialog.txt`.";
+    wf.worker_subplan_states["worker-3"].plan =
+        "Worker 3\nDependencies: Worker 2\nAppend line 3: `Builder: Then I will build us a louder one.` to `story_dialog.txt`.";
+    wf.worker_subplan_states["worker-3"].execute_directly = true;
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "worker-3",
+        "worker-3-task-10",
+        "FILE: story_dialog.txt\n"
+        "COUNT: 3\n"
+        "LINE: Mediator: Follow the lights, and argue after breakfast.");
+
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "worker-3");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "worker-3-serial-shared-file-retry-1"));
+    EXPECT_FALSE(wf.worker_finished["worker-3"]);
+    EXPECT_FALSE(wf.completion_review_states.contains("worker-3"));
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-4"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-4")->status, "waiting");
 }
 
 TEST(TeamWorkflowControllerTest,
@@ -1541,13 +1674,82 @@ TEST(TeamWorkflowControllerTest, SchedulerWaitsForDependencyBeforeLaunchingSecon
         "WORKER_COUNT: 2\n\n"
         "Worker 1: Repair the restore lane.\n"
         "Worker 2: Add focused validation.\n"
-        "Dependencies: Worker 1\n");
+        "- Dependencies: Worker 1\n");
 
     ASSERT_EQ(delegate.dispatches.size(), 1u);
     EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
     ASSERT_EQ(wf.workstreams.size(), 2u);
     EXPECT_EQ(wf.inspection_state.ready_workstream_ids.size(), 1u);
     EXPECT_EQ(wf.inspection_state.blocked_workstream_ids.size(), 1u);
+    auto worker2 = std::find_if(
+        wf.workstreams.begin(),
+        wf.workstreams.end(),
+        [](const auto& item) { return item.second.agent_id == "worker-2"; });
+    ASSERT_NE(worker2, wf.workstreams.end());
+    ASSERT_EQ(worker2->second.meta.dependencies.size(), 1u);
+    EXPECT_EQ(worker2->second.meta.dependencies.front(), "worker-1");
+}
+
+TEST(TeamWorkflowControllerTest,
+     SchedulerInfersSerialSharedFileDependenciesWhenPlanOmitsLabels) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Full mode. Return only a short plan that starts with `WORKER_COUNT: 5`.\n"
+        "Create `story_dialog.txt` in the working directory.\n"
+        "Write a simple coherent five-line dialog where each worker contributes exactly one line in turn.\n"
+        "Worker 2 appends line 2 responding to Worker 1.\n"
+        "Worker 3 appends line 3 building on Worker 2.\n"
+        "Worker 4 appends line 4 adding a quiet twist.\n"
+        "Worker 5 appends line 5 resolving the dialog cleanly.\n"
+        "Keep the file to exactly five non-empty lines total.\n";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "planning", {
+            makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+            makeAgent("worker-2", "Worker 2", "worker", "waiting"),
+            makeAgent("worker-3", "Worker 3", "worker", "waiting"),
+            makeAgent("worker-4", "Worker 4", "worker", "waiting"),
+            makeAgent("worker-5", "Worker 5", "worker", "waiting"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.spawnWorkers(
+        "WORKER_COUNT: 5\n\n"
+        "Worker 1\n"
+        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 1 --line \"Explorer: The bridge has vanished.\"\n\n"
+        "Worker 2\n"
+        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 2 --line \"Skeptic: Bridges do not vanish; people hide them.\"\n\n"
+        "Worker 3\n"
+        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 3 --line \"Builder: Then I will build us a louder one.\"\n\n"
+        "Worker 4\n"
+        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 4 --line \"Witness: Quiet, the river is carrying lanterns.\"\n\n"
+        "Worker 5\n"
+        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 5 --line \"Mediator: Follow the lights, and argue after breakfast.\"\n");
+
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
+    EXPECT_EQ(wf.active_worker_count, 5);
+    EXPECT_EQ(wf.inspection_state.ready_workstream_ids.size(), 1u);
+    EXPECT_EQ(wf.inspection_state.blocked_workstream_ids.size(), 4u);
+
+    for (int index = 2; index <= 5; ++index) {
+        const std::string worker_id = "worker-" + std::to_string(index);
+        const std::string previous_worker = "worker-" + std::to_string(index - 1);
+        const auto workstream = std::find_if(
+            wf.workstreams.begin(),
+            wf.workstreams.end(),
+            [&](const auto& item) { return item.second.agent_id == worker_id; });
+        ASSERT_NE(workstream, wf.workstreams.end()) << worker_id;
+        ASSERT_EQ(workstream->second.meta.dependencies.size(), 1u) << worker_id;
+        EXPECT_EQ(workstream->second.meta.dependencies.front(), previous_worker);
+    }
 }
 
 TEST(TeamWorkflowControllerTest, AppendInterventionSupersedesPriorBranchFreezeForSameAgent) {
@@ -2454,7 +2656,7 @@ TEST(TeamWorkflowControllerTest, StateAuditRecoversBlockedDirectWorkerExecutionT
 }
 
 TEST(TeamWorkflowControllerTest,
-     RecoverStalledAgentsPromotesSerialSharedFileArtifactWhileServerReplyStalls) {
+     RecoverStalledAgentsPromotesSerialSharedFileArtifactWhileWorkerTurnIsStillActive) {
     const auto fixture_dir = makeArtifactFixtureDir("stalled_serial_shared_file_artifact");
     {
         std::ofstream output(fixture_dir / "story_dialog.txt", std::ios::binary);
@@ -2501,8 +2703,9 @@ TEST(TeamWorkflowControllerTest,
         .exists = true,
         .uses_exec_transport = true,
         .awaiting_response = true,
-        .waiting_for_server_reply = true,
-        .server_wait_ms = 20000,
+        .waiting_for_server_reply = false,
+        .idle_ms = 1000,
+        .run_ms = 2000,
     };
     TeamWorkflowController controller(wf);
     controller.setDelegate(&delegate);
@@ -2514,6 +2717,142 @@ TEST(TeamWorkflowControllerTest,
     EXPECT_TRUE(wf.worker_finished["worker-2"]);
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-2")->status, "done");
     EXPECT_EQ(wf.last_completed_response["worker-2"].find("Recovered completed serial shared-file contribution"), 0u);
+}
+
+TEST(TeamWorkflowControllerTest,
+     RecoverStalledAgentsAcceptsExactCommandArtifactWhileWorkerTurnIsStillActive) {
+    const auto fixture_dir = makeArtifactFixtureDir("stalled_exact_command_artifact");
+    writeTimedWorkerArtifact(fixture_dir, 1, 3);
+
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Work only in: " + pathUtf8(fixture_dir) + "\n\n"
+        "Operational coordination only. No coding, no repo exploration.\n"
+        "Keep this exact mapping:\n"
+        "1: worker_1_output.txt => python timed_writer.py --worker-id 1 --output worker_1_output.txt --iterations 3 --interval-seconds 3\n";
+    wf.target_project_path = pathUtf8(fixture_dir);
+    wf.active_worker_count = 1;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+    wf.worker_finished["worker-1"] = false;
+    wf.worker_subplan_states["worker-1"].assignment =
+        "Run python timed_writer.py --worker-id 1 --output worker_1_output.txt --iterations 3 --interval-seconds 3.";
+    wf.worker_subplan_states["worker-1"].plan =
+        "EXECUTION_MODE: DIRECT\nRun the exact command and report concrete file facts.";
+    wf.worker_subplan_states["worker-1"].execute_directly = true;
+
+    Workstream ws;
+    ws.id = "workstream-5";
+    ws.agent_id = "worker-1";
+    ws.meta.status = "working";
+    wf.workstreams[ws.id] = ws;
+
+    MockWorkflowDelegate delegate;
+    delegate.process_snapshot_by_agent["worker-1"] = WorkflowDelegate::AgentProcessSnapshot{
+        .exists = true,
+        .uses_exec_transport = true,
+        .awaiting_response = true,
+        .waiting_for_server_reply = false,
+        .has_finished_run = false,
+        .completion_handled = false,
+        .backend_is_legacy_pipe = false,
+        .is_done = false,
+        .idle_ms = 1000,
+        .run_ms = 2000,
+        .active_task_tag = "worker-1-task-5",
+        .meaningful_output_size = 256,
+    };
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.recoverStalledAgents();
+
+    ASSERT_EQ(delegate.aborted_agents.size(), 1u);
+    EXPECT_EQ(delegate.aborted_agents.front().first, "worker-1");
+    EXPECT_NE(delegate.aborted_agents.front().second.find("exact-command artifact"),
+              std::string::npos);
+    EXPECT_TRUE(wf.worker_finished["worker-1"]);
+    EXPECT_EQ(wf.workers_done, 1);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "done");
+    EXPECT_TRUE(wf.workstreams["workstream-5"].accepted);
+    EXPECT_EQ(wf.last_completed_response["worker-1"].find("Recovered completed exact-command"), 0u);
+    EXPECT_EQ(wf.phase, Phase::Validation);
+    EXPECT_NE(wf.synthesis_result.find("worker_1_output.txt"), std::string::npos);
+    ASSERT_EQ(delegate.validation_done_responses.size(), 1u);
+    EXPECT_NE(delegate.validation_done_responses.front().find("VERDICT: PASS"), std::string::npos);
+    EXPECT_TRUE(delegate.dispatches.empty());
+}
+
+TEST(TeamWorkflowControllerTest,
+     RecoverStalledAgentsRetriesSerialSharedFileWorkerEvenWhenCodexStillUsesCpu) {
+    const auto fixture_dir = makeArtifactFixtureDir("stalled_serial_shared_file_high_cpu");
+    {
+        std::ofstream output(fixture_dir / "story_dialog.txt", std::ios::binary);
+        ASSERT_TRUE(output.good());
+        output << "Explorer: The bridge has vanished.\n";
+    }
+
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Work only in: " + pathUtf8(fixture_dir) + "\n\n"
+        "Full mode. Return only a short plan that starts with `WORKER_COUNT: 5`.\n"
+        "Create `story_dialog.txt` in the working directory.\n"
+        "Write a simple coherent five-line dialog where each worker contributes exactly one line in turn.\n"
+        "Worker 2 appends exactly line 2 as the skeptic: `Skeptic: Bridges do not vanish; people hide them.`\n"
+        "Keep the file to exactly five non-empty lines total.\n";
+    wf.target_project_path = pathUtf8(fixture_dir);
+    wf.active_worker_count = 2;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "done"),
+        makeAgent("worker-2", "Worker 2", "worker", "working"),
+    };
+    wf.worker_finished["worker-1"] = true;
+    wf.workers_done = 1;
+    wf.worker_subplan_states["worker-2"] = team_app::WorkerSubplanState{
+        .assignment = "Worker 2\nDependencies: Worker 1\nAppend line 2: `Skeptic: Bridges do not vanish; people hide them.` to `story_dialog.txt`.",
+        .plan = "Worker 2\nDependencies: Worker 1\nAppend line 2: `Skeptic: Bridges do not vanish; people hide them.` to `story_dialog.txt`.",
+        .execute_directly = true,
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.process_snapshot_by_agent["worker-2"] = WorkflowDelegate::AgentProcessSnapshot{
+        .exists = true,
+        .uses_exec_transport = true,
+        .awaiting_response = true,
+        .waiting_for_server_reply = false,
+        .has_finished_run = false,
+        .completion_handled = true,
+        .backend_is_legacy_pipe = false,
+        .is_done = false,
+        .idle_ms = 130000,
+        .run_ms = 500000,
+        .active_task_tag = "worker-2-task-4",
+        .meaningful_output_size = 128,
+    };
+    delegate.cpu_by_agent["worker-2"] = 95.0;
+    wf.agent_soft_nudge_count["worker-2"] = 1;
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.recoverStalledAgents();
+
+    ASSERT_EQ(delegate.aborted_agents.size(), 1u);
+    EXPECT_EQ(delegate.aborted_agents.front().first, "worker-2");
+    EXPECT_NE(delegate.aborted_agents.front().second.find("no output for 130s"),
+              std::string::npos);
 }
 
 TEST(TeamWorkflowControllerTest,
@@ -2605,6 +2944,184 @@ TEST(TeamWorkflowControllerTest,
         }
     }
     EXPECT_TRUE(saw_repair);
+}
+
+TEST(TeamWorkflowControllerTest,
+     WorkersDoneAutoSynthesizesAndValidatesCompletedSerialSharedFileArtifact) {
+    const auto fixture_dir = makeArtifactFixtureDir("workers_done_auto_synthesizes_serial_shared_file");
+    {
+        std::ofstream output(fixture_dir / "story_dialog.txt", std::ios::binary);
+        ASSERT_TRUE(output.good());
+        output << "Explorer: The bridge has vanished.\n";
+        output << "Skeptic: Bridges do not vanish; people hide them.\n";
+        output << "Builder: Then I will build us a louder one.\n";
+        output << "Witness: Quiet, the river is carrying lanterns.\n";
+        output << "Mediator: Follow the lights, and argue after breakfast.\n";
+    }
+
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Work only in: " + pathUtf8(fixture_dir) + "\n\n"
+        "Create `story_dialog.txt` in the working directory.\n"
+        "Write a simple coherent five-line dialog where each worker contributes exactly one line in turn.\n"
+        "Worker 5 appends line 5 resolving the dialog cleanly: \"Mediator: Follow the lights, and argue after breakfast.\"\n"
+        "Keep the file to exactly five non-empty lines total.\n";
+    wf.target_project_path = pathUtf8(fixture_dir);
+    wf.active_worker_count = 5;
+    wf.workers_done = 5;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "done"),
+        makeAgent("worker-2", "Worker 2", "worker", "done"),
+        makeAgent("worker-3", "Worker 3", "worker", "done"),
+        makeAgent("worker-4", "Worker 4", "worker", "done"),
+        makeAgent("worker-5", "Worker 5", "worker", "done"),
+    };
+    for (int index = 1; index <= 5; ++index) {
+        wf.worker_finished["worker-" + std::to_string(index)] = true;
+    }
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.onWorkersDone();
+
+    EXPECT_EQ(wf.phase, Phase::Validation);
+    EXPECT_NE(wf.synthesis_result.find("WORKER_COUNT: 5"), std::string::npos);
+    EXPECT_NE(wf.synthesis_result.find("Mediator: Follow the lights, and argue after breakfast."),
+              std::string::npos);
+    ASSERT_EQ(delegate.validation_done_responses.size(), 1u);
+    EXPECT_NE(delegate.validation_done_responses.front().find("VERDICT: PASS"), std::string::npos);
+    EXPECT_TRUE(delegate.dispatches.empty());
+}
+
+TEST(TeamWorkflowControllerTest, SynthesisDoneAutoValidatesCompletedSerialSharedFileArtifact) {
+    const auto fixture_dir = makeArtifactFixtureDir("synthesis_auto_validates_serial_shared_file");
+    {
+        std::ofstream output(fixture_dir / "story_dialog.txt", std::ios::binary);
+        ASSERT_TRUE(output.good());
+        output << "Explorer: The bridge has vanished.\n";
+        output << "Skeptic: Bridges do not vanish; people hide them.\n";
+        output << "Builder: Then I will build us a louder one.\n";
+        output << "Witness: Quiet, the river is carrying lanterns.\n";
+        output << "Mediator: Follow the lights, and argue after breakfast.\n";
+    }
+
+    TeamWorkflowState wf;
+    wf.phase = Phase::Synthesis;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Work only in: " + pathUtf8(fixture_dir) + "\n\n"
+        "Create `story_dialog.txt` in the working directory.\n"
+        "Write a simple coherent five-line dialog where each worker contributes exactly one line in turn.\n"
+        "Worker 5 appends line 5 resolving the dialog cleanly: \"Mediator: Follow the lights, and argue after breakfast.\"\n"
+        "Keep the file to exactly five non-empty lines total.\n";
+    wf.target_project_path = pathUtf8(fixture_dir);
+    wf.active_worker_count = 5;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "synthesizing"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.onSynthesisDone("The five-line dialog is assembled.");
+
+    EXPECT_EQ(wf.phase, Phase::Validation);
+    ASSERT_EQ(delegate.validation_done_responses.size(), 1u);
+    EXPECT_NE(delegate.validation_done_responses.front().find("VERDICT: PASS"), std::string::npos);
+    EXPECT_TRUE(delegate.dispatches.empty());
+}
+
+TEST(TeamWorkflowControllerTest, WorkersDoneAutoSynthesizesAndValidatesExactCommandArtifacts) {
+    const auto fixture_dir = makeArtifactFixtureDir("workers_done_auto_validates_exact_command");
+    writeTimedWorkerArtifact(fixture_dir, 1, 3);
+    writeTimedWorkerArtifact(fixture_dir, 2, 3);
+
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Work only in: " + pathUtf8(fixture_dir) + "\n\n"
+        "Operational coordination only. No coding, no repo exploration.\n"
+        "Keep this exact mapping:\n"
+        "1: worker_1_output.txt => python timed_writer.py --worker-id 1 --output worker_1_output.txt --iterations 3 --interval-seconds 3\n"
+        "2: worker_2_output.txt => python timed_writer.py --worker-id 2 --output worker_2_output.txt --iterations 3 --interval-seconds 3\n";
+    wf.target_project_path = pathUtf8(fixture_dir);
+    wf.active_worker_count = 2;
+    wf.workers_done = 2;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "done"),
+        makeAgent("worker-2", "Worker 2", "worker", "done"),
+    };
+    for (int index = 1; index <= 2; ++index) {
+        const std::string worker_id = "worker-" + std::to_string(index);
+        wf.worker_finished[worker_id] = true;
+        wf.worker_subplan_states[worker_id].assignment =
+            "Run python timed_writer.py --worker-id " + std::to_string(index) +
+            " --output worker_" + std::to_string(index) +
+            "_output.txt --iterations 3 --interval-seconds 3.";
+        wf.worker_subplan_states[worker_id].plan =
+            "EXECUTION_MODE: DIRECT\nRun the exact command and report concrete file facts.";
+        wf.worker_subplan_states[worker_id].execute_directly = true;
+    }
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.onWorkersDone();
+
+    EXPECT_EQ(wf.phase, Phase::Validation);
+    EXPECT_NE(wf.synthesis_result.find("WORKER_COUNT: 2"), std::string::npos);
+    EXPECT_NE(wf.synthesis_result.find("worker_1_output.txt"), std::string::npos);
+    EXPECT_NE(wf.synthesis_result.find("sha256="), std::string::npos);
+    ASSERT_EQ(delegate.validation_done_responses.size(), 1u);
+    EXPECT_NE(delegate.validation_done_responses.front().find("VERDICT: PASS"), std::string::npos);
+    EXPECT_NE(delegate.validation_done_responses.front().find("FOLLOW_UP: NONE"), std::string::npos);
+    EXPECT_TRUE(delegate.dispatches.empty());
+}
+
+TEST(TeamWorkflowControllerTest, SynthesisDoneAutoValidatesExactCommandArtifacts) {
+    const auto fixture_dir = makeArtifactFixtureDir("synthesis_auto_validates_exact_command");
+    writeTimedWorkerArtifact(fixture_dir, 1, 3);
+
+    TeamWorkflowState wf;
+    wf.phase = Phase::Synthesis;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Work only in: " + pathUtf8(fixture_dir) + "\n\n"
+        "Operational coordination only. Keep this exact mapping:\n"
+        "1: worker_1_output.txt => python timed_writer.py --worker-id 1 --output worker_1_output.txt --iterations 3 --interval-seconds 3\n";
+    wf.target_project_path = pathUtf8(fixture_dir);
+    wf.active_worker_count = 1;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "synthesizing"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+    };
+    wf.worker_subplan_states["worker-1"].assignment =
+        "Run python timed_writer.py --worker-id 1 --output worker_1_output.txt --iterations 3 --interval-seconds 3.";
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.onSynthesisDone("All exact-command artifacts are present.");
+
+    EXPECT_EQ(wf.phase, Phase::Validation);
+    ASSERT_EQ(delegate.validation_done_responses.size(), 1u);
+    EXPECT_NE(delegate.validation_done_responses.front().find("VERDICT: PASS"), std::string::npos);
+    EXPECT_TRUE(delegate.dispatches.empty());
 }
 
 TEST(TeamWorkflowControllerTest, StateAuditClearsStaleNonBlockingLeaderResume) {
@@ -2892,6 +3409,59 @@ TEST(TeamWorkflowControllerTest, FullPlanReviewAutoAcceptsBeyondReviewLimit) {
     EXPECT_TRUE(saw_auto_accept_chat);
 }
 
+TEST(TeamWorkflowControllerTest, BareFenrusReviseOnExactCommandPlanLaunchesWorkers) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Operational coordination task. Do not inspect the repo. Use exact launch commands and preserve the worker-to-command mapping.";
+    wf.target_project_path = "C:/repo/team";
+    wf.plan_review_pending = true;
+    wf.erasmus_plan =
+        "WORKER_COUNT: 2\n\n"
+        "Worker 1:\n"
+        "- Owned output: worker_1_output.txt\n"
+        "- Dependencies: none\n"
+        "- Command: python timed_writer.py --worker-id 1 --output worker_1_output.txt --iterations 3 --interval-seconds 3\n\n"
+        "Worker 2:\n"
+        "- Owned output: worker_2_output.txt\n"
+        "- Dependencies: none\n"
+        "- Command: python timed_writer.py --worker-id 2 --output worker_2_output.txt --iterations 3 --interval-seconds 3\n";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "planning", {
+            makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+            makeAgent("worker-2", "Worker 2", "worker", "waiting"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "fenrus",
+        "fenrus-review-2",
+        "DECISION: REVISE");
+
+    EXPECT_EQ(wf.phase, Phase::Execution);
+    EXPECT_TRUE(wf.workers_launched);
+    EXPECT_FALSE(wf.plan_review_pending);
+    ASSERT_EQ(delegate.dispatches.size(), 2u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
+    EXPECT_EQ(delegate.dispatches[1].agent_id, "worker-2");
+
+    bool saw_non_actionable_notice = false;
+    for (const auto& [role, text] : delegate.chat_lines) {
+        (void)role;
+        if (text.find("without an actionable reason") != std::string::npos) {
+            saw_non_actionable_notice = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_non_actionable_notice);
+}
+
 // Removed FullPlanReviewBeyondLimitDoesNotDuplicateQueuedRevisionPrompt:
 // after F5 auto-accept the controller does not queue an Erasmus revision
 // when at-or-beyond kMaxReviewRounds, so the duplicate-prevention premise
@@ -3079,6 +3649,85 @@ TEST(TeamWorkflowControllerTest, RecoverStalledAgentsFallsBackToWatchdogAfterSof
     ASSERT_EQ(delegate.aborted_agents.size(), 1u);
     EXPECT_EQ(delegate.aborted_agents[0].first, "worker-1");
     EXPECT_EQ(wf.agent_stall_recovery_count["worker-1"], 1);
+}
+
+TEST(TeamWorkflowControllerTest, RecoverStalledAgentsRetriesHighCpuPlanningGateTurn) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "waiting"),
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.process_snapshot_by_agent["fenrus"] = {
+        .exists = true,
+        .uses_exec_transport = true,
+        .awaiting_response = true,
+        .waiting_for_server_reply = false,
+        .has_finished_run = false,
+        .completion_handled = true,
+        .backend_is_legacy_pipe = false,
+        .is_done = false,
+        .server_wait_ms = 0,
+        .idle_ms = 130000,
+        .run_ms = 500000,
+        .active_task_tag = "fenrus-review-2",
+        .meaningful_output_size = 128,
+    };
+    delegate.cpu_by_agent["fenrus"] = 80.0;
+    wf.agent_soft_nudge_count["fenrus"] = 1;
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.recoverStalledAgents();
+
+    ASSERT_EQ(delegate.aborted_agents.size(), 1u);
+    EXPECT_EQ(delegate.aborted_agents.front().first, "fenrus");
+    EXPECT_NE(delegate.aborted_agents.front().second.find("no output for 130s"),
+              std::string::npos);
+}
+
+TEST(TeamWorkflowControllerTest, RecoverStalledAgentsRetriesHighCpuSynthesisGateTurn) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Synthesis;
+    wf.target_project_path = "C:/repo/team";
+    wf.synthesis_agent_id = "erasmus";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "synthesizing"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.process_snapshot_by_agent["erasmus"] = {
+        .exists = true,
+        .uses_exec_transport = true,
+        .awaiting_response = true,
+        .waiting_for_server_reply = false,
+        .has_finished_run = false,
+        .completion_handled = true,
+        .backend_is_legacy_pipe = false,
+        .is_done = false,
+        .server_wait_ms = 0,
+        .idle_ms = 130000,
+        .run_ms = 500000,
+        .active_task_tag = "erasmus-synthesis",
+        .meaningful_output_size = 128,
+    };
+    delegate.cpu_by_agent["erasmus"] = 80.0;
+    wf.agent_soft_nudge_count["erasmus"] = 1;
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.recoverStalledAgents();
+
+    ASSERT_EQ(delegate.aborted_agents.size(), 1u);
+    EXPECT_EQ(delegate.aborted_agents.front().first, "erasmus");
+    EXPECT_NE(delegate.aborted_agents.front().second.find("no output for 130s"),
+              std::string::npos);
 }
 
 TEST(TeamWorkflowControllerTest, RecoverStalledAgentsSoftNudgesManagedPlanModeWithoutAwaitingResponse) {

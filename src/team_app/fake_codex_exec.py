@@ -159,6 +159,12 @@ def main() -> int:
         },
     }) + "\n")
     sys.stdout.flush()
+    try:
+        post_turn_delay_ms = max(0, int(os.environ.get("WIZARD_FAKE_CODEX_POST_TURN_DELAY_MS", "0")))
+    except ValueError:
+        post_turn_delay_ms = 0
+    if post_turn_delay_ms:
+        time.sleep(post_turn_delay_ms / 1000.0)
     return 0
 
 

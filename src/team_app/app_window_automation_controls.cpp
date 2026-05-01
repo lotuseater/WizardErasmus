@@ -139,6 +139,7 @@ bool AppWindow::automationClick(const std::string& control, std::string& error) 
         error = "unknown control";
         return false;
     }
+    WORD id = static_cast<WORD>(GetDlgCtrlID(hwnd));
     wchar_t class_name[32] = {};
     GetClassNameW(hwnd, class_name, 32);
     if (_wcsicmp(class_name, WC_COMBOBOXW) == 0 || _wcsicmp(class_name, L"ComboBox") == 0) {
@@ -148,10 +149,9 @@ bool AppWindow::automationClick(const std::string& control, std::string& error) 
         return true;
     }
     if (_wcsicmp(class_name, L"Button") == 0) {
-        PostMessageW(hwnd, BM_CLICK, 0, 0);
+        onCommand(id, BN_CLICKED);
         return true;
     }
-    WORD id = static_cast<WORD>(GetDlgCtrlID(hwnd));
     onCommand(id, BN_CLICKED);
     return true;
 }
@@ -315,6 +315,34 @@ std::string AppWindow::automationControlText(const std::string& control, std::st
         return readableTerminalTextForSelectedAgent();
     }
     if (hwnd == summary_text_) {
+        if (console_wrapper_mode_) {
+            nlohmann::json response;
+            std::string inspect_error;
+            if (sendCommandToConsoleRuntime(
+                    nlohmann::json{
+                        {"cmd", "inspect"},
+                        {"include_chat", false},
+                        {"include_summary", true},
+                        {"include_session_preview", false},
+                        {"include_terminals", false},
+                        {"include_managed_terminals", false},
+                        {"snapshot_rev", console_snapshot_rev_},
+                        {"summary_rev", console_summary_rev_},
+                    },
+                    10000,
+                    response,
+                    inspect_error)) {
+                applyConsoleInspectPayload(response);
+                flushPendingConsoleUiState(true);
+            }
+            const std::string summary = trimCopy(console_summary_text_);
+            if (!summary.empty()) {
+                if (current_tab_ == 2) {
+                    ensureSummaryVisibleContent();
+                }
+                return console_summary_text_;
+            }
+        }
         return toUtf8(summary_document_->plainText());
     }
     if (hwnd == terminal_view_->hwnd()) {

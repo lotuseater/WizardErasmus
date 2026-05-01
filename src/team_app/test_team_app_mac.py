@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+import unittest
 from pathlib import Path
 
 from team_app_ui_scenarios import (
@@ -57,7 +58,10 @@ def resolve_app_executable() -> Path:
     )
 
 
-APP_EXE = resolve_app_executable()
+try:
+    APP_EXE = resolve_app_executable()
+except FileNotFoundError as exc:
+    raise unittest.SkipTest(str(exc))
 
 
 def kill_stale_team_app_processes() -> None:

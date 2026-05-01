@@ -68,6 +68,11 @@ std::string wideToUtf8Local(const std::wstring& text) {
     return buffer;
 }
 
+bool isEmptyWorkflowSummaryPlaceholder(const std::string& text) {
+    const std::string trimmed = trimCopy(text);
+    return trimmed.find("No worker completion summary was captured") != std::string::npos;
+}
+
 std::string jsonStringValueOr(const json& payload,
                               std::string_view key,
                               const std::string& fallback = std::string()) {
@@ -894,16 +899,26 @@ std::string AppWindow::buildLightweightSnapshotJson() {
                        : (!remote_statuses.empty() && remote_statuses.begin().value().is_string()
                               ? remote_statuses.begin().key()
                               : std::string{}));
+        const std::string manual_console_selection =
+            (terminal_selection_source_ == TerminalSelectionSource::Manual ||
+             (!trimCopy(console_last_selected_agent_id_).empty() &&
+              trimCopy(console_last_selected_agent_id_) != trimCopy(selected_terminal_agent_id_)))
+                ? trimCopy(console_last_selected_agent_id_)
+                : std::string{};
         const std::string effective_selected_agent =
-            !trimCopy(selected_agent_id_).empty()
+            !manual_console_selection.empty()
+                ? manual_console_selection
+                : (!trimCopy(selected_agent_id_).empty()
                 ? selected_agent_id_
-                : first_terminal_candidate;
+                : first_terminal_candidate);
         const std::string effective_selected_terminal =
-            !trimCopy(selected_terminal_agent_id_).empty()
+            !manual_console_selection.empty()
+                ? manual_console_selection
+                : (!trimCopy(selected_terminal_agent_id_).empty()
                 ? selected_terminal_agent_id_
                 : (!effective_selected_agent.empty()
-                       ? effective_selected_agent
-                       : first_terminal_candidate);
+                   ? effective_selected_agent
+                   : first_terminal_candidate));
         snapshot["selected_agent"] = effective_selected_agent;
         snapshot["selected_terminal_id"] = effective_selected_terminal;
         snapshot["terminal_tab_count"] = number_or(
@@ -1105,6 +1120,11 @@ std::string AppWindow::buildLightweightSnapshotJson() {
 }
 
 nlohmann::json AppWindow::buildChatSnapshot() const {
+    if (console_wrapper_mode_ && console_pending_chat_dirty_ &&
+        console_pending_chat_.is_array()) {
+        return console_pending_chat_;
+    }
+
     nlohmann::json chat = nlohmann::json::array();
     std::unique_lock lock(chat_mutex_, std::try_to_lock);
     if (!lock.owns_lock()) {
@@ -1135,6 +1155,7 @@ SessionPreview AppWindow::buildSharedSessionPreview() const {
             {"summary", console_summary_text_},
             {"selected_agent_id", selected_agent_id_},
             {"selected_terminal_agent_id", selected_terminal_agent_id_},
+            {"console_last_selected_agent_id", console_last_selected_agent_id_},
             {"terminal_show_low_signal", terminal_show_low_signal_},
         }.dump();
         if (cache_key == shared_session_preview_cache_key_) {
@@ -1145,9 +1166,19 @@ SessionPreview AppWindow::buildSharedSessionPreview() const {
             .wf = *wf_,
             .prompt_text = wf_->current_task_utf8,
             .backend_label = std::string("gui-wrapper"),
-            .summary_text = console_summary_text_,
-            .selected_agent_id = selected_agent_id_,
-            .selected_terminal_agent_id = selected_terminal_agent_id_,
+            .summary_text = isEmptyWorkflowSummaryPlaceholder(console_summary_text_) ? std::string{} : console_summary_text_,
+            .selected_agent_id =
+                (terminal_selection_source_ == TerminalSelectionSource::Manual ||
+                 trimCopy(console_last_selected_agent_id_) != trimCopy(selected_terminal_agent_id_)) &&
+                        !trimCopy(console_last_selected_agent_id_).empty()
+                    ? trimCopy(console_last_selected_agent_id_)
+                    : selected_agent_id_,
+            .selected_terminal_agent_id =
+                (terminal_selection_source_ == TerminalSelectionSource::Manual ||
+                 trimCopy(console_last_selected_agent_id_) != trimCopy(selected_terminal_agent_id_)) &&
+                        !trimCopy(console_last_selected_agent_id_).empty()
+                    ? trimCopy(console_last_selected_agent_id_)
+                    : selected_terminal_agent_id_,
             .terminal_show_low_signal = terminal_show_low_signal_,
             .transcript_for_agent = [this](const std::string& agent_id) -> std::string {
                 if (const auto it = remote_terminal_snapshots_.find(agent_id);

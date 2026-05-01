@@ -68,8 +68,11 @@ inline double envDoubleOrDefault(const char* name, double fallback) {
 inline bool isExactCommandOperationalTask(const TeamWorkflowState& state) {
     const std::string lower = toLowerCopy(state.current_task_utf8);
     return lower.find("operational coordination task") != std::string::npos ||
+           lower.find("operational coordination only") != std::string::npos ||
            lower.find("do not inspect the repo") != std::string::npos ||
+           lower.find("no repo exploration") != std::string::npos ||
            lower.find("exact launch commands") != std::string::npos ||
+           lower.find("keep this exact mapping") != std::string::npos ||
            lower.find("worker-to-command mapping") != std::string::npos ||
            lower.find("helper script") != std::string::npos;
 }
@@ -123,6 +126,7 @@ struct SharedFileProgressSnapshot {
     std::filesystem::path file_path;
     int non_empty_line_count = 0;
     std::string last_non_empty_line;
+    std::vector<std::string> non_empty_lines;
 };
 
 inline std::string pathToUtf8(const std::filesystem::path& path) {
@@ -239,6 +243,79 @@ inline std::optional<int> expectedSerialSharedFileLineCountForWorker(
     }
 }
 
+inline bool looksLikeSharedFileNameLocal(const std::string& value) {
+    const std::string lower = toLowerCopy(trimCopy(value));
+    return lower.ends_with(".txt") || lower.ends_with(".md") ||
+           lower.find('\\') != std::string::npos ||
+           lower.find('/') != std::string::npos;
+}
+
+inline std::vector<std::string> quotedSegmentsAfterLocal(
+    const std::string& text,
+    std::size_t begin) {
+    std::vector<std::string> segments;
+    for (std::size_t i = begin; i < text.size(); ++i) {
+        const char quote = text[i];
+        if (quote != '"' && quote != '\'' && quote != '`') {
+            continue;
+        }
+        const std::size_t end = text.find(quote, i + 1);
+        if (end == std::string::npos) {
+            break;
+        }
+        std::string segment = trimCopy(text.substr(i + 1, end - i - 1));
+        if (!segment.empty()) {
+            segments.push_back(segment);
+        }
+        i = end;
+    }
+    return segments;
+}
+
+inline std::optional<std::string> expectedSerialSharedFileLineForWorker(
+    const TeamWorkflowState& state,
+    const std::string& worker_id) {
+    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(worker_id);
+    if (!expected_lines) {
+        return std::nullopt;
+    }
+    auto assignment_it = state.worker_subplan_states.find(worker_id);
+    if (assignment_it == state.worker_subplan_states.end()) {
+        return std::nullopt;
+    }
+    const std::string contract =
+        assignment_it->second.assignment + "\n" + assignment_it->second.plan;
+    const std::string lower = toLowerCopy(contract);
+    const std::string marker = "line " + std::to_string(*expected_lines);
+
+    std::size_t search = 0;
+    while (search < lower.size()) {
+        const std::size_t marker_pos = lower.find(marker, search);
+        if (marker_pos == std::string::npos) {
+            break;
+        }
+        const std::size_t next_line_marker = lower.find("line ", marker_pos + marker.size());
+        const std::size_t section_end =
+            next_line_marker == std::string::npos ? lower.size() : next_line_marker;
+        const std::string section = contract.substr(marker_pos, section_end - marker_pos);
+        const std::string section_lower = lower.substr(marker_pos, section_end - marker_pos);
+
+        std::size_t quoted_begin = 0;
+        const std::size_t colon = section_lower.find(':');
+        if (colon != std::string::npos) {
+            quoted_begin = colon + 1;
+        }
+
+        for (const auto& segment : quotedSegmentsAfterLocal(section, quoted_begin)) {
+            if (!looksLikeSharedFileNameLocal(segment)) {
+                return trimCopy(segment);
+            }
+        }
+        search = marker_pos + marker.size();
+    }
+    return std::nullopt;
+}
+
 inline std::optional<SharedFileProgressSnapshot> readSerialSharedFileProgressSnapshot(
     const TeamWorkflowState& state) {
     const std::string file_name = extractCreatedBacktickFilenameLocal(state.current_task_utf8);
@@ -292,6 +369,7 @@ inline std::optional<SharedFileProgressSnapshot> readSerialSharedFileProgressSna
             continue;
         }
         snapshot.last_non_empty_line = line;
+        snapshot.non_empty_lines.push_back(line);
         ++snapshot.non_empty_line_count;
     }
     return snapshot;
@@ -416,15 +494,10 @@ inline std::optional<std::string> buildRecoveredSharedFileContributionResultFrom
         trimCopy(snapshot->last_non_empty_line).empty()) {
         return std::nullopt;
     }
-    auto assignment_it = state.worker_subplan_states.find(worker_id);
-    std::string assignment = assignment_it == state.worker_subplan_states.end()
-        ? std::string{}
-        : assignment_it->second.assignment;
-    auto quote_start = assignment.find('"');
-    auto quote_end = quote_start == std::string::npos ? std::string::npos : assignment.find('"', quote_start + 1);
-    if (quote_start != std::string::npos && quote_end != std::string::npos && quote_end > quote_start + 1) {
-        const std::string expected_line = assignment.substr(quote_start + 1, quote_end - quote_start - 1);
-        if (trimCopy(snapshot->last_non_empty_line) != trimCopy(expected_line)) {
+    if (const auto expected_line =
+            expectedSerialSharedFileLineForWorker(state, worker_id)) {
+        if (snapshot->non_empty_lines.size() < static_cast<std::size_t>(*expected_lines) ||
+            trimCopy(snapshot->non_empty_lines[*expected_lines - 1]) != trimCopy(*expected_line)) {
             return std::nullopt;
         }
     }

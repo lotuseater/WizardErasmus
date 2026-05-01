@@ -163,6 +163,24 @@ TEST(LaunchProfileUtilsTest, ForceModelEnvOverridesDefaultAcrossPresets) {
     }
 }
 
+TEST(LaunchProfileUtilsTest, ForceReasoningEffortEnvOverridesDefault) {
+    {
+        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_REASONING_EFFORT", "low");
+        LaunchProfile codex;
+        codex.preset = LaunchPreset::Codex;
+        codex = team_app::normalizeLaunchProfileDefaultsPortable(codex);
+        EXPECT_EQ(codex.reasoning_effort, "low");
+    }
+    {
+        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_REASONING_EFFORT", "   ");
+        LaunchProfile codex;
+        codex.preset = LaunchPreset::Codex;
+        codex.reasoning_effort = "high";
+        codex = team_app::normalizeLaunchProfileDefaultsPortable(codex);
+        EXPECT_EQ(codex.reasoning_effort, "high");
+    }
+}
+
 TEST(LaunchProfileUtilsTest, InfersLauncherFamilyFromExplicitModelOverrides) {
     EXPECT_EQ(
         team_app::inferredPresetForModelOverridePortable("gpt-5.5", LaunchPreset::ClaudeLegacy),

@@ -82,6 +82,7 @@ void AppWindow::onTimer(UINT_PTR id) {
                 // child anyway so snapshot/phase state stays truthful instead
                 // of freezing at the last pre-command view.
                 pollConsoleRuntime();
+                flushPendingConsoleUiState(false);
                 pollAutomation();
                 break;
             }

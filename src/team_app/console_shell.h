@@ -311,6 +311,7 @@ private:
     bool keep_automation_artifacts_ = false;
     bool headless_prompts_ = false;
     std::optional<bool> automation_trust_decision_;
+    bool pending_resume_drain_active_ = false;
     mutable std::recursive_mutex state_mutex_;
     mutable std::mutex chat_mutex_;
     mutable std::mutex print_mutex_;

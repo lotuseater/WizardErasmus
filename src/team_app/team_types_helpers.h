@@ -436,6 +436,9 @@ inline std::string extractIndexedSection(const std::string& plan,
                (line.front() == '#' || line.front() == '-' || line.front() == '*' || line.front() == '>')) {
             line = trimCopy(line.substr(1));
         }
+        while (!line.empty() && line.back() == '*') {
+            line = trimCopy(line.substr(0, line.size() - 1));
+        }
         for (const auto& pattern : {
                  std::string(noun + " " + std::to_string(target_index)),
                  std::string(noun + " #" + std::to_string(target_index)),
@@ -533,13 +536,32 @@ inline int parseTaggedPositiveCount(std::string_view text,
     return -1;
 }
 
+inline std::string stripDirectiveListPrefix(std::string trimmed) {
+    trimmed = trimCopy(std::move(trimmed));
+    while (!trimmed.empty() &&
+           (trimmed.front() == '-' || trimmed.front() == '*' || trimmed.front() == '+')) {
+        trimmed = trimCopy(trimmed.substr(1));
+    }
+    if (!trimmed.empty() && std::isdigit(static_cast<unsigned char>(trimmed.front())) != 0) {
+        std::size_t index = 0;
+        while (index < trimmed.size() &&
+               std::isdigit(static_cast<unsigned char>(trimmed[index])) != 0) {
+            ++index;
+        }
+        if (index < trimmed.size() && (trimmed[index] == '.' || trimmed[index] == ')')) {
+            trimmed = trimCopy(trimmed.substr(index + 1));
+        }
+    }
+    return trimmed;
+}
+
 inline std::string parseTaggedDirectiveValue(std::string_view text,
                                              std::string_view key) {
     std::istringstream in{std::string(text)};
     std::string line;
     const std::string lower_key = toLowerCopy(trimCopy(std::string(key)));
     while (std::getline(in, line)) {
-        std::string trimmed = trimCopy(line);
+        std::string trimmed = stripDirectiveListPrefix(line);
         if (trimmed.empty()) {
             continue;
         }
@@ -895,6 +917,16 @@ inline bool usesFreshReviewContext(std::string_view tag_prefix) {
 inline std::string matchDirectiveTarget(std::string token,
                                         const std::vector<std::string>& allowed_ids) {
     token = toLowerCopy(trimCopy(token));
+    while (!token.empty() &&
+           (token.front() == '`' || token.front() == '\'' || token.front() == '"' ||
+            token.front() == '[' || token.front() == '(')) {
+        token = trimCopy(token.substr(1));
+    }
+    while (!token.empty() &&
+           (token.back() == '`' || token.back() == '\'' || token.back() == '"' ||
+            token.back() == ']' || token.back() == ')' || token.back() == '.')) {
+        token = trimCopy(token.substr(0, token.size() - 1));
+    }
     if (token.empty()) return {};
     for (const auto& allowed_id : allowed_ids) {
         if (token == toLowerCopy(allowed_id)) return allowed_id;
@@ -923,7 +955,7 @@ inline std::vector<std::string> parseDependencyTargets(
     std::istringstream in{std::string(text)};
     std::string line;
     while (std::getline(in, line)) {
-        std::string trimmed = trimCopy(line);
+        std::string trimmed = stripDirectiveListPrefix(line);
         if (trimmed.empty()) {
             continue;
         }

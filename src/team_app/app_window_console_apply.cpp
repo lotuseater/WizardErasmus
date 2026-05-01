@@ -483,6 +483,14 @@ void AppWindow::flushPendingConsoleUiState(bool force) {
     if (!has_pending) {
         return;
     }
+    if (automation_pending &&
+        console_pending_summary_dirty_ &&
+        (current_tab_ == 2 ||
+         wf_->phase == Phase::Complete ||
+         trimCopy(console_summary_text_).empty())) {
+        applyConsoleSummaryText(console_pending_summary_text_);
+        console_pending_summary_dirty_ = false;
+    }
     if (automation_pending) {
         return;
     }
@@ -509,6 +517,13 @@ void AppWindow::flushPendingConsoleUiState(bool force) {
             return;
         }
     }
+    if (console_pending_summary_dirty_) {
+        applyConsoleSummaryText(console_pending_summary_text_);
+        console_pending_summary_dirty_ = false;
+        if (slice_console_updates || automationCommandPending()) {
+            return;
+        }
+    }
     if (console_pending_chat_dirty_) {
         applyConsoleChatSnapshot(console_pending_chat_);
         console_pending_chat_dirty_ = false;
@@ -529,14 +544,6 @@ void AppWindow::flushPendingConsoleUiState(bool force) {
             return;
         }
     }
-    if (console_pending_summary_dirty_) {
-        applyConsoleSummaryText(console_pending_summary_text_);
-        console_pending_summary_dirty_ = false;
-        if (slice_console_updates || automationCommandPending()) {
-            return;
-        }
-    }
-
     console_force_ui_apply_ = false;
     console_ui_apply_deferred_for_move_size_ = false;
     console_last_ui_apply_tick_ = now;
@@ -719,9 +726,13 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
                !console_profile_sync_payload_.empty() &&
                currentToolbarProfilePayload() == console_profile_sync_payload_) {
         const unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+        const unsigned long long retry_ms =
+            envUnsignedLongLongOrDefault(
+                "WIZARD_TEAM_APP_CONSOLE_PROFILE_SYNC_RETRY_MS",
+                30000ULL);
         if (console_last_profile_sync_retry_tick_ == 0 ||
             now <= console_last_profile_sync_retry_tick_ ||
-            now - console_last_profile_sync_retry_tick_ >= 500ULL) {
+            now - console_last_profile_sync_retry_tick_ >= retry_ms) {
             console_last_profile_sync_retry_tick_ = now;
             syncConsoleStartupProfileFromUi();
         }
@@ -814,7 +825,14 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         }
     }
     if (console_wrapper_mode_ &&
-        terminal_selection_source_ == TerminalSelectionSource::Manual) {
+        !desired_remote_selection.empty() &&
+        !remote_matches_desired_selection) {
+        next_selected_agent = desired_remote_selection;
+        next_selected_terminal = desired_remote_selection;
+    }
+    if (console_wrapper_mode_ &&
+        terminal_selection_source_ == TerminalSelectionSource::Manual &&
+        (desired_remote_selection.empty() || remote_matches_desired_selection)) {
         if (!trimCopy(selected_agent_id_).empty()) {
             next_selected_agent = selected_agent_id_;
         }
@@ -903,10 +921,7 @@ void AppWindow::applyConsoleTerminalSnapshots(const nlohmann::json& terminals) {
 void AppWindow::applyConsoleSummaryText(const std::string& summary_text) {
     console_summary_text_ = summary_text;
     markSummaryDirty();
-    if (current_tab_ == 2 &&
-        (!console_wrapper_mode_ ||
-         wf_->phase == Phase::Complete ||
-         wf_->phase == Phase::Idle)) {
+    if (current_tab_ == 2) {
         ensureSummaryVisibleContent();
     }
 }

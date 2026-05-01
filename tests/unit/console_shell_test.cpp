@@ -1373,6 +1373,44 @@ TEST(ConsoleShellTest, AutomaticResumeUsesRestoredQueueForInertSessionBeforeQueu
     EXPECT_TRUE(session->awaitingResponse());
 }
 
+TEST(ConsoleShellTest, PendingResumeWithoutRuntimeSessionCountsAsActiveTurn) {
+    team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
+
+    shell.wf_->pending_agent_resumes["erasmus"] = team_app::PendingResume{
+        .prompt = "Resume failed launcher",
+        .tag = "erasmus-plan",
+        .detail = "Gemini startup could not complete",
+        .automatic_retry = true,
+    };
+
+    const team_app::WorkflowDelegate& delegate = shell;
+    EXPECT_TRUE(delegate.agentHasActiveOrPendingTurn("erasmus"));
+}
+
+TEST(ConsoleShellTest, StartupProfileSyncDoesNotDemoteActiveTinyPromptFromAgentMode) {
+    team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
+
+    shell.wf_->phase = team_app::Phase::Planning;
+    shell.wf_->current_task_utf8 = "Hi";
+    shell.wf_->run_mode = team_app::TeamRunMode::Agent;
+
+    nlohmann::json response;
+    std::string error_code;
+    std::string error_message;
+    team_app::AutomationController::Delegate& delegate = shell;
+    ASSERT_TRUE(delegate.setStartupProfileForAutomation(
+        {
+            {"team_mode", "simple"},
+            {"launcher_preset", "gemini"},
+            {"dangerous_mode", true},
+        },
+        response,
+        error_code,
+        error_message));
+
+    EXPECT_EQ(shell.wf_->run_mode, team_app::TeamRunMode::Agent);
+}
+
 TEST(ConsoleShellTest, RestoreSessionFromPathRepairsWorkflowEvenWithInertRestoredRuntimeSessions) {
     auto host = std::make_unique<RecordingRestoreHost>();
     RecordingRestoreHost* host_ptr = host.get();

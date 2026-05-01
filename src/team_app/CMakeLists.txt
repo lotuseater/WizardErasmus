@@ -122,6 +122,7 @@ set(team_app_console_sources
     console_shell.cpp
     console_shell_internal.cpp
     console_shell_snapshots.cpp
+    console_shell_failure_recovery.cpp
     main_console.cpp
 )
 

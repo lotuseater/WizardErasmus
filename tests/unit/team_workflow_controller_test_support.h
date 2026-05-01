@@ -97,6 +97,7 @@ public:
     std::vector<std::string> started_follow_up_tasks;
     std::vector<std::string> terminal_routed_agents;
     std::vector<std::string> trust_requests;
+    std::vector<std::string> validation_done_responses;
     std::map<std::string, bool> dispatch_result_by_agent;
     std::map<std::string, std::string> dispatch_failure_detail_by_agent;
     std::map<std::string, bool> active_turn_by_agent;
@@ -107,6 +108,7 @@ public:
     std::map<std::string, std::string> derived_status_by_agent;
     std::map<std::string, std::string> transcript_by_agent;
     std::map<std::string, std::string> model_by_agent;
+    std::map<std::string, double> cpu_by_agent;
     std::set<std::string> legacy_recovery_pairs;
     std::vector<std::string> active_exec_agents;
     std::map<std::string, std::string> reasoning_effort_by_agent;
@@ -197,7 +199,9 @@ public:
                                 const std::string&,
                                 const std::string&,
                                 const std::string&) override {}
-    void onValidationDone(const std::string&) override {}
+    void onValidationDone(const std::string& response) override {
+        validation_done_responses.push_back(response);
+    }
     void dispatchInitialErasmusPlanIfReady(bool) override {}
     void startCompletedSessionFollowUpTask(const std::string& detail) override {
         started_follow_up_tasks.push_back(detail);
@@ -318,7 +322,12 @@ public:
         return true;
     }
 
-    double agentCpuUsagePercent(const std::string&) const override { return 0.0; }
+    double agentCpuUsagePercent(const std::string& agent_id) const override {
+        if (const auto it = cpu_by_agent.find(agent_id); it != cpu_by_agent.end()) {
+            return it->second;
+        }
+        return 0.0;
+    }
 
     std::string agentCurrentModel(const std::string& agent_id) const override {
         if (const auto it = model_by_agent.find(agent_id); it != model_by_agent.end()) {

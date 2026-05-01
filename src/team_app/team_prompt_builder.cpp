@@ -35,8 +35,11 @@ bool localEnvironmentIndicatesGateBootstrap(const team_app::TeamWorkflowState& w
 bool isExactCommandOperationalTask(const team_app::TeamWorkflowState& wf) {
     const std::string lower = team_app::toLowerCopy(wf.current_task_utf8);
     return lower.find("operational coordination task") != std::string::npos ||
+           lower.find("operational coordination only") != std::string::npos ||
            lower.find("do not inspect the repo") != std::string::npos ||
+           lower.find("no repo exploration") != std::string::npos ||
            lower.find("exact launch commands") != std::string::npos ||
+           lower.find("keep this exact mapping") != std::string::npos ||
            lower.find("worker-to-command mapping") != std::string::npos ||
            lower.find("helper script") != std::string::npos;
 }
@@ -188,6 +191,7 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
 
     const std::string operational_guidance = isExactCommandOperationalTask(wf)
         ? "This task already gives exact commands, ownership, and outputs. Do not use extra skills, memory passes, or repo archaeology. Translate the supplied mapping into the required worker plan and stop. "
+          "Preserve the exact worker count and worker-to-command mapping. For independent per-worker command/output lanes, do not invent serial dependencies; write `Dependencies: none` unless the task explicitly names an upstream worker dependency. "
         : std::string{};
 
     return
@@ -198,6 +202,7 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
         "Provide exactly that many non-overlapping worker assignments using headings `Worker 1` through `Worker 7` only as needed. "
         "If the task already names worker-specific commands, output paths, or ownership, preserve that mapping exactly instead of redistributing the work. "
         "If the user explicitly wants different workers, perspectives, voices, or turn-taking contributions, preserve that structure even when the execution is intentionally serial. "
+        "For ordered shared-file writing, repeat the exact target file in every worker section and add `Dependencies:` lines so Worker 2 depends on Worker 1, Worker 3 on Worker 2, and so on. "
         "Prefer one worker for narrow or sequential tasks so Erasmus can keep the global picture while Worker 1 stays deep in execution context. "
         "Use more workers only when the decomposition is real and the extra coordination cost is justified. "
         "If one worker depends on another, name that explicitly inside the worker section with a `Dependencies:` line that references the upstream lane, for example `Worker-1` or `Worker 1`, instead of pretending the work is fully parallel. "
@@ -224,6 +229,7 @@ std::string buildPlanRevisionPrompt(const TeamWorkflowState& wf) {
 
     const std::string operational_guidance = isExactCommandOperationalTask(wf)
         ? "This is an exact-command operational task. Keep the rewrite minimal, preserve the supplied worker-to-command mapping, and do not reopen repo reconnaissance or skill selection. "
+          "For independent per-worker command/output lanes, use `Dependencies: none` instead of serial dependencies unless the original task explicitly states a dependency. "
         : std::string{};
 
     return
@@ -296,6 +302,7 @@ std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
 
     const std::string operational_guidance = isExactCommandOperationalTask(wf)
         ? "This is a bounded operational review with exact commands already supplied. Do not do a memory pass, skill selection, or repo archaeology. If the mapping, ownership, verification passes, and cleanup are intact, prefer DECISION: EXECUTE immediately. "
+          "Do not request DECISION: REVISE solely because independent exact-command lanes have `Dependencies: none`, or because harmless dependency labels are present while the exact supplied worker-to-command mapping is preserved. "
         : std::string{};
 
     return
@@ -303,8 +310,9 @@ std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
         "You are the sole blocking reviewer for this plan. Erasmus is the execution manager, but you hold the authority to approve or block the implementation structure. "
         "Check whether `WORKER_COUNT` matches the actual number of worker sections and whether the split is justified by real parallelism. "
         "If the task is mostly sequential, prefer fewer workers instead of decorative parallelism. "
-        "But when the user explicitly asks for different workers, perspectives, speakers, roles, or turn-taking contributions, that intentional structure can still be justified even if the execution is serial. Do not collapse that kind of user-requested staging just because later workers depend on earlier output. "
-        "Verify that worker dependencies are explicitly named with a `Dependencies:` line if one lane depends on another; accept either `Worker-1` or `Worker 1` notation when the referenced lane is unambiguous. "
+        "But when the user explicitly asks for different workers, perspectives, speakers, roles, story/dialog lines, or turn-taking contributions, that intentional structure can still be justified even if the execution is serial. Do not collapse that kind of user-requested staging just because later workers depend on earlier output. "
+        "For such ordered creative writing tasks, do not request DECISION: REVISE solely because later worker sections lack `Dependencies:` labels when the requested order, file target, and one-contribution-per-worker ownership are otherwise clear. "
+        "For software, runtime, repository, or other coordination work, verify that worker dependencies are explicitly named with a `Dependencies:` line if one lane depends on another; accept either `Worker-1` or `Worker 1` notation when the referenced lane is unambiguous. "
         "If the plan already gives clear ownership for a fixable repo or runtime defect, prefer DECISION: EXECUTE and let execution fix it. Request DECISION: REVISE only when ownership or verification for that blocker is still missing. "
         "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
         + operational_guidance

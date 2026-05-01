@@ -44,6 +44,9 @@ inline WorkflowDelegate::ManagedTerminalSnapshot managedTerminalSnapshotForAgent
         if (!entry.value("managed_session_id", std::string{}).empty()) {
             score += 1;
         }
+        if (!entry.value("pwsh_pipe", std::string{}).empty()) {
+            score += 2;
+        }
         if (score < best_score) {
             continue;
         }
@@ -56,6 +59,23 @@ inline WorkflowDelegate::ManagedTerminalSnapshot managedTerminalSnapshotForAgent
         snapshot.last_text_source = entry.value("last_text_source", std::string{});
         snapshot.last_delivery_mode = entry.value("last_delivery_mode", std::string{});
         snapshot.last_no_focus_failure = entry.value("last_no_focus_failure", std::string{});
+        snapshot.pwsh_pipe = entry.value("pwsh_pipe", std::string{});
+        snapshot.driver_pwsh_pipe = entry.value("driver_pwsh_pipe", std::string{});
+        snapshot.spawn_via = entry.value("spawn_via", std::string{});
+        snapshot.terminal_display_host =
+            entry.value("terminal_display_host", std::string{});
+        snapshot.pwsh_exe = entry.value("pwsh_exe", std::string{});
+        snapshot.wt_exe = entry.value("wt_exe", std::string{});
+        snapshot.wt_window_target =
+            entry.value("wt_window_target", std::string{});
+        snapshot.wt_tab_title = entry.value("wt_tab_title", std::string{});
+        snapshot.wt_tab_color = entry.value("wt_tab_color", std::string{});
+        snapshot.powershell_analysis_cache_path =
+            entry.value("powershell_analysis_cache_path", std::string{});
+        snapshot.powershell_analysis_cache_source =
+            entry.value("powershell_analysis_cache_source", std::string{});
+        snapshot.analysis_cache_isolated =
+            entry.value("analysis_cache_isolated", false);
         snapshot.terminal_live = entry.value("terminal_live", false);
         snapshot.terminal_writable = entry.value("terminal_writable", false);
         snapshot.terminal_control_mode =
@@ -141,6 +161,9 @@ inline std::string chooseClaudeStuckNudge(
 
 inline std::string managedTerminalModeLabel(
     const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    if (snapshot.terminal_control_mode == "wizard_pwsh_pipe") {
+        return "PowerShell pipe";
+    }
     if (snapshot.terminal_control_mode == "stdin") {
         return "Live terminal";
     }
@@ -190,6 +213,18 @@ inline nlohmann::json managedTerminalJson(
         {"last_text_source", snapshot.last_text_source},
         {"last_delivery_mode", snapshot.last_delivery_mode},
         {"last_no_focus_failure", snapshot.last_no_focus_failure},
+        {"pwsh_pipe", snapshot.pwsh_pipe},
+        {"driver_pwsh_pipe", snapshot.driver_pwsh_pipe},
+        {"spawn_via", snapshot.spawn_via},
+        {"terminal_display_host", snapshot.terminal_display_host},
+        {"pwsh_exe", snapshot.pwsh_exe},
+        {"wt_exe", snapshot.wt_exe},
+        {"wt_window_target", snapshot.wt_window_target},
+        {"wt_tab_title", snapshot.wt_tab_title},
+        {"wt_tab_color", snapshot.wt_tab_color},
+        {"powershell_analysis_cache_path", snapshot.powershell_analysis_cache_path},
+        {"powershell_analysis_cache_source", snapshot.powershell_analysis_cache_source},
+        {"analysis_cache_isolated", snapshot.analysis_cache_isolated},
         {"terminal_live", snapshot.terminal_live},
         {"terminal_writable", snapshot.terminal_writable},
         {"terminal_control_mode", snapshot.terminal_control_mode},
@@ -302,6 +337,40 @@ inline std::vector<std::string> managedTerminalPromptLines(
     if (!snapshot.last_text_source.empty()) {
         lines.push_back("managed_terminal_text_source: " + snapshot.last_text_source);
     }
+    if (!snapshot.pwsh_pipe.empty()) {
+        lines.push_back("managed_terminal_control_pipe: " + snapshot.pwsh_pipe);
+    }
+    if (!snapshot.driver_pwsh_pipe.empty()) {
+        lines.push_back("managed_terminal_driver_pipe: " + snapshot.driver_pwsh_pipe);
+    }
+    if (!snapshot.spawn_via.empty()) {
+        lines.push_back("managed_terminal_spawn_via: " + snapshot.spawn_via);
+    }
+    if (!snapshot.terminal_display_host.empty()) {
+        lines.push_back("managed_terminal_display_host: " +
+                        snapshot.terminal_display_host);
+    }
+    if (!snapshot.pwsh_exe.empty()) {
+        lines.push_back("managed_terminal_pwsh_exe: " + snapshot.pwsh_exe);
+    }
+    if (!snapshot.wt_window_target.empty()) {
+        lines.push_back("managed_terminal_wt_window: " +
+                        snapshot.wt_window_target);
+    }
+    if (!snapshot.wt_tab_title.empty()) {
+        lines.push_back("managed_terminal_wt_tab: " + snapshot.wt_tab_title);
+    }
+    if (!snapshot.wt_tab_color.empty()) {
+        lines.push_back("managed_terminal_wt_tab_color: " + snapshot.wt_tab_color);
+    }
+    if (!snapshot.wt_exe.empty()) {
+        lines.push_back("managed_terminal_wt_exe: " + snapshot.wt_exe);
+    }
+    if (!snapshot.powershell_analysis_cache_path.empty()) {
+        lines.push_back(
+            "managed_terminal_powershell_analysis_cache: " +
+            snapshot.powershell_analysis_cache_path);
+    }
     if (const std::string reason = managedTerminalReasonText(snapshot); !reason.empty()) {
         lines.push_back("managed_terminal_reason: " + reason);
     }
@@ -331,6 +400,21 @@ inline std::string managedTerminalUiHint(
     out << (snapshot.terminal_writable ? " writable" : " read-only");
     if (!snapshot.terminal_control_mode.empty()) {
         out << " mode=" << snapshot.terminal_control_mode;
+    }
+    if (!snapshot.spawn_via.empty()) {
+        out << " spawn=" << snapshot.spawn_via;
+    }
+    if (!snapshot.terminal_display_host.empty()) {
+        out << " display=" << snapshot.terminal_display_host;
+    }
+    if (!snapshot.pwsh_exe.empty()) {
+        out << " pwsh=" << snapshot.pwsh_exe;
+    }
+    if (!snapshot.wt_window_target.empty()) {
+        out << " wt_window=" << snapshot.wt_window_target;
+    }
+    if (!snapshot.wt_tab_color.empty()) {
+        out << " tab_color=" << snapshot.wt_tab_color;
     }
     if (!snapshot.semantic_state.empty()) {
         out << " " << snapshot.semantic_state;

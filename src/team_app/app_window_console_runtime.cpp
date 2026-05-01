@@ -666,6 +666,9 @@ void AppWindow::syncConsoleStartupProfileFromUi() {
     if (!trimCopy(profile.command).empty()) {
         command["command"] = profile.command;
     }
+    if (!trimCopy(profile.args).empty()) {
+        command["args"] = profile.args;
+    }
     if (!trimCopy(profile.model).empty()) {
         command["model"] = profile.model;
     }
@@ -701,6 +704,8 @@ void AppWindow::syncConsoleStartupProfileFromUi() {
             error == "timed out waiting for target instance response";
         if (transient_write_failure) {
             console_profile_sync_needed_on_connect_ = true;
+            console_last_profile_sync_retry_tick_ =
+                static_cast<unsigned long long>(GetTickCount64());
             return;
         }
         console_profile_sync_pending_ = false;

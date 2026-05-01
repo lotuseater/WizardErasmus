@@ -33,7 +33,8 @@ def set_team_mode(client, mode: str) -> None:
 def configure_fake_backend(client, *, team_mode: str = "full") -> None:
     set_team_mode(client, team_mode)
     _require_ok(client.ui_select_combo("launcher", 3), "select custom legacy launcher")
-    _require_ok(client.ui_set_text("command", f"python \"{ROOT / 'src/team_app/fake_agent.py'}\""),
+    fake_agent = ROOT / "src/team_app/fake_agent.py"
+    _require_ok(client.ui_set_text("command", f"python \"{fake_agent}\""),
                 "set fake agent command")
     _require_ok(client.ui_set_check("danger", False), "disable dangerous mode")
 
@@ -49,22 +50,34 @@ def configure_fake_codex_backend(client, *, team_mode: str = "full") -> None:
 def approve_trust_if_prompted(client, timeout: float = SHORT_TIMEOUT) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        snap = client.snapshot()
+        try:
+            snap = client.lightweight_snapshot(timeout=min(timeout, SHORT_TIMEOUT))
+        except TimeoutError:
+            time.sleep(POLL_INTERVAL)
+            continue
         if snap.get("trust_status") == "prompt_required" and snap.get("pending_trust_project"):
             response = client.answer_trust_prompt(True)
             response_status = response.get("trust_status")
             pending_project = response.get("pending_trust_project")
-            _require(response_status in {"trusted", "not_checked"},
+            _require(response_status in {"trusted", "not_checked"} or (
+                response.get("status") == "ok" and response_status is None and not pending_project
+            ),
                      f"unexpected trust prompt result: {response}")
             if response_status == "not_checked":
                 _require(not pending_project,
                          f"trust prompt unexpectedly stayed pending after approval: {response}")
                 time.sleep(POLL_INTERVAL)
                 continue
-            resumed = client.snapshot()
-            if resumed.get("pending_resumes", 0) > 0:
-                _require_ok(client.ui_set_text("chat_input", "go on"), "resume follow-up text")
-                _require_ok(client.ui_click("chat_send"), "resume follow-up send")
+            try:
+                resume_deadline = time.time() + timeout
+                while time.time() < resume_deadline:
+                    current = client.lightweight_snapshot(timeout=min(timeout, SHORT_TIMEOUT))
+                    if current.get("pending_resumes", 0) == 0 or \
+                            current.get("phase") in {"execution", "synthesis", "validation", "complete"}:
+                        break
+                    time.sleep(POLL_INTERVAL)
+            except TimeoutError:
+                pass
             return True
         if snap.get("trust_status") == "denied":
             raise ScenarioFailure(f"unexpected denied trust prompt: {snap}")

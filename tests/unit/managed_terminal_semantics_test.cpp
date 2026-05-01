@@ -31,9 +31,21 @@ TEST(ManagedTerminalSemanticsTest, BuildManagedTerminalByAgentCarriesSemanticSta
               {"last_text_source", "uia"},
               {"last_delivery_mode", "background_success"},
               {"last_no_focus_failure", "arrow_keys_ignored"},
+              {"pwsh_pipe", "wizard-loop-target-4242"},
+              {"driver_pwsh_pipe", "wizard-loop-driver-4242"},
+              {"spawn_via", "start_wizard_managed_terminal"},
+              {"terminal_display_host", "windows_terminal"},
+              {"pwsh_exe", "C:/Wizard/pwsh.exe"},
+              {"wt_exe", "C:/Tools/wt.exe"},
+              {"wt_window_target", "wizard-loops"},
+              {"wt_tab_title", "Codex Loop 4242"},
+              {"wt_tab_color", "#2563EB"},
+              {"powershell_analysis_cache_path", "C:/Cache/codex-4242.cache"},
+              {"powershell_analysis_cache_source", "default"},
+              {"analysis_cache_isolated", true},
               {"terminal_live", true},
               {"terminal_writable", true},
-              {"terminal_control_mode", "queued_turn"},
+              {"terminal_control_mode", "wizard_pwsh_pipe"},
               {"terminal_view_mode", "live_terminal"}}});
 
     const json normalized = buildManagedTerminalByAgent(managed, {"worker-1"});
@@ -49,12 +61,43 @@ TEST(ManagedTerminalSemanticsTest, BuildManagedTerminalByAgentCarriesSemanticSta
     EXPECT_EQ(entry.value("last_text_source", std::string{}), "uia");
     EXPECT_EQ(entry.value("last_delivery_mode", std::string{}), "background_success");
     EXPECT_EQ(entry.value("last_no_focus_failure", std::string{}), "arrow_keys_ignored");
+    EXPECT_EQ(entry.value("pwsh_pipe", std::string{}), "wizard-loop-target-4242");
+    EXPECT_EQ(entry.value("driver_pwsh_pipe", std::string{}), "wizard-loop-driver-4242");
+    EXPECT_EQ(entry.value("spawn_via", std::string{}), "start_wizard_managed_terminal");
+    EXPECT_EQ(entry.value("terminal_display_host", std::string{}), "windows_terminal");
+    EXPECT_EQ(entry.value("pwsh_exe", std::string{}), "C:/Wizard/pwsh.exe");
+    EXPECT_EQ(entry.value("wt_exe", std::string{}), "C:/Tools/wt.exe");
+    EXPECT_EQ(entry.value("wt_window_target", std::string{}), "wizard-loops");
+    EXPECT_EQ(entry.value("wt_tab_title", std::string{}), "Codex Loop 4242");
+    EXPECT_EQ(entry.value("wt_tab_color", std::string{}), "#2563EB");
+    EXPECT_EQ(entry.value("powershell_analysis_cache_path", std::string{}),
+              "C:/Cache/codex-4242.cache");
+    EXPECT_EQ(entry.value("powershell_analysis_cache_source", std::string{}), "default");
+    EXPECT_TRUE(entry.value("analysis_cache_isolated", false));
     EXPECT_TRUE(entry.value("terminal_live", false));
     EXPECT_TRUE(entry.value("terminal_writable", false));
-    EXPECT_EQ(entry.value("terminal_control_mode", std::string{}), "queued_turn");
+    EXPECT_EQ(entry.value("terminal_control_mode", std::string{}), "wizard_pwsh_pipe");
     EXPECT_EQ(entry.value("terminal_view_mode", std::string{}), "live_terminal");
     EXPECT_TRUE(entry.value("needs_recovery_attention", false));
     EXPECT_EQ(entry.value("reason", std::string{}), "waiting at Codex permissions prompt");
+}
+
+TEST(ManagedTerminalSemanticsTest, RuntimeOnlySessionStaysOutOfUserFacingReason) {
+    const json managed = json::array(
+        {json{{"agent_id", "worker-1"},
+              {"provider", "codex"},
+              {"state", "runtime_only"},
+              {"terminal_live", true},
+              {"terminal_writable", true},
+              {"terminal_control_mode", "queued_turn"},
+              {"terminal_view_mode", "live_terminal"}}});
+
+    const json normalized = buildManagedTerminalByAgent(managed, {"worker-1"});
+
+    ASSERT_TRUE(normalized.is_object());
+    ASSERT_TRUE(normalized.contains("worker-1"));
+    EXPECT_EQ(normalized["worker-1"].value("state", std::string{}), "runtime_only");
+    EXPECT_EQ(normalized["worker-1"].value("reason", std::string{}), "");
 }
 
 TEST(ManagedTerminalSemanticsTest, SnapshotForAgentPrefersLiveWritableEntry) {
@@ -157,6 +200,8 @@ TEST(ManagedTerminalSemanticsTest, ModeLabelsAndComposerTextReflectControlMode) 
     WorkflowDelegate::ManagedTerminalSnapshot queued_snapshot = stdin_snapshot;
     queued_snapshot.provider = "claude";
     queued_snapshot.terminal_control_mode = "queued_turn";
+    WorkflowDelegate::ManagedTerminalSnapshot pwsh_snapshot = stdin_snapshot;
+    pwsh_snapshot.terminal_control_mode = "wizard_pwsh_pipe";
     WorkflowDelegate::ManagedTerminalSnapshot transcript_snapshot = stdin_snapshot;
     transcript_snapshot.terminal_live = false;
     transcript_snapshot.terminal_writable = false;
@@ -165,6 +210,7 @@ TEST(ManagedTerminalSemanticsTest, ModeLabelsAndComposerTextReflectControlMode) 
 
     EXPECT_EQ(managedTerminalModeLabel(stdin_snapshot), "Live terminal");
     EXPECT_EQ(managedTerminalModeLabel(queued_snapshot), "Queued turn control");
+    EXPECT_EQ(managedTerminalModeLabel(pwsh_snapshot), "PowerShell pipe");
     EXPECT_EQ(managedTerminalModeLabel(transcript_snapshot), "Transcript only");
     EXPECT_EQ(managedTerminalComposerCue(stdin_snapshot), L"Send to the selected live terminal");
     EXPECT_EQ(managedTerminalComposerCue(queued_snapshot),
@@ -181,6 +227,18 @@ TEST(ManagedTerminalSemanticsTest, PromptLinesAndUiHintIncludeLastActionSummary)
         .present = true,
         .provider = "codex",
         .semantic_state = "plan_mode",
+        .pwsh_pipe = "wizard-loop-target",
+        .driver_pwsh_pipe = "wizard-loop-driver",
+        .spawn_via = "start_wizard_managed_terminal",
+        .terminal_display_host = "windows_terminal",
+        .pwsh_exe = "C:/Wizard/pwsh.exe",
+        .wt_exe = "C:/Tools/wt.exe",
+        .wt_window_target = "wizard-loops",
+        .wt_tab_title = "Codex Loop Test",
+        .wt_tab_color = "#059669",
+        .powershell_analysis_cache_path = "C:/Cache/codex-loop.cache",
+        .powershell_analysis_cache_source = "default",
+        .analysis_cache_isolated = true,
         .terminal_live = true,
         .terminal_writable = true,
         .terminal_control_mode = "queued_turn",
@@ -203,10 +261,54 @@ TEST(ManagedTerminalSemanticsTest, PromptLinesAndUiHintIncludeLastActionSummary)
                         lines.end(),
                         "managed_terminal_last_action: automation via queued_turn => queued | go on"),
               lines.end());
+    EXPECT_NE(std::find(lines.begin(),
+                        lines.end(),
+                        "managed_terminal_control_pipe: wizard-loop-target"),
+              lines.end());
+    EXPECT_NE(std::find(lines.begin(),
+                        lines.end(),
+                        "managed_terminal_driver_pipe: wizard-loop-driver"),
+              lines.end());
+    EXPECT_NE(std::find(lines.begin(),
+                        lines.end(),
+                        "managed_terminal_spawn_via: start_wizard_managed_terminal"),
+              lines.end());
+    EXPECT_NE(std::find(lines.begin(),
+                        lines.end(),
+                        "managed_terminal_display_host: windows_terminal"),
+              lines.end());
+    EXPECT_NE(std::find(lines.begin(),
+                        lines.end(),
+                        "managed_terminal_pwsh_exe: C:/Wizard/pwsh.exe"),
+              lines.end());
+    EXPECT_NE(std::find(lines.begin(),
+                        lines.end(),
+                        "managed_terminal_wt_window: wizard-loops"),
+              lines.end());
+    EXPECT_NE(std::find(lines.begin(),
+                        lines.end(),
+                        "managed_terminal_wt_tab: Codex Loop Test"),
+              lines.end());
+    EXPECT_NE(std::find(lines.begin(),
+                        lines.end(),
+                        "managed_terminal_wt_tab_color: #059669"),
+              lines.end());
+    EXPECT_NE(std::find(lines.begin(),
+                        lines.end(),
+                        "managed_terminal_powershell_analysis_cache: C:/Cache/codex-loop.cache"),
+              lines.end());
+    EXPECT_NE(std::find(lines.begin(),
+                        lines.end(),
+                        "managed_terminal_wt_exe: C:/Tools/wt.exe"),
+              lines.end());
     const std::string hint = managedTerminalUiHint(snapshot, &action);
     EXPECT_NE(hint.find("Queued turn control"), std::string::npos);
     EXPECT_NE(hint.find("last action=automation via queued_turn => queued | go on"),
               std::string::npos);
+    EXPECT_NE(hint.find("spawn=start_wizard_managed_terminal"), std::string::npos);
+    EXPECT_NE(hint.find("display=windows_terminal"), std::string::npos);
+    EXPECT_NE(hint.find("pwsh=C:/Wizard/pwsh.exe"), std::string::npos);
+    EXPECT_NE(hint.find("wt_window=wizard-loops"), std::string::npos);
 }
 
 TEST(ManagedTerminalSemanticsTest, ChooseClaudeStuckNudgeFallsBackForNonClaudeProvider) {

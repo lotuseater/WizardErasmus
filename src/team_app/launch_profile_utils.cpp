@@ -308,6 +308,12 @@ LaunchProfile normalizeLaunchProfileDefaultsPortable(LaunchProfile profile) {
             profile.model = std::move(trimmed);
         }
     }
+    if (const char* forced = std::getenv("WIZARD_TEAM_APP_FORCE_REASONING_EFFORT")) {
+        std::string trimmed = trimCopy(std::string(forced));
+        if (!trimmed.empty()) {
+            profile.reasoning_effort = std::move(trimmed);
+        }
+    }
     profile.model = normalizeModelForPresetPortable(std::move(profile.model), profile.preset);
     if (profile.model.empty()) {
         profile.model = defaultModelForPresetPortable(profile.preset);

@@ -255,6 +255,7 @@ std::string ConsoleShell::buildLightweightSnapshotJson() {
 
     nlohmann::json statuses = nlohmann::json::object();
     nlohmann::json reasons = nlohmann::json::object();
+    nlohmann::json active_providers = nlohmann::json::object();
     nlohmann::json pending_resume_agents = nlohmann::json::array();
     nlohmann::json recent_restore_sessions = nlohmann::json::array();
     nlohmann::json tree_agents = nlohmann::json::array();
@@ -269,8 +270,10 @@ std::string ConsoleShell::buildLightweightSnapshotJson() {
             continue;
         }
         agent_ids.push_back(agent->id);
+        const LaunchProfile profile = resolvedProfileForAgent(agent->id);
         statuses[agent->id] = agentDerivedVisibleStatus(agent->id);
         reasons[agent->id] = agentVisibleStatusReason(agent->id);
+        active_providers[agent->id] = providerNameForAgent(agent->id, profile);
     }
     const nlohmann::json managed_terminals = buildManagedTerminalSnapshot();
     nlohmann::json managed_terminal_by_agent = buildManagedTerminalByAgentPayload(
@@ -336,6 +339,8 @@ std::string ConsoleShell::buildLightweightSnapshotJson() {
     snapshot["agents"] = countTreeAgents(wf_->tree_agents);
     snapshot["session_id"] = wf_->session_id;
     snapshot["project_path"] = wf_->target_project_path;
+    snapshot["default_provider"] = providerNameForAgent("erasmus", default_profile_);
+    snapshot["active_provider_by_agent"] = std::move(active_providers);
     snapshot["recent_restore_sessions"] = std::move(recent_restore_sessions);
     snapshot["pending_resume_agents"] = std::move(pending_resume_agents);
     snapshot["agent_status_by_agent"] = std::move(statuses);

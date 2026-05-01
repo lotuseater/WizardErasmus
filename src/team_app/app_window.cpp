@@ -613,6 +613,18 @@ unsigned long envDelayMs(const char* name) {
     }
 }
 
+bool envFlagEnabled(const char* name) {
+    if (!name) {
+        return false;
+    }
+    const char* raw = std::getenv(name);
+    if (!raw) {
+        return false;
+    }
+    const std::string value = toLowerCopy(trimCopy(std::string(raw)));
+    return value == "1" || value == "true" || value == "yes" || value == "on";
+}
+
 bool terminateProcessByPid(unsigned int pid, DWORD timeout_ms) {
     if (pid == 0) {
         return true;
@@ -2456,6 +2468,9 @@ AppWindow::AppWindow()
       ctrl_storage_(std::make_shared<team_app::TeamWorkflowController>(*wf_)),
       ctrl_(*ctrl_storage_),
       terminal_view_(std::make_unique<team_app::TerminalControl>()) {
+    if (envFlagEnabled("WIZARD_TEAM_APP_DISABLE_GUI_WRAPPER")) {
+        console_wrapper_mode_ = false;
+    }
     chat_view_ = std::make_unique<team_app::DocumentView>();
     readable_terminal_view_ = std::make_unique<team_app::DocumentView>();
     summary_view_ = std::make_unique<team_app::DocumentView>();
@@ -3447,6 +3462,10 @@ void AppWindow::selectAgentForAutomation(const std::string& agent_id,
     markTerminalSelectionManual();
     selected_agent_id_ = agent_id;
     selected_terminal_agent_id_ = agent_id;
+    if (console_wrapper_mode_) {
+        console_last_selected_agent_id_ = agent_id;
+        console_last_selected_switch_to_terminal_ = switch_to_terminal;
+    }
     deferred_automation_select_agent_id_ = agent_id;
     deferred_automation_select_switch_to_terminal_ = switch_to_terminal;
     if (!deferred_automation_select_posted_) {

@@ -97,6 +97,14 @@ def resolve_cli_parts(cli_parts: list[str]) -> list[str]:
     program = cli_parts[0]
     resolved_candidates = candidate_cli_paths(program)
     if resolved_candidates:
+        for candidate in resolved_candidates:
+            if not candidate.lower().endswith(".cmd"):
+                continue
+            npm_dir = os.path.dirname(candidate)
+            js_path = os.path.join(npm_dir, "node_modules", "@google", "gemini-cli", "bundle", "gemini.js")
+            if os.path.exists(js_path):
+                return [shutil.which("node") or "node", js_path, *cli_parts[1:]]
+
         cli_path = resolved_candidates[0]
         if cli_path.lower().endswith(".cmd"):
             npm_dir = os.path.dirname(cli_path)

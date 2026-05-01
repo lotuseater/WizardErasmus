@@ -480,6 +480,11 @@ void TeamWorkflowController::recoverStalledAgents() {
 
         const bool leader_oversight_scope =
             isLeaderId(agent_id) && startsWith(snap.active_task_tag, "oversight-");
+        const bool phase_gate_scope =
+            isLeaderId(agent_id) &&
+            (s_.phase == Phase::Planning ||
+             s_.phase == Phase::Synthesis ||
+             s_.phase == Phase::Validation);
         const std::string progress_marker =
             leader_oversight_scope ? buildLeaderSupervisionProgressMarker(agent_id) : std::string{};
         const bool tracked_leader_scope =
@@ -533,10 +538,57 @@ void TeamWorkflowController::recoverStalledAgents() {
             continue;
         }
 
+        const bool serial_shared_file_worker_scope =
+            isPrimaryWorkerId(agent_id) &&
+            isExplicitSerialSharedFileContributionTask(s_) &&
+            !s_.worker_finished[agent_id] &&
+            !s_.last_completed_response.contains(agent_id) &&
+            !s_.completion_review_states.contains(agent_id);
+        const bool exact_command_worker_scope =
+            isPrimaryWorkerId(agent_id) &&
+            isExactCommandOperationalTask(s_) &&
+            !s_.worker_finished[agent_id] &&
+            !s_.last_completed_response.contains(agent_id) &&
+            !s_.completion_review_states.contains(agent_id);
         const unsigned long long idle_ms = snap.idle_ms;
         const unsigned long long run_ms = snap.run_ms;
         const unsigned long long server_wait_ms = snap.server_wait_ms;
         const bool server_waiting = snap.waiting_for_server_reply;
+        if (exact_command_worker_scope) {
+            auto subplan_it = s_.worker_subplan_states.find(agent_id);
+            if (subplan_it != s_.worker_subplan_states.end() &&
+                subplan_it->second.execute_directly &&
+                !subplan_it->second.subworkers_launched &&
+                !subplan_it->second.synthesis_started) {
+                if (auto recovered = buildRecoveredWorkerResultFromArtifact(
+                        s_, agent_id, subplan_it->second, server_wait_ms)) {
+                    (void)delegate_->abortStalledAgent(
+                        agent_id,
+                        "completed exact-command artifact recovered from artifact while worker turn was still active");
+                    handleCompletedPrompt(
+                        agent_id,
+                        agent_id + "-task-artifact-recovery",
+                        *recovered);
+                    delegate_->onRunLogEvent("exact_command_active_artifact_worker_recovered", agent_id);
+                    recovered_any = true;
+                    continue;
+                }
+            }
+        }
+        if (serial_shared_file_worker_scope &&
+            buildRecoveredSharedFileContributionResultFromArtifact(s_, agent_id)) {
+            (void)delegate_->abortStalledAgent(
+                agent_id,
+                "completed shared-file contribution recovered from artifact while worker turn was still active");
+            if (promoteSerialSharedFileAcceptanceIfReady(
+                    agent_id,
+                    "Team App verified the shared-file artifact while the worker turn was still active and accepted the serial lane",
+                    "serial_shared_file_active_artifact_accepted")) {
+                delegate_->onRunLogEvent("shared_file_active_artifact_worker_recovered", agent_id);
+                recovered_any = true;
+                continue;
+            }
+        }
         unsigned long long effective_server_wait_threshold_ms = server_wait_threshold_ms;
         if (isLeaderId(agent_id)) {
             effective_server_wait_threshold_ms =
@@ -552,14 +604,16 @@ void TeamWorkflowController::recoverStalledAgents() {
         } else {
             stalled = idle_ms >= idle_threshold_ms &&
                 run_ms >= runtime_threshold_ms &&
-                cpu_percent <= max_cpu_percent;
+                (serial_shared_file_worker_scope || phase_gate_scope ||
+                 cpu_percent <= max_cpu_percent);
         }
         const bool soft_nudge_due =
             !managed_prompt_blocked &&
             !server_waiting &&
             idle_ms >= soft_nudge_idle_ms &&
             run_ms >= soft_nudge_runtime_ms &&
-            (managed_plan_mode || cpu_percent <= max_cpu_percent);
+            (serial_shared_file_worker_scope || phase_gate_scope ||
+             managed_plan_mode || cpu_percent <= max_cpu_percent);
         if (server_waiting &&
             server_wait_ms >= artifact_recovery_server_wait_ms &&
             isPrimaryWorkerId(agent_id) &&
@@ -588,11 +642,7 @@ void TeamWorkflowController::recoverStalledAgents() {
         }
         if (server_waiting &&
             server_wait_ms >= shared_file_artifact_recovery_server_wait_ms &&
-            isPrimaryWorkerId(agent_id) &&
-            isExplicitSerialSharedFileContributionTask(s_) &&
-            !s_.worker_finished[agent_id] &&
-            !s_.last_completed_response.contains(agent_id) &&
-            !s_.completion_review_states.contains(agent_id)) {
+            serial_shared_file_worker_scope) {
             if (auto recovered = buildRecoveredSharedFileContributionResultFromArtifact(s_, agent_id)) {
                 (void)delegate_->abortStalledAgent(
                     agent_id,
