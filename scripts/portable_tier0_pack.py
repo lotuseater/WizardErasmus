@@ -130,6 +130,8 @@ def _sanitized_tool_cache() -> str:
         '        os.environ.get("WIZARD_TOOL_CACHE_DIR")\n        or ',
         "",
     )
+    text = text.replace("WIZARD_TOOL_CACHE_TELEMETRY_SALT", "CODEX_HOOK_CACHE_TELEMETRY_SALT")
+    text = text.replace("wizard-tool-cache-telemetry-v1", "codex-hook-cache-telemetry-v1")
     text = text.replace("wizard_mcp_server", "bridge_server")
     text = text.replace("src/mcp/hooks", "src/portable_hooks")
     text = text.replace("Src/MCP/Hooks", "Src/Portable/Hooks")

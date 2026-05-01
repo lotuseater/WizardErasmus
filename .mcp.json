@@ -15,7 +15,7 @@
         "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\src\\mcp\\codex_bridge_server.py"
       ],
       "env": {
-        "WIZARD_CODEX_ALLOWED_TOOLS": "kb_status,search_symbols,smart_context,recall_lessons,get_project_notes,recall_procedure,cognitive_pulse,prepare_context,error_diagnosis,tool_usage_stats,project_detect,codex_history_report,memory_hygiene_report,cache_hotspots,cache_stats,dab_find_window,dab_window_check,dab_screenshot,dab_ocr,dab_visual_scan,dab_element_map,dab_navigate,dab_smart_click,dab_click,dab_bg_click,dab_send_keys",
+        "WIZARD_CODEX_ALLOWED_TOOLS": "kb_status,search_symbols,smart_context,recall_lessons,get_project_notes,recall_procedure,cognitive_pulse,prepare_context,error_diagnosis,tool_usage_stats,project_detect,codex_history_report,memory_hygiene_report,cache_hotspots,cache_stats,first_moves_predict,first_moves_stats,first_moves_logic_advice,dab_find_window,dab_window_check,dab_screenshot,dab_ocr,dab_visual_scan,dab_element_map,dab_navigate,dab_smart_click,dab_click,dab_bg_click,dab_send_keys",
         "WIZARD_CODEX_BINARY": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\build\\wizard_erasmus.exe",
         "WIZARD_CODEX_CONFIG": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\.wizard_tool_rollout\\visual\\visual-control-stage3\\wizard.rollout.config.yaml"
       }

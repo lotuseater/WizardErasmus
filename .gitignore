@@ -53,6 +53,10 @@ data/promotion_candidates/
 # data/first_moves_index.json is intentionally tracked — counts only, no PII.
 data/first_moves_corpus.jsonl
 data/first_moves_corpus.manifest.json
+data/first_moves_corpus_cache.jsonl
+data/first_moves_cooccurrence.json
+data/first_moves/
+data/first_moves_logic_overlay.json
 data/first_moves_embeddings.npy
 data/first_moves_embedding_meta.json
 data/runtime/
