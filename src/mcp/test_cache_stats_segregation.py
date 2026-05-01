@@ -50,6 +50,20 @@ class CacheStatsSegregationTests(unittest.TestCase):
             source_trust=trust,
         )
 
+    def _put_agent(self, key_suffix: str, agent: str) -> str:
+        key = f"key-{key_suffix}"
+        self.tc.put(
+            key=key,
+            tool_name="Read",
+            canonical_input=f'{{"file_path":"/tmp/{key_suffix}"}}',
+            output_text="x" * 128,
+            project_dir=str(self.td),
+            ttl=0,
+            source_agent=agent,
+            source_trust="prod",
+        )
+        return key
+
     def test_test_rows_excluded_by_default(self):
         self._put("prod1", "prod")
         self._put("prod2", "prod")
@@ -92,6 +106,25 @@ class CacheStatsSegregationTests(unittest.TestCase):
         data_all = self.tc.stats(include_test=True)
         total_all = sum(a["entries"] for a in data_all["per_agent"])
         self.assertEqual(total_all, 1, data_all)
+
+    def test_agent_filter_reports_filtered_rows_separate_from_global_daily_counters(self):
+        codex_key = self._put_agent("codex1", "codex")
+        self._put_agent("claude1", "claude")
+        self.assertIsNotNone(self.tc.count_hit(codex_key, tool_name_hint="Read"))
+        self.assertIsNone(self.tc.get("missing-key", tool_name_hint="Read"))
+
+        data = self.tc.stats(agent="codex")
+
+        self.assertEqual(data["agent_filter"], "codex")
+        self.assertEqual(data["counter_scope"], "global_daily")
+        self.assertEqual(data["daily_totals"]["scope"], "global")
+        self.assertEqual(data["daily_totals"]["hits"], 1)
+        self.assertEqual(data["daily_totals"]["misses"], 1)
+        self.assertEqual(data["filtered_totals"]["scope"], "codex")
+        self.assertEqual(data["filtered_totals"]["entries"], 1)
+        self.assertEqual(data["filtered_totals"]["hits"], 1)
+        self.assertIsNone(data["filtered_totals"]["misses"])
+        self.assertIn("global daily", data["scope_note"])
 
 
 if __name__ == "__main__":

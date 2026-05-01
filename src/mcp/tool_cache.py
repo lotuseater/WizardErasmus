@@ -1746,10 +1746,11 @@ def stats(since_days: int = 7, agent: Optional[str] = None,
           include_test: bool = False) -> dict:
     """Return cross-agent or per-agent cache statistics.
 
-    The `agent` filter scopes per_tool / top_keys / per_agent counters to a
-    single agent ("claude" or "codex"). The daily hits/misses counters come
-    from the cache_stats_daily aggregator which is not tagged by agent, so
-    those remain global for now and are reported alongside the filtered view.
+    The `agent` filter scopes per_tool / top_keys / filtered_totals counters
+    to a single agent ("claude" or "codex"). The cache_stats_daily table is
+    intentionally preserved as a global compatibility view and is also
+    returned under daily_totals so callers do not mistake it for an
+    agent-specific hit rate.
 
     ``include_test``: T1.4 (2026-04-17). When False (default) synthetic rows
     tagged ``source_trust='test'`` are excluded so the hit-rate picture
@@ -1792,6 +1793,17 @@ def stats(since_days: int = 7, agent: Optional[str] = None,
         ]
 
         if agent_norm:
+            row_totals = c.execute(
+                f"""
+                SELECT COUNT(*) AS entries,
+                       COALESCE(SUM(hit_count),0) AS hits,
+                       COALESCE(SUM(bytes_out),0) AS stored_bytes,
+                       COALESCE(SUM(hit_count * bytes_out),0) AS estimated_bytes_saved
+                FROM tool_cache
+                WHERE source_agent = ?{trust_and}
+                """,
+                (agent_norm,),
+            ).fetchone()
             per_tool_rows = c.execute(
                 f"""
                 SELECT tool_name, COUNT(*) AS n, SUM(hit_count) AS hits,
@@ -1815,6 +1827,15 @@ def stats(since_days: int = 7, agent: Optional[str] = None,
                 (agent_norm,),
             ).fetchall()
         else:
+            row_totals = c.execute(
+                f"""
+                SELECT COUNT(*) AS entries,
+                       COALESCE(SUM(hit_count),0) AS hits,
+                       COALESCE(SUM(bytes_out),0) AS stored_bytes,
+                       COALESCE(SUM(hit_count * bytes_out),0) AS estimated_bytes_saved
+                FROM tool_cache{trust_clause}
+                """
+            ).fetchone()
             per_tool_rows = c.execute(
                 f"""
                 SELECT tool_name, COUNT(*) AS n, SUM(hit_count) AS hits,
@@ -1835,6 +1856,32 @@ def stats(since_days: int = 7, agent: Optional[str] = None,
             ).fetchall()
 
         db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
+        row_entries, row_hits, row_stored_bytes, row_saved = row_totals or (0, 0, 0, 0)
+        daily_totals = {
+            "scope": "global",
+            "basis": "cache_stats_daily",
+            "hits": hits,
+            "misses": misses,
+            "invalidations": invalidations,
+            "hit_rate": round(hit_rate, 4),
+            "bytes_saved": bytes_saved,
+            "kb_saved": round(bytes_saved / 1024, 1),
+        }
+        filtered_totals = {
+            "scope": agent_norm or "all",
+            "basis": "tool_cache_rows",
+            "entries": row_entries,
+            "hits": row_hits,
+            "stored_bytes": row_stored_bytes,
+            "estimated_bytes_saved": row_saved,
+            "misses": None,
+            "hit_rate": None,
+            "note": (
+                "Misses are not source-agent tagged; use daily_totals for "
+                "global hit/miss rate and filtered_totals for agent-scoped "
+                "entry/hit attribution."
+            ),
+        }
 
         result = {
             "window_days": since_days,
@@ -1847,6 +1894,14 @@ def stats(since_days: int = 7, agent: Optional[str] = None,
             "db_bytes": db_size,
             "include_test": bool(include_test),
             "agent_filter": agent_norm or "all",
+            "counter_scope": "global_daily",
+            "daily_totals": daily_totals,
+            "filtered_totals": filtered_totals,
+            "scope_note": (
+                "Top-level hits/misses/hit_rate are global daily counters. "
+                "When agent_filter is not 'all', use filtered_totals for the "
+                "agent-scoped row view."
+            ),
             "per_agent": per_agent,
             "per_tool": [
                 {"tool": t, "entries": n, "hits": h or 0, "bytes": b or 0}
