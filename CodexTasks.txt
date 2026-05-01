@@ -1,16 +1,36 @@
 1. Please improve loop functionality (codex loop, codex loop resume, claude loop).
 Add optional parameter prompt specifying initial text the loop type sends into agent sessions in plan mode.
 Improve loop PowerShell's tabs and windows usage. With the custom C:\Users\Oleh\Documents\GitHub\PowerShell it is possible. Make loop open controlled session not in a new window, but in a new tab in its own window.
-2. Read recent, updated last 44 hours conversations on this PC with Codex and Claude. 
-Run in loops Codex sessions on most valuable topics giving them initial prompts or restoring older conversations: 
+
+2. Read recent, updated last 44 hours conversations on this PC with Codex and Claude.
+Run in loops Codex sessions on most valuable topics giving them initial prompts or restoring older conversations:
  + About token usage reduction - in particular see one of the newest talks with Claude about
-  initial repo studying tool to save tokens for initial operations of AI done on a task - implement or extend such for Codex.
+  initial repo studying tool to save tokens for initial operations of AI done on a task - implement or extend such for Codex. Test your direct study output for WizardErasmus repo - save it  a file, and output of the tool for same repo - save in another file. Analyse differences. Tool should be not less informative as the explore prompt. Improve the tool.
+  You may also look at Cognos project for ideas how to improve the first-steps tool.
+  Note: that tool should always be used for the whole repo study/explore, not only on the start.
  + PowerShell repo improvements. In particular tab and windows navigation used by dab. Optimising loop and team app using custom PowerShell etc.
+ See "C:\Users\Oleh\Documents\GitHub\PowerShell\docs\wizard\Not_Finished.md" - if something not done, think what best to do with it.
+ 1. loop shouldn't print go on  session restore selection - it remove the list before I select 2 please continue
+  improving loop with custom C:\Users\Oleh\Documents\GitHub\PowerShell functionality (improve it and dab if needed) -
+  script and you should easily navigate tabs and windows of terminal, create new, access content and timestamps, send
+  input... So it should be easy for you and for loop to launch terminal and codex session in same window as you or loop
+  controller -- I want to see loop controller and controlled session in the same PowerShell window. Some of that is
+  partially done, but not yet as I see on practice..
  + Moving all code in GitHub\Serial_to_Google_Doc_topdown to C++
- + Fixing team app issues. Making it actually work and work according to TEAM_APP_MEMO.md.
- Currently it actually still crashes just on simple "Hi" prompt - agent should look on "C:\Users\Oleh\AppData\Local\Temp\wizard_team_app_crash.dmp".
+ + See TEAM_APP_MEMO.md. Test team app on real task with real codex launcher - test (it should be in this repo) where multiple workers write a story or a dialog from different perspectives line by line. Each they should write in a new uniquecly named common file. Observe, fix and improve according to the memo.
+ If/when all is good, see changes in custom branch in GitHub\PowerShell and also functionality in WizardErasmus that uses PowerShell - try to optimize improve team app with better use of terminals, but making sure not to break functionality, checking with the memo and the test.
+
+ + See C:\Users\Oleh\Documents\GitHub\Logs - ignore txt file, look at code of database manager code and at screenshots for it: C:\Users\Oleh\Documents\GitHub\Logs\screenshots. There are problems with Ukrainian translation of interface -
+
 Before initiating those conversations and while reading, make notes about problematic moments in them and possible improvements and write in new Problems_Improvements.md doc in the repo.
 Using this notes, improve initial prompts to new loop-talks and send propmts with suggestions to the restored talks.
-3. Using Problems_Improvements.md, you may come with a few tasks on your own. 
+
+3. Using Problems_Improvements.md, you may come with a few tasks on your own.
 Create prompts for them, write them in Problems_Improvements.md.
 And then launch Codex loop-sessions with those prompts.
+
+
+
+
+Seems I see where the problem is. With the fix I expect and what I wanted from you. I thought, each PowerShell session knows, in what window it resides. But you tell me, it's inside other app - Terminal.
+I've forked terminal and cloned it -- GitHub\terminal. I hope, it is the very same terminal , source code to it. Please check, customize for our needs. As I wanted to customize PowerShell. Extend both terminal, powersheel, dab in WizardErasmus to know and do more about each other. For convenient collaboration, actions, search of terminal windows and powershell aps, creating/closing powershell in specific terminal window and so on.
