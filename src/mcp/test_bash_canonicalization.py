@@ -145,6 +145,13 @@ class BashNormalizationTests(unittest.TestCase):
                 },
             ),
         )
+        read_noop = self.cc._shell_to_canonical(
+            "Get-Content -Path src\\notes.txt | Select-Object -Skip 0"
+        )
+        self.assertEqual(
+            read_noop,
+            ("Read", {"file_path": "src\\notes.txt"}),
+        )
         self.assertEqual(
             self.tc.canonical_key(*canon),
             self.tc.canonical_key(
