@@ -510,6 +510,10 @@ _CD_PREFIX_RE = _re.compile(
 _SAFE_PIPE_RE = _re.compile(
     r'^(.+?)\s*\|\s*(?:head|tail|wc)(?:\s+[\-\w]+)*\s*$'
 )
+_SAFE_SELECT_OBJECT_PIPE_RE = _re.compile(
+    r'^(.+?)\s*\|\s*select-object(?:\s+-skip\s+\d+)?(?:\s+-first\s+\d+)?\s*$',
+    _re.IGNORECASE,
+)
 
 
 def _normalize_bash_command(command: str) -> str:
@@ -522,6 +526,9 @@ def _normalize_bash_command(command: str) -> str:
     m2 = _SAFE_PIPE_RE.match(c)
     if m2:
         c = m2.group(1).strip()
+    m3 = _SAFE_SELECT_OBJECT_PIPE_RE.match(c)
+    if m3:
+        c = m3.group(1).strip()
     return c
 
 

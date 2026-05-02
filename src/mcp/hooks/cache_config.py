@@ -219,6 +219,14 @@ _SAFE_PIPE_RE = re.compile(
     r'^(.+?)\s*\|\s*(?:head|tail|wc)(?:\s+[\-\w]+)*\s*$'
 )
 
+# PowerShell's read-only truncation form. Treat it like `head`/`tail` so
+# common `rg ... | Select-Object -First N` and `git ... | Select-Object -First N`
+# probes collapse to the same cache key as the underlying read-only command.
+_SAFE_SELECT_OBJECT_PIPE_RE = re.compile(
+    r'^(.+?)\s*\|\s*select-object(?:\s+-skip\s+\d+)?(?:\s+-first\s+\d+)?\s*$',
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class BashCacheDecision:
@@ -336,6 +344,9 @@ def _normalize_bash_for_cache(command: str) -> str:
     m2 = _SAFE_PIPE_RE.match(c)
     if m2:
         c = m2.group(1).strip()
+    m3 = _SAFE_SELECT_OBJECT_PIPE_RE.match(c)
+    if m3:
+        c = m3.group(1).strip()
     return c
 
 
@@ -352,6 +363,11 @@ def _classify_bash_with_tag(command: str) -> BashCacheDecision:
     pipe_match = _SAFE_PIPE_RE.match(after_cd)
     piped = bool(pipe_match)
     c = pipe_match.group(1).strip() if pipe_match else after_cd
+    if not piped:
+        select_pipe_match = _SAFE_SELECT_OBJECT_PIPE_RE.match(after_cd)
+        if select_pipe_match:
+            piped = True
+            c = select_pipe_match.group(1).strip()
     if not c:
         return BashCacheDecision(False, _bash_tag(raw, "missing-command"), c)
 

@@ -380,7 +380,15 @@ def default_menu_detector(snapshot: str) -> Optional[MenuDecision]:
     if permission_decision is not None:
         return permission_decision
 
-    numbers = [int(m.group(1)) for m in _NUMBERED_OPTION.finditer(snapshot)]
+    # Generic numbered-options fallback. Restrict to the active prompt
+    # region so a numbered list inside an agent response (e.g. a Claude
+    # post-commit summary like "1. Refactored …\n2. Removed …") does not
+    # masquerade as a real selection menu and trigger the auto-answerer.
+    # Marker-based menu kinds above already match on full snapshot text
+    # because their phrases ("trust the contents …", "Allow …", etc.) only
+    # appear in actual menu prompts.
+    region = current_prompt_region(snapshot) or snapshot
+    numbers = [int(m.group(1)) for m in _NUMBERED_OPTION.finditer(region)]
     if len(numbers) >= 2:
         ordered = sorted(set(numbers))
         if ordered[0] == 1 and ordered[-1] <= 9 and ordered == list(range(1, ordered[-1] + 1)):

@@ -133,6 +133,20 @@ _GEMINI_PLAN_MODE_MARKER = re.compile(
 )
 
 
+# Claude Code's input box uses Unicode box-drawing corners, e.g.
+#   ╭───────────────────╮
+#   │ >                 │
+#   ╰───────────────────╯
+# Match the TOP edge (╭ U+256D + ─ run) as a prompt-region divider so the
+# numbered summary bullets a Claude commit prints above the box are excluded
+# from classification — but the active input row stays inside the region so
+# _looks_like_idle_prompt can still see ``│ >``. The plain ``[-─]{8,}`` rule
+# below continues to handle Codex separators. Reported 2026-05-02: without
+# this, the loop misclassified Claude post-commit screens as a numbered menu
+# and auto-answered them instead of nudging "go on".
+_PROMPT_REGION_DIVIDER = re.compile(r"^\s*╭[─-]{4,}|^\s*[-─]{8,}")
+
+
 def current_prompt_region(snapshot: str, *, max_lines: int = 45) -> str:
     """Return the visible tail region most likely to contain the active prompt.
 
@@ -142,7 +156,7 @@ def current_prompt_region(snapshot: str, *, max_lines: int = 45) -> str:
     """
     lines = (snapshot or "").splitlines()
     for index in range(len(lines) - 1, -1, -1):
-        if re.match(r"^\s*[-─]{8,}", lines[index]):
+        if _PROMPT_REGION_DIVIDER.match(lines[index]):
             tail = "\n".join(lines[index + 1 :]).strip()
             if tail:
                 return tail

@@ -52,6 +52,9 @@ class BashNormalizationTests(unittest.TestCase):
         self.assertTrue(self.cc._classify_bash("git log | tail -40"))
         self.assertTrue(self.cc._classify_bash("git status | wc -l"))
         self.assertTrue(self.cc._classify_bash("git diff | head -n 200"))
+        self.assertTrue(
+            self.cc._classify_bash("git status | Select-Object -First 20")
+        )
 
     def test_combined_cd_and_pipe_still_classified(self):
         self.assertTrue(
@@ -87,6 +90,13 @@ class BashNormalizationTests(unittest.TestCase):
     def test_canonical_key_folds_safe_pipe(self):
         k1 = self.tc.canonical_key("Bash", {"command": "git log"})
         k2 = self.tc.canonical_key("Bash", {"command": "git log | tail -40"})
+        self.assertEqual(k1, k2)
+
+    def test_canonical_key_folds_select_object_pipe(self):
+        k1 = self.tc.canonical_key("Bash", {"command": "git status"})
+        k2 = self.tc.canonical_key(
+            "Bash", {"command": "git status | Select-Object -First 20"}
+        )
         self.assertEqual(k1, k2)
 
     def test_canonical_key_unchanged_for_non_bash(self):
