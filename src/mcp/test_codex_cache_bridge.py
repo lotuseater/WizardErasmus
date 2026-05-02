@@ -224,6 +224,18 @@ def test_codex_shell_grep_canonicalization_is_conservative(isolated_cache):
         {"tool_name": "Glob", "tool_input": {"pattern": "."}}
     )
 
+    select_string_noop = _codex_shell_event(r"Select-String -Path src\*.py -Pattern TODO | Select-Object -Skip 0")
+    assert bridge.canonical_event_key(select_string_noop) == bridge.canonical_event_key(
+        {
+            "tool_name": "Grep",
+            "tool_input": {
+                "pattern": "TODO",
+                "path": r"src\*.py",
+                "output_mode": "content",
+            },
+        }
+    )
+
 
 # ---------------------------------------------------------------------------
 # 2. Cross-agent parity: Codex hits Claude's stored Read and vice-versa

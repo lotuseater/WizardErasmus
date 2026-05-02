@@ -934,8 +934,11 @@ def _parse_select_string_grep(tokens: list[str]) -> tuple[str, dict] | None:
     pattern: str | None = None
     path: str | None = None
     positionals: list[str] = []
+    pipe_idx = tokens.index("|") if "|" in tokens else -1
+    right = tokens[pipe_idx + 1:] if pipe_idx >= 0 else []
+    end_idx = pipe_idx if pipe_idx >= 0 else len(tokens)
     i = 1
-    while i < len(tokens):
+    while i < end_idx:
         t = tokens[i]
         tl = t.lower()
         if tl in ("-pattern", "-simplematch"):
@@ -970,6 +973,14 @@ def _parse_select_string_grep(tokens: list[str]) -> tuple[str, dict] | None:
     out: dict[str, object] = {"pattern": pattern, "output_mode": "content"}
     if path:
         out["path"] = path
+    if right:
+        slice_args = _parse_select_object_slice(right)
+        if slice_args is None:
+            return None
+        if "offset" in slice_args:
+            out["offset"] = slice_args["offset"]
+        if "limit" in slice_args:
+            out["head_limit"] = slice_args["limit"]
     return ("Grep", out)
 
 

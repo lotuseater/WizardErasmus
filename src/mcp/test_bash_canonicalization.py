@@ -174,6 +174,20 @@ class BashNormalizationTests(unittest.TestCase):
                 },
             ),
         )
+        select_string = self.cc._shell_to_canonical(
+            r"Select-String -Path src\*.py -Pattern TODO | Select-Object -Skip 0"
+        )
+        self.assertEqual(
+            select_string,
+            (
+                "Grep",
+                {
+                    "pattern": "TODO",
+                    "output_mode": "content",
+                    "path": r"src\*.py",
+                },
+            ),
+        )
 
     def test_canonical_key_unchanged_for_non_bash(self):
         """Non-Bash tools must not be touched by the normalization."""
