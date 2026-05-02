@@ -809,6 +809,10 @@ def _parse_grep_like(tokens: list[str]) -> tuple[str, dict] | None:
     if head == "rg" and any(t.lower() == "--files" or t.lower().startswith("--files=") for t in tokens[1:]):
         return None
 
+    pipe_idx = tokens.index("|") if "|" in tokens else -1
+    right = tokens[pipe_idx + 1:] if pipe_idx >= 0 else []
+    end_idx = pipe_idx if pipe_idx >= 0 else len(tokens)
+
     pattern: str | None = None
     path: str | None = None
     glob: str | None = None
@@ -816,7 +820,7 @@ def _parse_grep_like(tokens: list[str]) -> tuple[str, dict] | None:
     output_mode = "content"
     positionals: list[str] = []
     i = 1
-    while i < len(tokens):
+    while i < end_idx:
         t = tokens[i]
         tl = t.lower()
         if tl in ("-l", "--files-with-matches"):
@@ -909,6 +913,11 @@ def _parse_grep_like(tokens: list[str]) -> tuple[str, dict] | None:
         out["glob"] = glob
     if context is not None:
         out["context"] = context
+    if right:
+        slice_args = _parse_select_object_slice(right)
+        if slice_args is None or "offset" in slice_args or "limit" not in slice_args:
+            return None
+        out["head_limit"] = slice_args["limit"]
     return ("Grep", out)
 
 

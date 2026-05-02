@@ -99,6 +99,35 @@ class BashNormalizationTests(unittest.TestCase):
         )
         self.assertEqual(k1, k2)
 
+    def test_grep_select_object_pipe_maps_to_grep_key(self):
+        canon = self.cc._shell_to_canonical(
+            "rg -n TODO src | Select-Object -First 20"
+        )
+        self.assertEqual(
+            canon,
+            (
+                "Grep",
+                {
+                    "pattern": "TODO",
+                    "output_mode": "content",
+                    "path": "src",
+                    "head_limit": 20,
+                },
+            ),
+        )
+        self.assertEqual(
+            self.tc.canonical_key(*canon),
+            self.tc.canonical_key(
+                "Grep",
+                {
+                    "pattern": "TODO",
+                    "output_mode": "content",
+                    "path": "src",
+                    "head_limit": 20,
+                },
+            ),
+        )
+
     def test_canonical_key_unchanged_for_non_bash(self):
         """Non-Bash tools must not be touched by the normalization."""
         k1 = self.tc.canonical_key("Read", {"file_path": "/tmp/x"})
