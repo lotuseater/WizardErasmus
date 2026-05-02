@@ -211,6 +211,9 @@ def test_codex_shell_grep_canonicalization_is_conservative(isolated_cache):
     }
     assert bridge.canonical_event_key(select_object_skip) == bridge.canonical_event_key(direct_window)
 
+    select_object_noop = _codex_shell_event("rg -n TODO src | Select-Object -Skip 0")
+    assert bridge.canonical_event_key(select_object_noop) == bridge.canonical_event_key(event_plain)
+
 
 # ---------------------------------------------------------------------------
 # 2. Cross-agent parity: Codex hits Claude's stored Read and vice-versa

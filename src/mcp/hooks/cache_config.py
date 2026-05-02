@@ -690,12 +690,18 @@ def _parse_select_object_slice(tokens: list[str]) -> dict | None:
         if tl in ("-first", "-skip"):
             if i + 1 >= len(tokens):
                 return None
-            n = _parse_positive_int(tokens[i + 1])
-            if n is None:
-                return None
             if tl == "-first":
+                n = _parse_positive_int(tokens[i + 1])
+                if n is None:
+                    return None
                 first = n
             else:
+                try:
+                    n = int(str(tokens[i + 1]).strip(), 10)
+                except Exception:
+                    return None
+                if n < 0:
+                    return None
                 skip = n
             i += 2
             continue
@@ -921,8 +927,6 @@ def _parse_grep_like(tokens: list[str]) -> tuple[str, dict] | None:
             out["offset"] = slice_args["offset"]
         if "limit" in slice_args:
             out["head_limit"] = slice_args["limit"]
-        if not slice_args:
-            return None
     return ("Grep", out)
 
 

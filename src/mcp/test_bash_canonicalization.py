@@ -131,6 +131,20 @@ class BashNormalizationTests(unittest.TestCase):
                 },
             ),
         )
+        noop = self.cc._shell_to_canonical(
+            "rg -n TODO src | Select-Object -Skip 0"
+        )
+        self.assertEqual(
+            noop,
+            (
+                "Grep",
+                {
+                    "pattern": "TODO",
+                    "output_mode": "content",
+                    "path": "src",
+                },
+            ),
+        )
         self.assertEqual(
             self.tc.canonical_key(*canon),
             self.tc.canonical_key(
