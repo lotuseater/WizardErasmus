@@ -236,6 +236,18 @@ def test_codex_shell_grep_canonicalization_is_conservative(isolated_cache):
         }
     )
 
+    git_grep = _codex_shell_event("git grep -n TODO -- src")
+    assert bridge.canonical_event_key(git_grep) == bridge.canonical_event_key(
+        {
+            "tool_name": "Grep",
+            "tool_input": {
+                "pattern": "TODO",
+                "path": "src",
+                "output_mode": "content",
+            },
+        }
+    )
+
 
 # ---------------------------------------------------------------------------
 # 2. Cross-agent parity: Codex hits Claude's stored Read and vice-versa

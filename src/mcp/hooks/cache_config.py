@@ -984,6 +984,30 @@ def _parse_select_string_grep(tokens: list[str]) -> tuple[str, dict] | None:
     return ("Grep", out)
 
 
+def _parse_git_grep(tokens: list[str]) -> tuple[str, dict] | None:
+    """Map read-only `git grep` to the shared Grep cache keyspace.
+
+    Only the narrow search forms that behave like a deterministic grep are
+    supported. Mutating git commands and search shapes with unsupported flags
+    still fall back to Bash.
+    """
+    if len(tokens) < 3 or tokens[0].lower() != "git" or tokens[1].lower() != "grep":
+        return None
+    inner = tokens[2:]
+    if not inner:
+        return None
+    if "--help" in (t.lower() for t in inner):
+        return None
+    if "--" in inner:
+        sep_idx = inner.index("--")
+        left = inner[:sep_idx]
+        right = inner[sep_idx + 1:]
+    else:
+        left = inner
+        right = []
+    return _parse_grep_like(["grep", *left, *right])
+
+
 def _shell_to_canonical(command: str) -> tuple[str, dict] | None:
     """Translate a Codex shell_command to a Claude-equivalent (tool, args) pair.
 
@@ -1024,6 +1048,8 @@ def _shell_to_canonical(command: str) -> tuple[str, dict] | None:
 
     if head in ("rg", "grep"):
         return _parse_grep_like(tokens)
+    if head == "git" and len(tokens) > 1 and tokens[1].lower() == "grep":
+        return _parse_git_grep(tokens)
     if head in ("select-string", "sls"):
         return _parse_select_string_grep(tokens)
 

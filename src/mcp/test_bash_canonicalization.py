@@ -109,6 +109,31 @@ class BashNormalizationTests(unittest.TestCase):
             self.tc.canonical_key("Glob", {"pattern": "."}),
         )
 
+    def test_git_grep_maps_to_grep_key(self):
+        canon = self.cc._shell_to_canonical("git grep -n TODO -- src")
+        self.assertEqual(
+            canon,
+            (
+                "Grep",
+                {
+                    "pattern": "TODO",
+                    "output_mode": "content",
+                    "path": "src",
+                },
+            ),
+        )
+        self.assertEqual(
+            self.tc.canonical_key(*canon),
+            self.tc.canonical_key(
+                "Grep",
+                {
+                    "pattern": "TODO",
+                    "output_mode": "content",
+                    "path": "src",
+                },
+            ),
+        )
+
     def test_grep_select_object_pipe_maps_to_grep_key(self):
         canon = self.cc._shell_to_canonical(
             "rg -n TODO src | Select-Object -First 20"
