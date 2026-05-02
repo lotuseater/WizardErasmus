@@ -915,9 +915,14 @@ def _parse_grep_like(tokens: list[str]) -> tuple[str, dict] | None:
         out["context"] = context
     if right:
         slice_args = _parse_select_object_slice(right)
-        if slice_args is None or "offset" in slice_args or "limit" not in slice_args:
+        if slice_args is None:
             return None
-        out["head_limit"] = slice_args["limit"]
+        if "offset" in slice_args:
+            out["offset"] = slice_args["offset"]
+        if "limit" in slice_args:
+            out["head_limit"] = slice_args["limit"]
+        if not slice_args:
+            return None
     return ("Grep", out)
 
 

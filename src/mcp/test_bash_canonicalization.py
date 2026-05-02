@@ -115,6 +115,22 @@ class BashNormalizationTests(unittest.TestCase):
                 },
             ),
         )
+        skipped = self.cc._shell_to_canonical(
+            "rg -n TODO src | Select-Object -Skip 10 -First 20"
+        )
+        self.assertEqual(
+            skipped,
+            (
+                "Grep",
+                {
+                    "pattern": "TODO",
+                    "output_mode": "content",
+                    "path": "src",
+                    "offset": 11,
+                    "head_limit": 20,
+                },
+            ),
+        )
         self.assertEqual(
             self.tc.canonical_key(*canon),
             self.tc.canonical_key(
