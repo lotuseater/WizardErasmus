@@ -99,6 +99,16 @@ class BashNormalizationTests(unittest.TestCase):
         )
         self.assertEqual(k1, k2)
 
+    def test_childitem_skip_zero_pipe_maps_to_glob_key(self):
+        canon = self.cc._shell_to_canonical(
+            "Get-ChildItem -Path . | Select-Object -Skip 0"
+        )
+        self.assertEqual(canon, ("Glob", {"pattern": "."}))
+        self.assertEqual(
+            self.tc.canonical_key(*canon),
+            self.tc.canonical_key("Glob", {"pattern": "."}),
+        )
+
     def test_grep_select_object_pipe_maps_to_grep_key(self):
         canon = self.cc._shell_to_canonical(
             "rg -n TODO src | Select-Object -First 20"

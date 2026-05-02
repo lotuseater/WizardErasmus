@@ -219,6 +219,11 @@ def test_codex_shell_grep_canonicalization_is_conservative(isolated_cache):
         _codex_shell_event(r"Get-Content -Path src\notes.txt")
     )
 
+    childitem_noop = _codex_shell_event("Get-ChildItem -Path . | Select-Object -Skip 0")
+    assert bridge.canonical_event_key(childitem_noop) == bridge.canonical_event_key(
+        {"tool_name": "Glob", "tool_input": {"pattern": "."}}
+    )
+
 
 # ---------------------------------------------------------------------------
 # 2. Cross-agent parity: Codex hits Claude's stored Read and vice-versa

@@ -1018,10 +1018,17 @@ def _shell_to_canonical(command: str) -> tuple[str, dict] | None:
 
     # Glob-like: collapse to Glob{pattern}
     if head in _GLOB_HEADS:
-        args = _strip_ps_param_prefix(tokens[1:])
+        pipe_idx = tokens.index("|") if "|" in tokens else -1
+        right = tokens[pipe_idx + 1:] if pipe_idx >= 0 else []
+        args = _strip_ps_param_prefix(tokens[1:pipe_idx] if pipe_idx >= 0 else tokens[1:])
         positionals = [t for t in args if not t.startswith("-")]
         if positionals:
-            return ("Glob", {"pattern": positionals[0]})
+            out: dict[str, object] = {"pattern": positionals[0]}
+            if right:
+                slice_args = _parse_select_object_slice(right)
+                if slice_args is None or slice_args:
+                    return None
+            return ("Glob", out)
         return None
 
     return None
