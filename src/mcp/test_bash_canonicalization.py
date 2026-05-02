@@ -134,6 +134,29 @@ class BashNormalizationTests(unittest.TestCase):
             ),
         )
 
+    def test_git_c_current_repo_status_folds_to_plain_status(self):
+        repo = str(Path(__file__).resolve().parents[2])
+        k1 = self.tc.canonical_key("Bash", {"command": "git status --short"})
+        k2 = self.tc.canonical_key(
+            "Bash", {"command": f"git -C {repo} status --short"}
+        )
+        self.assertEqual(k1, k2)
+
+    def test_git_c_current_repo_grep_maps_to_grep_key(self):
+        repo = str(Path(__file__).resolve().parents[2])
+        canon = self.cc._shell_to_canonical(f"git -C {repo} grep -n TODO -- src")
+        self.assertEqual(
+            canon,
+            (
+                "Grep",
+                {
+                    "pattern": "TODO",
+                    "output_mode": "content",
+                    "path": "src",
+                },
+            ),
+        )
+
     def test_grep_select_object_pipe_maps_to_grep_key(self):
         canon = self.cc._shell_to_canonical(
             "rg -n TODO src | Select-Object -First 20"

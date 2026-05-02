@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import secrets
+import shlex
 import sqlite3
 import sys
 import threading
@@ -515,6 +516,11 @@ _SAFE_SELECT_OBJECT_PIPE_RE = _re.compile(
     _re.IGNORECASE,
 )
 
+_GIT_C_PREFIX_RE = _re.compile(
+    r'^git\s+-C\s+(?:"([^"]*)"|\'([^\']*)\'|(\S+))\s+(.+)$',
+    _re.IGNORECASE,
+)
+
 
 def _normalize_bash_command(command: str) -> str:
     c = (command or "").strip()
@@ -529,6 +535,29 @@ def _normalize_bash_command(command: str) -> str:
     m3 = _SAFE_SELECT_OBJECT_PIPE_RE.match(c)
     if m3:
         c = m3.group(1).strip()
+    m4 = _GIT_C_PREFIX_RE.match(c)
+    if m4:
+        path = next((group for group in m4.groups()[:3] if group is not None), "")
+        rest = m4.group(4).strip()
+        if rest:
+            try:
+                repo_path = os.path.normcase(os.path.abspath(os.path.expanduser(path.strip("'\""))))
+                current_project = os.path.normcase(
+                    os.path.abspath(
+                        os.path.expanduser(
+                            os.environ.get("CLAUDE_PROJECT_DIR")
+                            or os.environ.get("CODEX_PROJECT_DIR")
+                            or os.getcwd()
+                        )
+                    )
+                )
+            except Exception:
+                repo_path = ""
+                current_project = ""
+            if repo_path and repo_path == current_project:
+                c = f"git {rest}"
+            elif repo_path:
+                c = f"git -C {shlex.quote(repo_path)} {rest}"
     return c
 
 

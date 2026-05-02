@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import shlex
 import re
 import sys
 
@@ -227,6 +228,11 @@ _SAFE_SELECT_OBJECT_PIPE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GIT_C_PREFIX_RE = re.compile(
+    r'^git\s+-C\s+(?:"([^"]*)"|\'([^\']*)\'|(\S+))\s+(.+)$',
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class BashCacheDecision:
@@ -319,6 +325,29 @@ def _danger_reason(command: str) -> str | None:
     return None
 
 
+def _normalize_fs_path(path: str) -> str:
+    text = (path or "").strip()
+    if not text:
+        return text
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1]
+    try:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(text)))
+    except Exception:
+        return text
+
+
+def _git_c_parts(command: str) -> tuple[str, str] | None:
+    m = _GIT_C_PREFIX_RE.match((command or "").strip())
+    if not m:
+        return None
+    path = next((group for group in m.groups()[:3] if group is not None), "")
+    rest = m.group(4).strip()
+    if not rest:
+        return None
+    return _normalize_fs_path(path), rest
+
+
 def _normalize_bash_for_cache(command: str) -> str:
     """Fold out read-only shell idioms that produce different command strings
     for semantically identical cache outputs.
@@ -347,6 +376,14 @@ def _normalize_bash_for_cache(command: str) -> str:
     m3 = _SAFE_SELECT_OBJECT_PIPE_RE.match(c)
     if m3:
         c = m3.group(1).strip()
+    git_c = _git_c_parts(c)
+    if git_c:
+        repo_path, rest = git_c
+        current_project = _normalize_fs_path(_project_dir_from_env() or os.getcwd())
+        if repo_path == current_project:
+            c = f"git {rest}"
+        else:
+            c = f"git -C {shlex.quote(repo_path)} {rest}"
     return c
 
 
@@ -393,10 +430,16 @@ def _classify_bash_with_tag(command: str) -> BashCacheDecision:
     if danger:
         return BashCacheDecision(False, _bash_tag(c, danger, piped=piped), c)
 
-    if c in _BASH_WHITELIST_EXACT:
+    git_body = c
+    git_c = _git_c_parts(c)
+    if git_c:
+        _, rest = git_c
+        git_body = f"git {rest}"
+
+    if git_body in _BASH_WHITELIST_EXACT:
         return BashCacheDecision(True, _bash_tag(c, piped=piped), c)
     for prefix in _BASH_WHITELIST:
-        if c.startswith(prefix):
+        if git_body.startswith(prefix):
             return BashCacheDecision(True, _bash_tag(c, piped=piped), c)
     return BashCacheDecision(False, _bash_tag(c, "not-whitelisted", piped=piped), c)
 
@@ -1048,6 +1091,11 @@ def _shell_to_canonical(command: str) -> tuple[str, dict] | None:
 
     if head in ("rg", "grep"):
         return _parse_grep_like(tokens)
+    if head == "git" and len(tokens) > 3 and tokens[1].lower() == "-c":
+        repo_path = _normalize_fs_path(tokens[2])
+        current_project = _normalize_fs_path(_project_dir_from_env() or os.getcwd())
+        if repo_path == current_project and tokens[3].lower() == "grep":
+            return _parse_git_grep(["git", *tokens[3:]])
     if head == "git" and len(tokens) > 1 and tokens[1].lower() == "grep":
         return _parse_git_grep(tokens)
     if head in ("select-string", "sls"):
