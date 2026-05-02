@@ -1,6 +1,7 @@
 #include "app_window.h"
 
 #include "app_window_followup_internal.h"
+#include "app_window_instance_automation_internal.h"
 #include "app_window_restore_internal.h"
 #include "launch_profile_utils.h"
 
@@ -18,6 +19,8 @@
 using namespace team_app;
 
 namespace {
+
+constexpr UINT WM_DEFERRED_CONSOLE_UI_APPLY_RESTORE = WM_APP + 0x32;
 
 using json = nlohmann::json;
 using team_app::countTreeAgents;
@@ -111,6 +114,28 @@ std::string wideToUtf8Local(const std::wstring& text) {
 std::string utf8PathString(const std::filesystem::path& path) {
     const std::u8string value = path.u8string();
     return std::string(value.begin(), value.end());
+}
+
+std::string restoreErrorMessageFromResponse(const nlohmann::json& response,
+                                            const std::string& transport_error) {
+    if (!transport_error.empty()) {
+        return transport_error;
+    }
+    if (const auto msg = response.find("msg"); msg != response.end() && msg->is_string()) {
+        return msg->get<std::string>();
+    }
+    if (const auto error = response.find("error"); error != response.end()) {
+        if (error->is_string()) {
+            return error->get<std::string>();
+        }
+        if (error->is_object()) {
+            if (const auto message = error->find("message");
+                message != error->end() && message->is_string()) {
+                return message->get<std::string>();
+            }
+        }
+    }
+    return "restore failed";
 }
 
 std::wstring ellipsizeWide(const std::wstring& text, size_t max_chars) {
@@ -336,28 +361,87 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         return false;
     }
     if (console_wrapper_mode_) {
-        const unsigned long long started = currentTickMs();
-        nlohmann::json response;
-        std::string error;
-        if (!sendCommandToConsoleRuntime(
-                nlohmann::json{{"cmd", "restore_session"},
-                               {"path", utf8PathString(resolved_state_path)},
-                               {"interactive_request", interactive_request}},
-                15000,
-                response,
-                error)) {
+        pollConsoleRuntimeLaunch();
+        if ((console_runtime_cmd_path_.empty() || console_runtime_resp_path_.empty()) &&
+            console_runtime_launch_inflight_) {
+            const unsigned long long deadline = currentTickMs() + 2000ULL;
+            while ((console_runtime_cmd_path_.empty() || console_runtime_resp_path_.empty()) &&
+                   console_runtime_launch_inflight_ &&
+                   currentTickMs() < deadline) {
+                Sleep(25);
+                pollConsoleRuntimeLaunch();
+            }
+        }
+        if (console_runtime_cmd_path_.empty() || console_runtime_resp_path_.empty()) {
             addChatLine(L"System",
-                        L"Restore failed in console runtime.\n" + toWide(error),
+                        L"Restore failed in console runtime.\nConsole runtime is not connected.",
                         kErrorColor);
             return false;
         }
-        const unsigned long long elapsed = currentTickMs() - started;
-        appendUiTraceTiming("restore_load", elapsed, "wrapper path=" + resolved_state_path.string());
-        const bool ok = response.value("status", std::string{}) == "ok";
-        if (ok) {
-            appendUiTraceTiming("restore_apply", elapsed, "wrapper path=" + resolved_state_path.string());
+        if (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_)) {
+            addChatLine(L"System",
+                        L"Restore failed in console runtime.\nConsole runtime is not connected.",
+                        kErrorColor);
+            return false;
         }
-        return ok;
+        if (restore_in_progress_) {
+            return false;
+        }
+
+        team_app::instance_automation::ActiveTeamAppInstance instance;
+        instance.pid = console_runtime_pid_;
+        instance.instance_id = console_runtime_instance_id_;
+        instance.session_id = console_runtime_session_id_;
+        instance.cmd_path = console_runtime_cmd_path_;
+        instance.resp_path = console_runtime_resp_path_;
+        instance.events_path = console_runtime_events_path_;
+
+        const std::string restore_path_utf8 = utf8PathString(resolved_state_path);
+        appendRunLogEvent("restore_requested", resolved_state_path.string());
+        if (interactive_request) {
+            setStatusText(0, L"Restoring in console runtime...");
+        }
+        const unsigned long long started = currentTickMs();
+        nlohmann::json response;
+        std::string error;
+        const bool sent = team_app::instance_automation::sendAutomationCommandToInstance(
+            instance,
+            nlohmann::json{{"cmd", "restore_session"},
+                           {"path", restore_path_utf8},
+                           {"interactive_request", interactive_request}},
+            15000,
+            response,
+            error);
+        const unsigned long long elapsed = currentTickMs() - started;
+        appendUiTraceTiming("restore_load", elapsed,
+                            "wrapper path=" + resolved_state_path.string());
+        const bool restored = sent && response.value("status", std::string{}) == "ok";
+        if (restored) {
+            appendUiTraceTiming("restore_apply", elapsed,
+                                "wrapper path=" + resolved_state_path.string());
+            console_post_restore_inspect_grace_until_tick_ =
+                static_cast<unsigned long long>(GetTickCount64()) + 15000ULL;
+            if (interactive_request) {
+                console_force_ui_apply_ = true;
+                setStatusText(0, L"Restored in console runtime");
+                if (hwnd_ && IsWindow(hwnd_)) {
+                    PostMessageW(hwnd_, WM_DEFERRED_CONSOLE_UI_APPLY_RESTORE, 0, 0);
+                }
+            }
+        } else {
+            const std::string failure_message =
+                restoreErrorMessageFromResponse(response, error);
+            appendRunLogEvent("restore_failed",
+                              restore_path_utf8 + " | error=" + failure_message);
+            if (interactive_request) {
+                setStatusText(0, L"Restore failed");
+                addChatLine(L"System",
+                            L"Restore failed in console runtime.\n" +
+                                toWide(failure_message),
+                            kErrorColor);
+            }
+        }
+        return restored;
     }
     if (!runtime_host_ || restore_in_progress_) {
         return false;

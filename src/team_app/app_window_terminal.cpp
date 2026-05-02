@@ -12,6 +12,7 @@
 #include <fstream>
 #include <sstream>
 #include <string_view>
+#include <vector>
 #include <windowsx.h>
 
 using namespace team_app;
@@ -435,54 +436,132 @@ void AppWindow::syncSingleAgentTerminalMirror() {
         }
     }
 
+    const bool managed_mirror_active =
+        single_agent_terminal_mirror_managed_ &&
+        single_agent_terminal_mirror_pid_ != 0 &&
+        isProcessRunningPortable(single_agent_terminal_mirror_pid_);
+    if (single_agent_terminal_mirror_managed_ &&
+        single_agent_terminal_mirror_pid_ != 0 && !managed_mirror_active) {
+        // Managed terminal exited (user closed window or shell quit). Clear bookkeeping
+        // so the relaunch below isn't suppressed.
+        single_agent_terminal_mirror_pid_ = 0;
+        single_agent_terminal_mirror_managed_ = false;
+    }
+    const bool mirror_active =
+        single_agent_terminal_mirror_process_ != nullptr || managed_mirror_active;
     if (!single_agent_terminal_mirror_capture_only_ &&
-        (single_agent_terminal_mirror_process_ == nullptr || single_agent_terminal_mirror_title_ != title)) {
+        (!mirror_active || single_agent_terminal_mirror_title_ != title)) {
         stopSingleAgentTerminalMirror();
         write_full_log(transcript);
 
-        const std::wstring powershell = []() {
-            if (const char* system_root = std::getenv("SystemRoot")) {
-                std::filesystem::path candidate = std::filesystem::u8path(system_root) /
-                    "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe";
-                if (std::filesystem::exists(candidate)) {
-                    return candidate.wstring();
-                }
-            }
-            return std::wstring(L"powershell.exe");
-        }();
+        const std::wstring powershell = utf8ToWideLocal(resolveWizardPwshExePortable());
         const std::wstring escaped_title = quoteForPowerShellSingleQuotedLocal(toWide(title));
         const std::wstring escaped_path =
             quoteForPowerShellSingleQuotedLocal(single_agent_terminal_mirror_log_path_.wstring());
         const std::wstring script =
             L"$Host.UI.RawUI.WindowTitle = '" + escaped_title +
             L"'; $path = '" + escaped_path +
-            L"'; if (!(Test-Path -LiteralPath $path)) { New-Item -ItemType File -Path $path -Force | Out-Null }; "
+            L"'; if (!(Test-Path -LiteralPath $path)) { New-Item -ItemType File -Path $path -Force | Out-Null }; " +
             L"Get-Content -LiteralPath $path -Wait -Encoding UTF8";
-        std::wstring command_line =
-            L"\"" + powershell + L"\" -NoLogo -NoExit -ExecutionPolicy Bypass -Command \"" +
-            script + L"\"";
-        STARTUPINFOW startup_info{};
-        startup_info.cb = sizeof(startup_info);
-        PROCESS_INFORMATION process_info{};
-        if (CreateProcessW(nullptr,
-                           command_line.data(),
-                           nullptr,
-                           nullptr,
-                           FALSE,
-                           CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP,
-                           nullptr,
-                           nullptr,
-                           &startup_info,
-                           &process_info)) {
-            single_agent_terminal_mirror_process_ = process_info.hProcess;
-            single_agent_terminal_mirror_pid_ = process_info.dwProcessId;
-            CloseHandle(process_info.hThread);
-            appendRunLogEvent("single_agent_terminal_visible",
-                              "pid=" + std::to_string(single_agent_terminal_mirror_pid_) +
-                                  " | title=" + title);
-        } else {
-            appendRunLogEvent("single_agent_terminal_visible_failed",
-                              "title=" + title + " | error=" + std::to_string(GetLastError()));
+        const std::string powershell_utf8 = wideToUtf8Portable(powershell);
+        bool launched = false;
+
+        if (envFlagEnabledLocal("WIZARD_USE_MANAGED_TERMINAL_CMDLET", true)) {
+            const std::string session_id = "teamapp-mirror-" + agent_id;
+            const auto psq = [](const std::string& value) {
+                return quoteForPowerShellSingleQuotedLocal(utf8ToWideLocal(value));
+            };
+            const std::wstring invoke_script =
+                L"$ErrorActionPreference = 'Stop'; "
+                L"$env:WIZARD_USE_MANAGED_TERMINAL_CMDLET = '1'; "
+                L"$result = Start-WizardManagedTerminal "
+                L"-Provider 'teamapp' "
+                L"-CommandScript '" + quoteForPowerShellSingleQuotedLocal(script) + L"' "
+                L"-SessionId '" + psq(session_id) + L"' "
+                L"-Title '" + psq(title) + L"' "
+                L"-Cwd '" +
+                quoteForPowerShellSingleQuotedLocal(std::filesystem::current_path().wstring()) + L"' "
+                L"-PwshExe '" + quoteForPowerShellSingleQuotedLocal(powershell) + L"' "
+                L"-CurrentWindow "
+                L"-Env @{ "
+                L"'WIZARD_TEAM_APP_AGENT_ID' = '" + psq(agent_id) + L"'; "
+                L"'WIZARD_TEAM_APP_MIRROR_LOG' = '" + escaped_path + L"'; "
+                L"'WIZARD_TEAM_APP_MIRROR' = '1' "
+                L"}; "
+                L"$result | ConvertTo-Json -Compress -Depth 6";
+            const CommandResult launch_result = agents_.runCommand(
+                {
+                    powershell_utf8.empty() ? std::string("powershell.exe") : powershell_utf8,
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    wideToUtf8Portable(invoke_script),
+                },
+                utf8PathStringLocal(std::filesystem::current_path()),
+                20000);
+            const std::string payload_text =
+                trimCopy(launch_result.stdout_output.empty()
+                             ? launch_result.output
+                             : launch_result.stdout_output);
+            const nlohmann::json payload =
+                nlohmann::json::parse(payload_text, nullptr, false);
+            if (launch_result.success && payload.is_object()) {
+                single_agent_terminal_mirror_pid_ = payload.value("Pid", 0u);
+                launched = single_agent_terminal_mirror_pid_ != 0;
+                single_agent_terminal_mirror_managed_ = launched;
+                appendRunLogEvent(
+                    "single_agent_terminal_visible",
+                    "pid=" + std::to_string(single_agent_terminal_mirror_pid_) +
+                        " | title=" + title +
+                        " | spawn_via=start_wizard_managed_terminal" +
+                        " | host=" + payload.value("TerminalDisplayHost", std::string{}) +
+                        " | tab_color=" + payload.value("WtTabColor", std::string{}) +
+                        " | pwsh=" + payload.value("ShellExecutable", std::string{}));
+            } else {
+                appendRunLogEvent(
+                    "single_agent_terminal_visible_failed",
+                    "title=" + title +
+                        " | spawn_via=start_wizard_managed_terminal" +
+                        " | exit=" + std::to_string(launch_result.exit_code) +
+                        " | error=" +
+                        trimCopy(launch_result.stderr_output.empty()
+                                     ? launch_result.output
+                                     : launch_result.stderr_output));
+            }
+        }
+
+        if (!launched) {
+            std::wstring command_line =
+                L"\"" + powershell + L"\" -NoLogo -NoExit -ExecutionPolicy Bypass -Command \"" +
+                script + L"\"";
+            STARTUPINFOW startup_info{};
+            startup_info.cb = sizeof(startup_info);
+            PROCESS_INFORMATION process_info{};
+            if (CreateProcessW(nullptr,
+                               command_line.data(),
+                               nullptr,
+                               nullptr,
+                               FALSE,
+                               CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP,
+                               nullptr,
+                               nullptr,
+                               &startup_info,
+                               &process_info)) {
+                single_agent_terminal_mirror_process_ = process_info.hProcess;
+                single_agent_terminal_mirror_pid_ = process_info.dwProcessId;
+                single_agent_terminal_mirror_managed_ = false;
+                CloseHandle(process_info.hThread);
+                launched = true;
+                appendRunLogEvent("single_agent_terminal_visible",
+                                  "pid=" + std::to_string(single_agent_terminal_mirror_pid_) +
+                                      " | title=" + title + " | host=classic_console");
+            } else {
+                appendRunLogEvent("single_agent_terminal_visible_failed",
+                                  "title=" + title + " | host=classic_console | error=" +
+                                      std::to_string(GetLastError()));
+            }
         }
     }
 
@@ -498,9 +577,13 @@ void AppWindow::stopSingleAgentTerminalMirror() {
         CloseHandle(single_agent_terminal_mirror_process_);
         single_agent_terminal_mirror_process_ = nullptr;
     } else if (single_agent_terminal_mirror_pid_ != 0) {
+        // Managed mirrors (Start-WizardManagedTerminal) and classic mirrors both
+        // need PID-based termination here; otherwise the stale Windows Terminal
+        // tab keeps tailing the log file forever.
         terminateProcessByPidLocal(single_agent_terminal_mirror_pid_, 1000);
     }
     single_agent_terminal_mirror_pid_ = 0;
+    single_agent_terminal_mirror_managed_ = false;
     single_agent_terminal_mirror_title_.clear();
     single_agent_terminal_mirror_agent_id_.clear();
     single_agent_terminal_mirror_last_text_.clear();
