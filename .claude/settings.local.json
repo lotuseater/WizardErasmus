@@ -2,7 +2,8 @@
   "permissions": {
     "allow": [
       "Bash(mkdir -p \"C:/Users/Oleh/.claude/cache\")",
-      "Bash(mkdir -p \"C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/hooks\")"
+      "Bash(mkdir -p \"C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/hooks\")",
+      "PowerShell(Test-Path *)"
     ]
   },
   "hooks": {
@@ -14,6 +15,30 @@
             "type": "command",
             "command": "python C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/hooks/trace_logger_hook.py",
             "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/wizard_loop_idle_hook.py idle",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/wizard_loop_idle_hook.py busy",
+            "timeout": 2
           }
         ]
       }
