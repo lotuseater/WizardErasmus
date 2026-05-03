@@ -232,3 +232,87 @@ def test_live_resume_picker_then_idle_eventually_fires():
         "After moving past the resume picker into an idle Claude prompt, "
         f"'go on' must fire. injections={injections!r} last_event={loop.last_event!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Static footer vs active status: ``_snapshot_has_active_status`` must NOT
+# flag Claude's static mode-hint footer ``⏵⏵ auto mode on (shift+tab to
+# cycle) · esc to interrupt · ctrl+t to hide tasks`` as busy. The earlier
+# loose ``esc to interrupt`` regex did, which made ``_inject_nudge`` abort
+# typing ``go on`` after the very first nudge — even when the hook signal
+# said the agent was idle (2026-05-03 live verification on session
+# claude-22876-1777795638369).
+# ---------------------------------------------------------------------------
+
+
+_LIVE_STATIC_FOOTER_IDLE = """  ⎿  ✔ Verify HEAD build is broken without uncommitted pwsh helper
+     ✔ Build with uncommitted helper + run launch_profile_utils_test
+     ◼ Commit pwsh helper + tests in isolation, leave incomplete WM_CONSOLE_RESTORE_COMPLETE work staged
+
+───────────────────────────────────────────────────────────────────────────
+❯
+───────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ctrl+t to hide tasks
+"""
+
+_LIVE_PARENTHESIZED_BUSY = """some content
+* Sauteed (15s · 23 tokens · esc to interrupt)
+   ⎿  Reading file
+"""
+
+
+def test_static_footer_with_esc_to_interrupt_is_not_active_status():
+    """Static ``⏵⏵ ... · esc to interrupt · ctrl+t to hide tasks`` footer
+    must NOT register as active status. The earlier loose regex flagged it
+    as busy and made the hook-driven inject abort silently."""
+    assert iwl._snapshot_has_active_status(_LIVE_STATIC_FOOTER_IDLE) is False, (
+        "Static mode-hint footer was misclassified as active status; "
+        "_inject_nudge would abort and 'go on' would never be typed."
+    )
+
+
+def test_parenthesized_active_status_with_timer_is_busy():
+    """Genuine parenthesized active status (timer + ``esc to interrupt``)
+    must still register as busy so the loop doesn't queue a nudge mid-tool-call."""
+    assert iwl._snapshot_has_active_status(_LIVE_PARENTHESIZED_BUSY) is True
+
+
+def test_hook_idle_inject_actually_types_when_only_static_footer_visible(tmp_path):
+    """End-to-end: with idle.json older than ``prompt_idle_timeout`` and the
+    snapshot showing only the static footer (no parenthesized timer),
+    ``IdleWatchLoop._consume_idle_signal`` → ``_inject_nudge`` must reach the
+    injector. Pins the 2026-05-03 second-tick failure on live session."""
+    import json
+    import time as _time
+
+    import os
+    idle = tmp_path / "idle.json"
+    busy = tmp_path / "busy.json"
+    busy.write_text(json.dumps({"timestamp": _time.time() - 600, "event": "busy"}))
+    idle.write_text(json.dumps({"timestamp": _time.time() - 60, "event": "idle"}))
+    # idle.json must be NEWER than busy.json (so signal == idle) AND older
+    # than prompt_idle_timeout (so age >= 8s triggers injection).
+    os.utime(busy, (_time.time() - 600, _time.time() - 600))
+    os.utime(idle, (_time.time() - 60, _time.time() - 60))
+
+    fc = FakeClock()
+    injections: list[str] = []
+    loop = iwl.IdleWatchLoop(
+        observer=lambda: _LIVE_STATIC_FOOTER_IDLE,
+        injector=injections.append,
+        press_keys=lambda k: None,
+        nudge="go on",
+        period=30.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        provider="claude",
+        menu_detector=iwl.default_menu_detector,
+        prompt_idle_timeout=8.0,
+        idle_signal_dir=str(tmp_path),
+    )
+    event = loop.tick()
+    assert event == "hook_idle_injected", f"Expected hook_idle_injected, got {event!r}"
+    assert "go on" in injections, (
+        f"Hook said idle for 60s (>> 8s timeout) and snapshot had only the "
+        f"static footer; 'go on' MUST be typed. injections={injections!r}"
+    )

@@ -513,9 +513,26 @@ def _normalize_claude_dynamic_fragments(line: str) -> str:
     return line
 
 
+# Active-status detector. Matches:
+#   - Codex spinner bullets: ``• Working`` / ``◦ Running``
+#   - Parenthesized active-status with elapsed timer:
+#     ``(15s · esc to interrupt)``, ``(2m · esc to cancel)``
+# Deliberately does NOT match the bare phrase ``esc to interrupt`` when it
+# appears in Claude's static mode-hint footer
+# (``⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ctrl+t to
+# hide tasks``). That footer is shown whenever a task list is visible, even
+# when Claude is idle — the older loose regex falsely flagged idle Claude
+# tabs as "busy" and made ``_inject_nudge`` abort the typing of "go on"
+# (2026-05-03 live verification).
+_ACTIVE_STATUS_PATTERN = (
+    r"(?:^|\n)\s*[•◦]\s+(?:Working|Running)\b"
+    r"|\([^()]*\besc\s+to\s+(?:interrupt|cancel)\b[^()]*\)"
+)
+
+
 def _snapshot_has_active_status(snapshot: str) -> bool:
     region = current_prompt_region(snapshot)
-    return bool(re.search(r"(?:^|\n)\s*[•◦]\s+(?:Working|Running)\b|esc to interrupt", region, re.IGNORECASE))
+    return bool(re.search(_ACTIVE_STATUS_PATTERN, region, re.IGNORECASE))
 
 
 def _normalize_snapshot_for_change_detection(snapshot: str) -> str:
@@ -1921,14 +1938,14 @@ class IdleWatchLoop:
         region = current_prompt_region(snapshot)
         if (
             not allow_stable_active_status
-            and re.search(r"(?:^|\n)\s*[•◦]\s+(?:Working|Running)\b|esc to interrupt", region, re.IGNORECASE)
+            and re.search(_ACTIVE_STATUS_PATTERN, region, re.IGNORECASE)
         ):
             return False
         prompt_index = max(region.rfind("\n›"), region.rfind("›"))
         prompt_tail = region[prompt_index:] if prompt_index >= 0 else region
         if (
             not allow_stable_active_status
-            and re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt", prompt_tail, re.IGNORECASE)
+            and re.search(_ACTIVE_STATUS_PATTERN, prompt_tail, re.IGNORECASE)
         ):
             return False
         return True
