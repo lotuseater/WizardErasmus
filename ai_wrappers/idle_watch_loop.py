@@ -2137,6 +2137,21 @@ class IdleWatchLoop:
             self.silence_start = self.clock()
             self._record("menu_waiting")
             return "menu_waiting"
+        # Authoritative idle signal from Claude's Stop/UserPromptSubmit hooks
+        # MUST be consulted BEFORE the snapshot-changed check below — Claude's
+        # animated footer (✱ N% context, elapsed timer) ticks every read, so
+        # _same_effective_snapshot returned False every tick and the loop
+        # never reached the prompt-idle fast path. The hook signal answers
+        # "did Claude actually finish?" definitively. Skip for special states
+        # (picker, trust prompt, etc.) where injecting "go on" is wrong even
+        # if Stop fired earlier in the conversation.
+        if terminal_state not in {
+            "resume_picker", "no_resume_targets", "trust_prompt",
+            "approval_prompt", "no_codex", "no_claude", "rate_limited",
+        }:
+            signal_event = self._consume_idle_signal()
+            if signal_event is not None:
+                return signal_event
         if not self._same_effective_snapshot(current):
             self.baseline = current
             self._refresh_menu_tracking(current)
@@ -2196,17 +2211,14 @@ class IdleWatchLoop:
             self._record("menu_waiting")
             return "menu_waiting"
 
-        # Authoritative idle signal from Claude's Stop/UserPromptSubmit hooks.
-        # When the per-session signal directory exists and the most recent
-        # event was Stop (idle), trust that over the regex-based TUI parsers.
-        # This bypasses the entire "is this line a `❯` prompt row?" question
-        # which used to depend on the exact glyph and box-drawing characters.
-        signal_event = self._consume_idle_signal()
-        if signal_event is not None:
-            return signal_event
+        # Hook signal already consulted above (before the snapshot-changed
+        # check). Fall through to the regex-based TUI prompt-idle path —
+        # this is the legacy fallback for sessions where the Stop hook
+        # hasn't fired yet (first response of a fresh tab) or for non-loop
+        # sessions where WIZARD_LOOP_SIGNAL_DIR is unset.
 
-        # No hook signal (or no signal dir wired). Fall back to TUI-based
-        # prompt-idle detection. An unchanged ready prompt is a stronger
+        # Fall back to TUI-based prompt-idle detection. An unchanged
+        # ready prompt is a stronger
         # idle signal than generic silence, so do not wait the full
         # production period before continuing a resumed session that has
         # returned to input.

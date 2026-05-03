@@ -93,6 +93,47 @@ def _make_loop(signal_dir: str, *, snapshot: str = "  random non-prompt text\n",
     return loop, injections
 
 
+def test_hook_signal_overrides_animated_snapshot_change(tmp_path):
+    """Regression for the live bug observed 2026-05-03: when Claude's animated
+    footer (✱ N% context, elapsed timer) ticks every read, the loop's
+    ``_same_effective_snapshot`` returned False every tick and fired the
+    ``changed`` early-return BEFORE the hook signal check, so the hook-driven
+    fast path never engaged. The fix moved the signal check above the
+    snapshot-changed check; this test pins it.
+    """
+    # idle.json mtime is now-30s, prompt_idle_timeout=10s → should nudge.
+    _write_signal(str(tmp_path), "idle", time.time() - 30.0)
+    fc = FakeClock()
+    injections: list[str] = []
+    snapshots = iter([
+        # Each observation returns a different string so _same_effective_snapshot
+        # returns False on every tick (mimicking Claude's animated footer).
+        f"line {i}\n  ❯ \n  ✱ {i}% context ({i*7}s)\n"
+        for i in range(50)
+    ])
+    loop = iwl.IdleWatchLoop(
+        observer=lambda: next(snapshots),
+        injector=injections.append,
+        press_keys=lambda _k: None,
+        nudge="go on",
+        period=60.0,
+        clock=fc.monotonic,
+        sleep_fn=fc.sleep,
+        provider="claude",
+        menu_detector=iwl.default_menu_detector,
+        prompt_idle_timeout=10.0,
+        idle_signal_dir=str(tmp_path),
+    )
+    loop.run(max_seconds=15.0)
+    assert "go on" in injections, (
+        "Hook says Claude has been idle 30s and prompt_idle_timeout is 10s, "
+        "yet the snapshot keeps animating each tick. The hook signal must "
+        "override the snapshot-changed check or the loop will never nudge. "
+        f"injections={injections!r} last_event={loop.last_event!r}"
+    )
+    assert loop.last_event == "hook_idle_injected"
+
+
 def test_hook_signal_idle_old_enough_fires_nudge_within_first_period(tmp_path):
     # idle.json mtime is now-30s, prompt_idle_timeout=10s → should nudge.
     _write_signal(str(tmp_path), "idle", time.time() - 30.0)
