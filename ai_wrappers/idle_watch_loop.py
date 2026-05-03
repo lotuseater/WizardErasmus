@@ -461,6 +461,29 @@ _ACTIVE_STATUS_TIMER = re.compile(
     r"^(\s*[•◦]\s+(?:Working|Running)\s*)\([^)]*esc to interrupt[^)]*\)(.*)$",
     re.IGNORECASE,
 )
+# Claude's TUI footer animates each tick (context %, elapsed time, mode hints).
+# Without normalization, every read flips ``_same_effective_snapshot`` to False
+# and the loop never recognizes silence → ``go on`` never fires (2026-05-03).
+# Collapse the dynamic substrings to constant placeholders so the rest of the
+# snapshot drives change detection.
+_CLAUDE_FOOTER_LINE = re.compile(
+    r"(?:\?\s*for\s+shortcuts"
+    r"|⏎\s*to\s+send"
+    r"|esc\s+to\s+cancel"
+    r"|auto\s+mode\s+on"
+    r"|auto[-\s]?accept\s+(?:edits\s+)?on"
+    r"|bypass\s+permissions\s+on"
+    r"|shift\+tab\s+to\s+cycle"
+    r"|✱\s*\d+%\s*context"
+    r"|\(\s*\d+%\s*context\s*\)"
+    r")",
+    re.IGNORECASE,
+)
+_CLAUDE_CONTEXT_PERCENT = re.compile(r"✱?\s*\d+\s*%\s*context", re.IGNORECASE)
+_CLAUDE_ELAPSED_TIMER = re.compile(
+    r"\(?\s*\d+\s*[smh]\s*(?:·|\|)?\s*esc\s+to\s+(?:interrupt|cancel)\s*\)?",
+    re.IGNORECASE,
+)
 
 
 def _strip_right_edge_artifact(line: str) -> str:
@@ -476,6 +499,18 @@ def _normalize_active_status_for_change_detection(line: str) -> str:
     if not match:
         return line
     return f"{match.group(1)}(active status){match.group(2)}".rstrip()
+
+
+def _normalize_claude_footer_for_change_detection(line: str) -> str:
+    if _CLAUDE_FOOTER_LINE.search(line):
+        return "(claude footer)"
+    return line
+
+
+def _normalize_claude_dynamic_fragments(line: str) -> str:
+    line = _CLAUDE_CONTEXT_PERCENT.sub("(context)", line)
+    line = _CLAUDE_ELAPSED_TIMER.sub("(elapsed)", line)
+    return line
 
 
 def _snapshot_has_active_status(snapshot: str) -> bool:
@@ -495,6 +530,8 @@ def _normalize_snapshot_for_change_detection(snapshot: str) -> str:
     for raw_line in (snapshot or "").splitlines():
         line = _strip_right_edge_artifact(raw_line)
         line = _normalize_active_status_for_change_detection(line)
+        line = _normalize_claude_footer_for_change_detection(line)
+        line = _normalize_claude_dynamic_fragments(line)
         if not line:
             continue
         normalized.append(line)
@@ -509,11 +546,23 @@ def _highlighted_option_number(snapshot: str) -> Optional[int]:
     return None
 
 
+def _strip_claude_box_borders(line: str) -> str:
+    """Squeeze Claude's bordering ``│``/``|`` so ``│ > foo │`` matches the
+    same prompt-row patterns as Codex's plain ``> foo`` form. Also collapses
+    the OCR-stripped variant where DAB has already removed the borders but
+    left padding whitespace where they used to sit.
+    """
+    stripped = re.sub(r"^\s*[│|]\s*", "", line)
+    stripped = re.sub(r"\s*[│|]\s*$", "", stripped)
+    return stripped
+
+
 def active_prompt_text(snapshot: str) -> str:
     """Return text already queued at the active prompt, if visible."""
     text = current_prompt_region(snapshot)
     for line in reversed(text.splitlines()):
         line = _strip_right_edge_artifact(line)
+        line = _strip_claude_box_borders(line)
         match = re.match(r"^\s*[›>]\s+(.+?)\s*$", line)
         if match:
             value = match.group(1).strip()
@@ -534,11 +583,17 @@ def _has_visible_empty_prompt(snapshot: str) -> bool:
     region = current_prompt_region(snapshot)
     if not region:
         return False
-    for raw_line in reversed(region.splitlines()):
+    # Codex renders the active ``>`` as the LAST non-empty line of the tail.
+    # Claude's input box (whether borders survived or were OCR-stripped) sits
+    # at the TOP of the cut region, with the footer below. Walking every
+    # non-empty line and accepting the first ``>``-only match covers both.
+    for raw_line in region.splitlines():
         line = _strip_right_edge_artifact(raw_line).strip()
         if not line:
             continue
-        return bool(re.match(r"^[›>]\s*$", line))
+        normalized = _strip_claude_box_borders(line).strip()
+        if re.match(r"^[›>]\s*$", normalized):
+            return True
     return False
 
 
@@ -1528,6 +1583,11 @@ class IdleWatchLoop:
     status_fn: Optional[Callable[[str], None]] = None
     session_id: str = ""  # used for wake-signal subscription + sentinel path
     wake_pipe_name: str = ""  # explicit override for the wake-signal pipe
+    # Per-session idle/busy signal directory. The Claude Stop hook writes
+    # idle.json here (UserPromptSubmit writes busy.json). When set, the
+    # tick consults the most-recent file mtime instead of regex-matching
+    # the rendered TUI for idle detection. Empty string = TUI fallback.
+    idle_signal_dir: str = ""
     post_wake_retry_delay: float = DEFAULT_POST_WAKE_RETRY_DELAY  # Fix 4
     # Revision 3: optional freshness probe (status.extended-backed). When
     # set, the silent-tick path consults it before nudging — if pwsh says
@@ -2136,9 +2196,20 @@ class IdleWatchLoop:
             self._record("menu_waiting")
             return "menu_waiting"
 
-        # No menu. An unchanged ready prompt is a stronger idle signal than
-        # generic silence, so do not wait the full production period before
-        # continuing a resumed session that has returned to input.
+        # Authoritative idle signal from Claude's Stop/UserPromptSubmit hooks.
+        # When the per-session signal directory exists and the most recent
+        # event was Stop (idle), trust that over the regex-based TUI parsers.
+        # This bypasses the entire "is this line a `❯` prompt row?" question
+        # which used to depend on the exact glyph and box-drawing characters.
+        signal_event = self._consume_idle_signal()
+        if signal_event is not None:
+            return signal_event
+
+        # No hook signal (or no signal dir wired). Fall back to TUI-based
+        # prompt-idle detection. An unchanged ready prompt is a stronger
+        # idle signal than generic silence, so do not wait the full
+        # production period before continuing a resumed session that has
+        # returned to input.
         if self.silence_start is None:
             self.silence_start = self.clock()
         silence_duration = self.clock() - self.silence_start
@@ -2192,6 +2263,44 @@ class IdleWatchLoop:
         self.silence_start = self.clock()
         self._record("injected")
         return "injected"
+
+    def _consume_idle_signal(self) -> Optional[str]:
+        """Check the per-session idle/busy hook signal.
+
+        Returns the event-name string (matching the existing tick taxonomy)
+        when the signal answers definitively, or None to fall back to TUI
+        prompt-idle classification. The signal is authoritative when present:
+        - busy.json newer than idle.json → never nudge, reset silence
+        - idle.json newer AND age >= prompt_idle_timeout → inject "go on"
+        - idle.json newer but too fresh → record waiting state, no nudge
+
+        When the signal directory is unset or no hook has fired yet, return
+        None and let the caller use the regex-based TUI path.
+        """
+        if not self.idle_signal_dir:
+            return None
+        signal = _read_loop_idle_signal(self.idle_signal_dir)
+        if signal is None:
+            return None
+        state, mtime = signal
+        if state == "busy":
+            self.silence_start = self.clock()
+            self._record("hook_busy")
+            return "hook_busy"
+        # state == "idle"
+        idle_age = max(0.0, time.time() - mtime)
+        if idle_age < max(0.0, float(self.prompt_idle_timeout or 0.0)):
+            self._record("hook_idle_waiting")
+            return "hook_idle_waiting"
+        self._inject_nudge()
+        try:
+            self.baseline = self.observer()
+        except Exception:
+            pass
+        self._refresh_menu_tracking(self.baseline or "")
+        self.silence_start = self.clock()
+        self._record("hook_idle_injected")
+        return "hook_idle_injected"
 
     def _freshness_says_recent_activity(self, current_snapshot: str) -> bool:
         """Consult the wizard pwsh freshness probe; return True when pwsh
@@ -2679,6 +2788,46 @@ def _loop_control_pipe_name(session_id: str) -> str:
         for ch in str(session_id or "").strip()
     ).strip("-")
     return f"wizard-loop-{safe or 'session'}"
+
+
+def _loop_signal_dir(session_id: str) -> str:
+    """Per-session directory for the idle/busy hook signal files.
+
+    The Claude ``Stop``/``UserPromptSubmit`` hooks write ``idle.json`` and
+    ``busy.json`` here so the IdleWatchLoop can detect idle state from the
+    most recent mtime instead of regex-classifying the rendered TUI.
+    """
+    safe = "".join(
+        ch if ch.isalnum() or ch in {"-", "_"} else "-"
+        for ch in str(session_id or "").strip()
+    ).strip("-") or "session"
+    base = os.environ.get("LOCALAPPDATA", "").strip()
+    if base:
+        return os.path.join(base, "WizardLoops", safe)
+    return os.path.join(os.path.expanduser("~"), ".wizard", "loops", safe)
+
+
+def _read_loop_idle_signal(signal_dir: str) -> tuple[str, float] | None:
+    """Return ('idle'|'busy', mtime) based on which hook fired most recently.
+
+    Returns None if the signal directory has neither file yet — the loop then
+    falls back to TUI-based prompt-idle detection so a fresh session that
+    hasn't hit a Stop event yet still works.
+    """
+    if not signal_dir:
+        return None
+    try:
+        idle_path = os.path.join(signal_dir, "idle.json")
+        busy_path = os.path.join(signal_dir, "busy.json")
+        idle_m = os.path.getmtime(idle_path) if os.path.exists(idle_path) else 0.0
+        busy_m = os.path.getmtime(busy_path) if os.path.exists(busy_path) else 0.0
+    except OSError:
+        return None
+    if idle_m == 0.0 and busy_m == 0.0:
+        return None
+    if idle_m >= busy_m:
+        return ("idle", idle_m)
+    return ("busy", busy_m)
 
 
 def _wizard_tab_color(provider: str, session_id: str, title: str) -> str:
@@ -3256,6 +3405,12 @@ def _launch_pwsh_for_loop(
         if os.name == "nt":
             cmdlet_env["WIZARD_PWSH_CONTROL"] = "1"
             cmdlet_env["WIZARD_PWSH_CONTROL_PIPE"] = _loop_control_pipe_name(str(session["session_id"]))
+        # Per-session idle/busy signal: claude_loop_idle_hook reads
+        # WIZARD_LOOP_SESSION_ID/SIGNAL_DIR and writes idle.json/busy.json
+        # on Stop/UserPromptSubmit. The IdleWatchLoop polls those mtimes
+        # instead of regex-matching the rendered TUI.
+        cmdlet_env["WIZARD_LOOP_SESSION_ID"] = str(session["session_id"])
+        cmdlet_env["WIZARD_LOOP_SIGNAL_DIR"] = _loop_signal_dir(str(session["session_id"]))
         cmdlet_result = _spawn_via_cmdlet(
             provider=provider,
             child_args=list(child_args),
@@ -3403,6 +3558,10 @@ def _launch_pwsh_for_loop(
         # tied to its managed session, otherwise observer/delivery calls read
         # and write the parent loop instead of the new Codex/Claude window.
         launch_env["WIZARD_PWSH_CONTROL_PIPE"] = _loop_control_pipe_name(str(session["session_id"]))
+    # Per-session idle/busy signal — see _loop_signal_dir docstring + the
+    # claude Stop/UserPromptSubmit hooks registered in ~/.claude/settings.json.
+    launch_env["WIZARD_LOOP_SESSION_ID"] = str(session["session_id"])
+    launch_env["WIZARD_LOOP_SIGNAL_DIR"] = _loop_signal_dir(str(session["session_id"]))
     popen_kwargs = {"env": launch_env}
     if os.name == "nt" and not pwsh_exe:
         managed_terminal.update_session(
@@ -4635,6 +4794,10 @@ def run_cli(argv: Sequence[str]) -> int:
         post_wake_retry_delay=args.post_wake_retry_delay,
         freshness_probe=freshness_probe,
         signal_emit=signal_emit,
+        idle_signal_dir=(
+            os.environ.get("WIZARD_LOOP_SIGNAL_DIR", "").strip()
+            or (_loop_signal_dir(args.session_id) if args.session_id else "")
+        ),
     )
     loop.run(max_ticks=args.max_ticks, max_seconds=args.max_seconds)
     return 0

@@ -1,0 +1,11 @@
+  Welcome to Claude Code
+  Type your message and press Enter
+
+
+
+
+   >
+
+
+  ? for shortcuts                                  to send  esc to cancel
+  auto-accept on  shift+tab to cycle   14% context

@@ -1,0 +1,7 @@
+  Welcome to Claude Code
+
+╭─────────────────────────────────────────────────────────────╮
+│ >                                                           │
+╰─────────────────────────────────────────────────────────────╯
+  ? for shortcuts                                  ⏎ to send · esc to cancel
+  auto-accept on  shift+tab to cycle  ✱ 87% context (123s)

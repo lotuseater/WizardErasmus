@@ -1,0 +1,11 @@
+  Resume previous session
+
+  Select a session to continue (esc to cancel):
+
+❯ 1.  2 hours ago     Fix claude loop go on never fires
+  2.  yesterday       Refactor team_app controller core
+  3.  3 days ago      Add first_moves_predict embedding daemon
+  4.  last week       Stream-JSON transport investigation
+  5.  last week       Worker stall recovery patterns
+
+  Use arrow keys to select, enter to confirm

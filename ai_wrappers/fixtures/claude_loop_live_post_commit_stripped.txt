@@ -1,0 +1,19 @@
+  Done. Pushed branch master with the following highlights:
+
+  1. Refactored the prompt classifier so OCR-stripped Claude tabs are
+     classified as claude_ready instead of generic_question.
+  2. Added _strip_claude_box_borders so bordered queued prompts surface
+     their text correctly.
+  3. Wired both fixes through to the IdleWatchLoop so the post-commit
+     screen now nudges go on within the first period.
+
+  All 235 tests pass.
+
+
+
+
+   >
+
+
+  ? for shortcuts                                  to send  esc to cancel
+  auto-accept on  shift+tab to cycle   18% context

@@ -2,6 +2,16 @@ from __future__ import annotations
 
 import re
 
+# Single source of truth for "this line is a prompt row" character recognition.
+# Each agent CLI uses a slightly different glyph for the active input chevron:
+#   Codex     ›  U+203A  (single right-pointing angle quotation mark)
+#   Claude    ❯  U+276F  (heavy right-pointing angle quotation mark ornament)
+#   PowerShell/REPL  >  U+003E (plain ASCII greater-than)
+# Add here when a new agent ships a new glyph; downstream regex are derived
+# from this constant so a single-line change updates every detector.
+PROMPT_LEAD_CHARS = "›>❯"
+_PROMPT_CLASS = "[" + re.escape(PROMPT_LEAD_CHARS) + "]"
+
 _CODEX_PERMISSION_MARKER = re.compile(
     r"(?:permissions?\b|allow\b|outside\s+the\s+sandbox|would\s+you\s+like\s+to\s+run|don't\s+ask\s+again|always\s+allow)",
     re.IGNORECASE,
@@ -22,7 +32,7 @@ _CODEX_PLAN_MODE_MARKER = re.compile(
     r"(?:plan\s+mode|mode:\s*plan|currently\s+in\s+plan\s+mode)\b",
     re.IGNORECASE,
 )
-_CODEX_NUMBERED_OPTION = re.compile(r"(?:^|\n)\s*[>›]?\s*\d+\.\s+\S", re.MULTILINE)
+_CODEX_NUMBERED_OPTION = re.compile(rf"(?:^|\n)\s*{_PROMPT_CLASS}?\s*\d+\.\s+\S", re.MULTILINE)
 _CODEX_FAST_RESUME_PICKER = re.compile(
     r"\bFast\s+(?:resume|fork)\s+picker:\s+\d+\s+session\(s\)",
     re.IGNORECASE,
@@ -146,6 +156,34 @@ _GEMINI_PLAN_MODE_MARKER = re.compile(
 # and auto-answered them instead of nudging "go on".
 _PROMPT_REGION_DIVIDER = re.compile(r"^\s*╭[─-]{4,}|^\s*[-─]{8,}")
 
+# DAB/winrt OCR strips Unicode box-drawing chars (╭ │ ╰) from the rendered
+# tab, so by the time the snapshot reaches the classifier the corners are
+# gone. Without them, ``_PROMPT_REGION_DIVIDER`` finds no cut and
+# ``current_prompt_region`` falls through to the last 45 lines — which then
+# include the prose response Claude printed before the box. Numbered bullets
+# in that prose (``1. Refactored…``) match ``_CODEX_NUMBERED_OPTION`` and
+# the loop classifies the screen as ``generic_question`` → it auto-answers
+# instead of nudging ``go on`` (reported 2026-05-03 against live tabs).
+#
+# These two anchors recover the cut without box-drawing chars: the footer
+# strings Claude always prints below the input box (``? for shortcuts``,
+# ``⏎ to send``, ``esc to cancel``, ``auto mode``) and the input row itself
+# (a line consisting of optional bordering whitespace/pipes followed by ``>``
+# or ``›``).
+_CLAUDE_FOOTER_MARKER = re.compile(
+    r"(?:\?\s+for\s+shortcuts"
+    r"|⏎\s*to\s+send"
+    r"|to\s+send\b.*\besc\b"
+    r"|esc\s+to\s+cancel"
+    r"|auto\s+mode\s+on"
+    r"|auto[-\s]?accept\s+(?:edits\s+)?on"
+    r"|shift\+tab\s+to\s+cycle"
+    r"|bypass\s+permissions\s+on"
+    r")",
+    re.IGNORECASE,
+)
+_CLAUDE_INPUT_ROW = re.compile(rf"^[\s│|]*{_PROMPT_CLASS}(?:\s|$)")
+
 
 def current_prompt_region(snapshot: str, *, max_lines: int = 45) -> str:
     """Return the visible tail region most likely to contain the active prompt.
@@ -155,11 +193,43 @@ def current_prompt_region(snapshot: str, *, max_lines: int = 45) -> str:
     be based on the active tail.
     """
     lines = (snapshot or "").splitlines()
+    # Walk reverse looking for a divider whose tail still contains an active
+    # prompt row. Live Claude tabs render the input box as TWO plain ────
+    # rules sandwiching ``❯``; the first divider hit going up is the BOTTOM
+    # rule whose tail is just the footer (no prompt). The original logic
+    # returned that footer-only tail and ``_has_visible_empty_prompt`` then
+    # returned False, killing the prompt-idle fast path. Preferring a
+    # divider whose tail has ``[›>❯]`` recovers the correct cut for both
+    # codex (one rule above prompt) and claude (sandwich).
+    last_nonempty: int = -1
     for index in range(len(lines) - 1, -1, -1):
         if _PROMPT_REGION_DIVIDER.match(lines[index]):
-            tail = "\n".join(lines[index + 1 :]).strip()
-            if tail:
+            tail_lines = lines[index + 1 :]
+            tail = "\n".join(tail_lines).strip()
+            if not tail:
+                continue
+            if any(_CLAUDE_INPUT_ROW.match(L) for L in tail_lines):
                 return tail
+            if last_nonempty == -1:
+                last_nonempty = index
+    if last_nonempty != -1:
+        return "\n".join(lines[last_nonempty + 1 :]).strip()
+    # Box-drawing-stripped fallback: anchor on Claude's footer strings, then
+    # walk up to the input row and cut there. Prose bullets above the box
+    # (the actual cause of the post-commit misclassification) get excluded
+    # without depending on ╭/│ surviving OCR.
+    bottom = len(lines)
+    footer_index = -1
+    for index in range(bottom - 1, max(-1, bottom - 11), -1):
+        if _CLAUDE_FOOTER_MARKER.search(lines[index]):
+            footer_index = index
+            break
+    if footer_index >= 0:
+        for index in range(footer_index, -1, -1):
+            if _CLAUDE_INPUT_ROW.match(lines[index]):
+                tail = "\n".join(lines[index:]).strip()
+                if tail:
+                    return tail
     if len(lines) <= max_lines:
         return snapshot or ""
     return "\n".join(lines[-max_lines:])
