@@ -7,6 +7,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -50,6 +54,57 @@ bool isKnownCodexSystemWrapperPathPortable(const std::string& path) {
     (void)path;
     return false;
 #endif
+}
+
+std::vector<std::filesystem::path> wizardPwshCandidatePathsPortable() {
+    std::vector<std::filesystem::path> candidates;
+    if (const char* explicit_pwsh = std::getenv("WIZARD_PWSH_EXE")) {
+        const std::string value = trimCopy(std::string(explicit_pwsh));
+        if (!value.empty()) {
+            candidates.emplace_back(std::filesystem::u8path(value));
+            return candidates;
+        }
+    }
+    if (const char* userprofile = std::getenv("USERPROFILE")) {
+        const std::filesystem::path home = std::filesystem::u8path(userprofile);
+        candidates.push_back(home / "Documents" / "GitHub" / "PowerShell" /
+                             "src" / "powershell-win-core" / "bin" / "Release" /
+                             "net11.0" / "win7-x64" / "publish" / "pwsh.exe");
+        candidates.push_back(home / "Documents" / "GitHub" / "PowerShell" /
+                             "src" / "powershell-win-core" / "bin" / "Debug" /
+                             "net11.0" / "win7-x64" / "publish" / "pwsh.exe");
+        candidates.push_back(home / "Documents" / "GitHub" / "PowerShell" /
+                             "bin" / "pwsh.exe");
+        candidates.push_back(home / "bin" / "pwsh.exe");
+    }
+    return candidates;
+}
+
+bool wizardPwshHasManagedTerminalFeaturesPortable(const std::filesystem::path& pwsh_exe) {
+    try {
+        const std::filesystem::path module_script =
+            pwsh_exe.parent_path() / "Modules" / "Microsoft.PowerShell.Wizard" /
+            "Start-WizardManagedTerminal.ps1";
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(module_script, ec)) {
+            return false;
+        }
+        const std::string text = [&]() {
+            std::ifstream input(module_script, std::ios::binary);
+            if (!input) {
+                return std::string{};
+            }
+            return std::string(std::istreambuf_iterator<char>(input),
+                               std::istreambuf_iterator<char>());
+        }();
+        return text.find("WtTabColor") != std::string::npos &&
+            text.find("PSModuleAnalysisCachePath") != std::string::npos &&
+            text.find("--tabColor") != std::string::npos &&
+            text.find("CommandScript") != std::string::npos &&
+            text.find("teamapp") != std::string::npos;
+    } catch (...) {
+        return false;
+    }
 }
 
 std::string jsonStringOrCommandArgs(const nlohmann::json& payload, const char* key) {
@@ -514,6 +569,34 @@ std::string resolvedLaunchCommandPreviewPortable(const LaunchProfile& profile) {
         return "gemini";
     }
     return {};
+}
+
+std::string resolveWizardPwshExePortable() {
+    if (const char* explicit_pwsh = std::getenv("WIZARD_PWSH_EXE")) {
+        const std::string value = trimCopy(std::string(explicit_pwsh));
+        if (!value.empty()) {
+            return value;
+        }
+    }
+
+    for (const auto& candidate : wizardPwshCandidatePathsPortable()) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec) &&
+            wizardPwshHasManagedTerminalFeaturesPortable(candidate)) {
+            return candidate.string();
+        }
+    }
+
+    if (const char* system_root = std::getenv("SystemRoot")) {
+        std::filesystem::path candidate =
+            std::filesystem::u8path(system_root) / "System32" / "WindowsPowerShell" /
+            "v1.0" / "powershell.exe";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+            return candidate.string();
+        }
+    }
+    return std::string("powershell.exe");
 }
 
 bool launchProfileSharesLauncherIdentityPortable(const LaunchProfile& a,

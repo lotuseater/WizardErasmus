@@ -34,6 +34,7 @@ namespace team_app {
 [[nodiscard]] bool claudeCliAvailablePortable();
 
 [[nodiscard]] std::string resolvedLaunchCommandPreviewPortable(const LaunchProfile& profile);
+[[nodiscard]] std::string resolveWizardPwshExePortable();
 
 // Identity of the launcher (preset family) only — ignores model/effort/cwd.
 // Used to detect when two profiles would spawn the same CLI.

@@ -838,6 +838,7 @@ private:
     bool console_snapshot_stale_ = true;
     HANDLE single_agent_terminal_mirror_process_ = nullptr;
     unsigned int single_agent_terminal_mirror_pid_ = 0;
+    bool single_agent_terminal_mirror_managed_ = false;
     std::filesystem::path single_agent_terminal_mirror_log_path_;
     std::filesystem::path single_agent_terminal_mirror_capture_path_;
     std::string single_agent_terminal_mirror_title_;

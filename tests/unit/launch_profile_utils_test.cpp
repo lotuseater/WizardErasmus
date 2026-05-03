@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 #include "team_app/launch_profile_utils.h"
@@ -127,6 +130,26 @@ private:
     bool had_prior_{false};
 };
 
+class ScopedTempDir {
+public:
+    explicit ScopedTempDir(std::string stem)
+        : path_(std::filesystem::temp_directory_path() /
+                (std::move(stem) + "_" +
+                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+        std::filesystem::create_directories(path_);
+    }
+
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+
+    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
 TEST(LaunchProfileUtilsTest, ForceModelEnvOverridesDefaultAcrossPresets) {
     {
         ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "haiku");
@@ -179,6 +202,121 @@ TEST(LaunchProfileUtilsTest, ForceReasoningEffortEnvOverridesDefault) {
         codex = team_app::normalizeLaunchProfileDefaultsPortable(codex);
         EXPECT_EQ(codex.reasoning_effort, "high");
     }
+}
+
+TEST(LaunchProfileUtilsTest, ResolveWizardPwshExePortablePrefersExplicitOverride) {
+    ScopedTempDir sandbox("wizard_pwsh_resolver_explicit");
+    const std::filesystem::path explicit_pwsh = sandbox.path() / "custom" / "pwsh.exe";
+    std::filesystem::create_directories(explicit_pwsh.parent_path());
+    {
+        std::ofstream out(explicit_pwsh, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+    }
+
+    const std::string explicit_value = explicit_pwsh.string();
+    ScopedEnv explicit_env("WIZARD_PWSH_EXE", explicit_value.c_str());
+    EXPECT_EQ(team_app::resolveWizardPwshExePortable(), explicit_value);
+}
+
+TEST(LaunchProfileUtilsTest, ResolveWizardPwshExePortablePrefersLocalCheckoutWithManagedFeatures) {
+    ScopedTempDir sandbox("wizard_pwsh_resolver_checkout");
+    const std::filesystem::path home = sandbox.path() / "user";
+    const std::filesystem::path publish = home / "Documents" / "GitHub" / "PowerShell" /
+        "src" / "powershell-win-core" / "bin" / "Release" / "net11.0" /
+        "win7-x64" / "publish";
+    const std::filesystem::path pwsh_exe = publish / "pwsh.exe";
+    const std::filesystem::path module_script =
+        publish / "Modules" / "Microsoft.PowerShell.Wizard" / "Start-WizardManagedTerminal.ps1";
+
+    std::filesystem::create_directories(module_script.parent_path());
+    {
+        std::ofstream out(pwsh_exe, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+    }
+    {
+        std::ofstream out(module_script, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+        out << "WtTabColor\nPSModuleAnalysisCachePath\n--tabColor\nCommandScript\nteamapp\n";
+    }
+
+    const std::string userprofile_value = home.string();
+    const std::string blank_value;
+    const std::string system_root_value = (sandbox.path() / "windows").string();
+    ScopedEnv userprofile("USERPROFILE", userprofile_value.c_str());
+    ScopedEnv explicit_env("WIZARD_PWSH_EXE", blank_value.c_str());
+    ScopedEnv system_root("SystemRoot", system_root_value.c_str());
+    EXPECT_EQ(team_app::resolveWizardPwshExePortable(), pwsh_exe.string());
+}
+
+TEST(LaunchProfileUtilsTest, ResolveWizardPwshExePortableSkipsCheckoutWithoutTeamAppCommandScript) {
+    ScopedTempDir sandbox("wizard_pwsh_resolver_stale_checkout");
+    const std::filesystem::path home = sandbox.path() / "user";
+    const std::filesystem::path publish = home / "Documents" / "GitHub" / "PowerShell" /
+        "src" / "powershell-win-core" / "bin" / "Release" / "net11.0" /
+        "win7-x64" / "publish";
+    const std::filesystem::path pwsh_exe = publish / "pwsh.exe";
+    const std::filesystem::path module_script =
+        publish / "Modules" / "Microsoft.PowerShell.Wizard" / "Start-WizardManagedTerminal.ps1";
+
+    std::filesystem::create_directories(module_script.parent_path());
+    {
+        std::ofstream out(pwsh_exe, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+    }
+    {
+        std::ofstream out(module_script, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+        out << "WtTabColor\nPSModuleAnalysisCachePath\n--tabColor\n";
+    }
+
+    const std::string userprofile_value = home.string();
+    const std::string blank_value;
+    const std::string system_root_value = (sandbox.path() / "windows").string();
+    ScopedEnv userprofile("USERPROFILE", userprofile_value.c_str());
+    ScopedEnv explicit_env("WIZARD_PWSH_EXE", blank_value.c_str());
+    ScopedEnv system_root("SystemRoot", system_root_value.c_str());
+    EXPECT_EQ(team_app::resolveWizardPwshExePortable(), "powershell.exe");
+}
+
+TEST(LaunchProfileUtilsTest, ResolveWizardPwshExePortableSupportsCheckoutBinLayout) {
+    ScopedTempDir sandbox("wizard_pwsh_resolver_bin_checkout");
+    const std::filesystem::path home = sandbox.path() / "user";
+    const std::filesystem::path publish = home / "Documents" / "GitHub" / "PowerShell" / "bin";
+    const std::filesystem::path pwsh_exe = publish / "pwsh.exe";
+    const std::filesystem::path module_script =
+        publish / "Modules" / "Microsoft.PowerShell.Wizard" / "Start-WizardManagedTerminal.ps1";
+
+    std::filesystem::create_directories(module_script.parent_path());
+    {
+        std::ofstream out(pwsh_exe, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+    }
+    {
+        std::ofstream out(module_script, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+        out << "WtTabColor\nPSModuleAnalysisCachePath\n--tabColor\nCommandScript\nteamapp\n";
+    }
+
+    const std::string userprofile_value = home.string();
+    const std::string blank_value;
+    const std::string system_root_value = (sandbox.path() / "windows").string();
+    ScopedEnv userprofile("USERPROFILE", userprofile_value.c_str());
+    ScopedEnv explicit_env("WIZARD_PWSH_EXE", blank_value.c_str());
+    ScopedEnv system_root("SystemRoot", system_root_value.c_str());
+    EXPECT_EQ(team_app::resolveWizardPwshExePortable(), pwsh_exe.string());
+}
+
+TEST(LaunchProfileUtilsTest, ResolveWizardPwshExePortableFallsBackToStockPowerShellWhenNoCheckoutExists) {
+    ScopedTempDir sandbox("wizard_pwsh_resolver_stock");
+    const std::filesystem::path home = sandbox.path() / "user";
+    const std::filesystem::path windows_root = sandbox.path() / "windows";
+    const std::string userprofile_value = home.string();
+    const std::string system_root_value = windows_root.string();
+    const std::string blank_value;
+    ScopedEnv userprofile("USERPROFILE", userprofile_value.c_str());
+    ScopedEnv explicit_env("WIZARD_PWSH_EXE", blank_value.c_str());
+    ScopedEnv system_root("SystemRoot", system_root_value.c_str());
+    EXPECT_EQ(team_app::resolveWizardPwshExePortable(), "powershell.exe");
 }
 
 TEST(LaunchProfileUtilsTest, InfersLauncherFamilyFromExplicitModelOverrides) {
