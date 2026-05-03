@@ -3206,6 +3206,10 @@ def test_run_wrapper_loop_refuses_ambiguous_visible_wt_fallback(monkeypatch):
 
     monkeypatch.setattr(iwl, "run_cli", lambda argv: 0)
     monkeypatch.setattr(iwl, "ensure_project_trust", lambda _p: True)
+    # Bypass the controller-rehost guard so this test exercises the
+    # spawn-and-attach codepath under verification regardless of whether the
+    # test runner happens to be inside a WT pseudoconsole.
+    monkeypatch.setattr(iwl, "_should_rehost_loop_controller", lambda _args: False)
     monkeypatch.setattr(
         iwl.managed_terminal,
         "create_session",
