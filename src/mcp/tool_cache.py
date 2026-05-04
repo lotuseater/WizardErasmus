@@ -918,7 +918,13 @@ def _detect_session_scope() -> Optional[str]:
     return None
 
 
-_VALID_TRUST = frozenset({"prod", "test"})
+_VALID_TRUST = frozenset({"prod", "test", "prefetch"})
+
+# Real tool-call writes land here; included in hit-rate stats and project
+# warm-list queries. ``prefetch`` is treated as production data (the bytes
+# WERE the tool's output) but stays distinguishable for sweeper queries
+# that want to identify pre-warmed entries that never saw a downstream hit.
+_LIVE_TRUST = frozenset({"prod", "prefetch"})
 
 
 def _normalize_trust(trust: Optional[str]) -> str:
@@ -927,6 +933,15 @@ def _normalize_trust(trust: Optional[str]) -> str:
     T1.4 (2026-04-17): let tests tag their writes as ``test`` so production
     stats can exclude them by default. Accepts an explicit arg, falls back
     to ``WIZARD_TOOL_CACHE_TRUST`` env, otherwise ``prod``.
+
+    2026-05-04: ``prefetch`` added to the valid set. ``first_moves_hook``
+    has been calling ``put(..., source_trust='prefetch')`` since the hook
+    landed, but ``_VALID_TRUST`` rejected it and silently downgraded to
+    ``'prod'`` — so dead-prefetch rows were indistinguishable from real
+    cache hits. Extending the set fixes the tagging; queries that filter
+    by ``source_trust='prod'`` need to also include ``'prefetch'`` to
+    avoid regressing the metrics they previously reported (see
+    ``_LIVE_TRUST`` above).
     """
     candidate = (trust or os.environ.get("WIZARD_TOOL_CACHE_TRUST") or "prod").strip().lower()
     if candidate in _VALID_TRUST:
@@ -1090,7 +1105,7 @@ def _project_existing_hot_paths(norm_project: str, root: Path, limit: int = 8) -
             FROM tool_cache
             WHERE project_dir = ?
               AND tool_name = 'Read'
-              AND source_trust = 'prod'
+              AND source_trust IN ('prod','prefetch')
             ORDER BY hit_count DESC, last_hit_at DESC
             LIMIT ?
             """,
@@ -1624,7 +1639,7 @@ def hit_prob_score(tool_name: str, project_dir: Optional[str] = None) -> float:
                 FROM tool_cache
                 WHERE tool_name = ?
                   AND project_dir = ?
-                  AND source_trust = 'prod'
+                  AND source_trust IN ('prod','prefetch')
                 """,
                 (tool_name, norm),
             ).fetchone()
@@ -1634,7 +1649,7 @@ def hit_prob_score(tool_name: str, project_dir: Optional[str] = None) -> float:
                 SELECT COALESCE(SUM(hit_count), 0), COUNT(*)
                 FROM tool_cache
                 WHERE tool_name = ?
-                  AND source_trust = 'prod'
+                  AND source_trust IN ('prod','prefetch')
                 """,
                 (tool_name,),
             ).fetchone()
@@ -1809,8 +1824,8 @@ def stats(since_days: int = 7, agent: Optional[str] = None,
         total = hits + misses
         hit_rate = (hits / total) if total else 0.0
 
-        trust_clause = "" if include_test else " WHERE source_trust = 'prod'"
-        trust_and = "" if include_test else " AND source_trust = 'prod'"
+        trust_clause = "" if include_test else " WHERE source_trust IN ('prod','prefetch')"
+        trust_and = "" if include_test else " AND source_trust IN ('prod','prefetch')"
 
         # Per-agent entry/byte counters give the user the "Codex savings" view.
         per_agent_rows = c.execute(
