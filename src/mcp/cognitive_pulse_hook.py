@@ -1377,6 +1377,47 @@ def _gather_local_llm_context(user_input: str, cwd: str) -> dict:
     return result if (result.get("project_summary") or result.get("relevant_files")) else {}
 
 
+# Emission dedupe cooldown — borrowed from Codex commit f92193a30d
+# (10-min cooldown on auto-self-review reminders). Analog for Claude:
+# when the user types 3 quick prompts in 30 seconds and the pulse
+# computes the SAME signals/memories/actions, emitting that context
+# three times wastes tokens for zero new information. Track a hash
+# of the rendered context per session and skip emission when the
+# same hash was injected within the cooldown window.
+_EMIT_COOLDOWN_SECONDS = 30
+
+
+def _context_fingerprint(context: str) -> str:
+    """Stable short hash of the context block, ignoring the budget tag's
+    leading line so identical signals/memories/actions across pulses
+    fingerprint the same even if budget shifted compact↔standard."""
+    import hashlib
+    body = "\n".join(line for line in context.splitlines() if not line.startswith("<cognitive-pulse-hook"))
+    return hashlib.sha256(body.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def _should_skip_emission(context: str, cwd: str, session_id: str) -> bool:
+    """Suppress emission if the same context was injected within the
+    last _EMIT_COOLDOWN_SECONDS for this session. Fail-open: on any
+    error, allow emission (better to inject twice than to suppress
+    an actionable signal)."""
+    try:
+        from hook_utils import load_session_state, save_session_state
+        fp = _context_fingerprint(context)
+        state = load_session_state(cwd, session_id)
+        last_fp = state.get("last_pulse_emit_fp")
+        last_t = float(state.get("last_pulse_emit_time", 0) or 0)
+        now = time.time()
+        if last_fp == fp and (now - last_t) < _EMIT_COOLDOWN_SECONDS:
+            return True
+        state["last_pulse_emit_fp"] = fp
+        state["last_pulse_emit_time"] = now
+        save_session_state(state, cwd, session_id)
+    except Exception:
+        pass
+    return False
+
+
 def main():
     """Hook entry point. Reads UserPromptSubmit event from stdin, runs pulse, outputs context."""
     try:
@@ -1401,6 +1442,10 @@ def main():
     if not should_emit:
         sys.exit(0)
     context = format_context(pulse_result, emit_reason)
+
+    # Dedupe identical re-emissions within the cooldown window.
+    if _should_skip_emission(context, cwd, session_id):
+        sys.exit(0)
 
     # Output as additionalContext — Claude sees this as hook feedback
     output = {"additionalContext": context}
