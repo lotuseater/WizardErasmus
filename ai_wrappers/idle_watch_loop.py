@@ -43,6 +43,28 @@ from ai_wrappers.terminal_semantics import (
 )
 
 DEFAULT_PERIOD: float = 300.0  # 5 minutes — production default.
+# Claude floor: continuation prompts under 120 s thrash the Anthropic
+# 5-min prompt-cache TTL and saturate the rate limit without producing
+# useful work. Even if a launcher passes ``--period 5`` the loop will
+# floor at this value when ``--provider claude``. Override via the env
+# var ``WIZARD_LOOP_CLAUDE_MIN_PERIOD`` (set to ``0`` to disable; useful
+# for unit tests that need short ticks). Read dynamically inside
+# ``resolve_period`` so monkeypatched tests don't need module reloads.
+CLAUDE_MIN_PERIOD_DEFAULT: float = 120.0
+
+
+def _claude_min_period() -> float:
+    raw = os.environ.get("WIZARD_LOOP_CLAUDE_MIN_PERIOD")
+    if raw is None or raw == "":
+        return CLAUDE_MIN_PERIOD_DEFAULT
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return CLAUDE_MIN_PERIOD_DEFAULT
+
+
+# Backwards-compatible module-level alias for tests that import the name.
+CLAUDE_MIN_PERIOD: float = CLAUDE_MIN_PERIOD_DEFAULT
 # Kept as a tuple for documentation (these are the manual-matrix test
 # values, not a runtime escalation ladder).
 TEST_PERIODS: Tuple[float, ...] = (2.0, 5.0, 10.0, 30.0)
@@ -2458,13 +2480,25 @@ class SystemSleepGuard:
             pass
 
 
-def resolve_period(cli_period: float) -> float:
-    """Clamp ``--period`` when running under the Team App watchdog.
+def resolve_period(cli_period: float, provider: str = "codex") -> float:
+    """Clamp ``--period`` for provider safety and the Team App watchdog.
+
+    Claude floor: even if a launcher passes ``-Period 5``, ``provider=claude``
+    raises the floor to ``CLAUDE_MIN_PERIOD`` (default 120 s, override via
+    ``WIZARD_LOOP_CLAUDE_MIN_PERIOD``). Continuation prompts below this
+    thrash the Anthropic 5-minute prompt-cache TTL and burn rate limit
+    without producing useful work.
 
     When ``WIZARD_TEAM_APP_MANAGED=1``, the Team App's stall-recovery thread
     will kill Codex after ``kStalledRunRecoveryIdleMs = 120 s``. We cap at
-    ``TEAM_APP_MAX_PERIOD = 90 s`` so the nudge always fires first.
+    ``TEAM_APP_MAX_PERIOD = 90 s`` so the nudge always fires first. The
+    Team-App cap takes precedence over the Claude floor when both apply
+    (clamp first to floor, then to ceiling).
     """
+    if str(provider).casefold() == "claude":
+        floor = _claude_min_period()
+        if floor > 0:
+            cli_period = max(cli_period, floor)
     if os.environ.get("WIZARD_TEAM_APP_MANAGED") == "1":
         return min(cli_period, TEAM_APP_MAX_PERIOD)
     return cli_period
@@ -4570,7 +4604,7 @@ def run_cli(argv: Sequence[str]) -> int:
         emit_loop_status(f"Wake {args.wake!r}: {json.dumps(result, default=str)}")
         return 0
 
-    period = resolve_period(args.period)
+    period = resolve_period(args.period, provider=args.provider)
 
     press_keys = None
     if args.mode == "dummy":

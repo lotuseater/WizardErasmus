@@ -294,7 +294,7 @@ def attach(
                 rate_limit_retry_margin = float(extra[index + 1])
             elif item == "--rate-limit-fallback-period" and index + 1 < len(extra):
                 rate_limit_fallback_period = float(extra[index + 1])
-        period = resolve_period(period)
+        period = resolve_period(period, provider=target_provider)
         emit_loop_status(
             "Managing attached "
             + describe_loop_target(

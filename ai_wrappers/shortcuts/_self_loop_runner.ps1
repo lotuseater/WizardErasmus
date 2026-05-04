@@ -17,7 +17,10 @@ param(
     [string]$WindowRegex = "",
     [int]$TargetPid = 0,
     [string]$TargetProvider = 'codex',
-    [int]$Period = 300,
+    # Claude defaults to a longer period than Codex: the 5-min prompt-cache
+    # TTL and per-min rate limit make tighter loops counter-productive for
+    # Claude even though Codex tolerates 300 s fine.
+    [int]$Period = 0,
     [int]$MaxTicks = 0,
     [switch]$WithBootstrap,
     [switch]$KeepOpen
@@ -28,6 +31,14 @@ Set-Location $repoRoot
 
 if ($Hwnd -le 0 -and [string]::IsNullOrWhiteSpace($WindowRegex)) {
     throw "Pass either -Hwnd or -WindowRegex."
+}
+
+# Provider-aware default period. The Python loop driver also enforces a
+# floor for Claude (CLAUDE_MIN_PERIOD, default 120 s) so even an explicit
+# small -Period stays safe — but a sensible default avoids surprising the
+# user with a long wait on a Codex loop that historically used 300 s.
+if ($Period -le 0) {
+    if ($TargetProvider -ieq 'claude') { $Period = 600 } else { $Period = 300 }
 }
 
 Write-Host ""

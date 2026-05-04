@@ -743,6 +743,34 @@ def test_resolve_period_standalone(monkeypatch):
     assert resolve_period(300.0) == 300.0
 
 
+def test_resolve_period_floors_for_claude(monkeypatch):
+    """Claude floor protects against launchers passing tiny periods that
+    would otherwise hammer the Anthropic API faster than the 5-min cache TTL.
+    """
+    from ai_wrappers.idle_watch_loop import CLAUDE_MIN_PERIOD
+    monkeypatch.delenv("WIZARD_TEAM_APP_MANAGED", raising=False)
+    # Below floor → raised to floor.
+    assert resolve_period(5.0, provider="claude") == CLAUDE_MIN_PERIOD
+    # At/above floor → unchanged.
+    assert resolve_period(CLAUDE_MIN_PERIOD, provider="claude") == CLAUDE_MIN_PERIOD
+    assert resolve_period(600.0, provider="claude") == 600.0
+    # Codex (and unknown providers) bypass the floor entirely.
+    assert resolve_period(5.0, provider="codex") == 5.0
+    assert resolve_period(5.0) == 5.0  # default provider
+
+
+def test_resolve_period_team_app_overrides_claude_floor(monkeypatch):
+    """Team-App watchdog ceiling (90 s) wins over Claude floor (120 s) so
+    the agent isn't killed by the stall-recovery thread before the nudge
+    fires. The Team App is opt-in, so this only matters when the env flag
+    is set.
+    """
+    monkeypatch.setenv("WIZARD_TEAM_APP_MANAGED", "1")
+    # Claude floor would push to 120 s, Team-App cap then clamps to 90 s.
+    assert resolve_period(5.0, provider="claude") == TEAM_APP_MAX_PERIOD
+    assert resolve_period(300.0, provider="claude") == TEAM_APP_MAX_PERIOD
+
+
 # ── custom nudge / plan-mode prefix ────────────────────────────────────
 
 def test_custom_nudge_text_is_used():
