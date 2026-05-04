@@ -48,6 +48,11 @@ def _pre(payload: dict[str, Any]) -> int:
     event = payload.get("event")
     if not isinstance(event, dict):
         event = payload
+    # MCP hits are NOT served from this code path: the Rust integration
+    # injects the cache text as function-tool output, but MCP tools expect a
+    # CallToolResult shape. Mismatch would corrupt Codex's response. The
+    # store path (`_post`) is unaffected — Claude's pretool_cache_hook
+    # serves MCP hits with the correct envelope when it sees a matching call.
     if _is_mcp_event(event):
         return _write_payload({"hit": False})
     try:
@@ -73,8 +78,14 @@ def _post(payload: dict[str, Any]) -> int:
     event = payload.get("event")
     if not isinstance(event, dict):
         return _write_payload({"stored": False})
-    if _is_mcp_event(event):
-        return _write_payload({"stored": False})
+    # D3 (token_reduction_audit_2026_05_04.md, codex-cache-tagging-gap memory):
+    # The blanket MCP exclusion previously here contradicted the
+    # `cache_config._MCP_CACHEABLE` whitelist (16 deterministic MCP tools:
+    # project_detect, recall_memories, smart_context, etc.). The bridge's
+    # _should_cache already restricts MCP storage to that whitelist; non-cacheable
+    # MCP tools are dropped there. Letting the store path through means Claude's
+    # pretool_cache_hook can serve those rows on subsequent calls — closing the
+    # cross-agent gap for the MCP traffic that actually dominates Codex sessions.
     output = payload.get("output")
     if not isinstance(output, str):
         output = "" if output is None else str(output)

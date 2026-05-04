@@ -81,7 +81,13 @@ def test_cli_failed_post_does_not_hit(tmp_path: Path) -> None:
     assert hit == {"hit": False}
 
 
-def test_cli_mcp_events_are_not_cached_for_rust_codex(tmp_path: Path) -> None:
+def test_cli_whitelisted_mcp_post_stores_but_pre_misses(tmp_path: Path) -> None:
+    """D3: whitelisted MCP tools (project_detect, recall_memories, ...) MUST
+    store on `_post` so Claude's pretool_cache_hook can serve them later, but
+    MUST NOT serve hits on Codex's `_pre` because the Rust integration would
+    inject the cache text as function-tool output and MCP expects a
+    CallToolResult shape.
+    """
     cache_dir = tmp_path / "cache"
     event = {
         "tool_name": "mcp__wizard__project_detect",
@@ -95,5 +101,27 @@ def test_cli_mcp_events_are_not_cached_for_rust_codex(tmp_path: Path) -> None:
     )
     hit = _run_cli("pre", {"event": event}, cache_dir=cache_dir)
 
-    assert stored == {"stored": False}
+    assert stored == {"stored": True}, "MCP whitelist tools must store"
+    assert hit == {"hit": False}, "MCP hits must NOT be served via Codex CLI _pre"
+
+
+def test_cli_non_whitelisted_mcp_post_skips(tmp_path: Path) -> None:
+    """An MCP tool NOT in `cache_config._MCP_CACHEABLE` (e.g. assess_action,
+    save_memory — write-side tools) must still be skipped: the bridge's
+    `_should_cache` returns False, so `_post` reports `{"stored": False}`.
+    """
+    cache_dir = tmp_path / "cache"
+    event = {
+        "tool_name": "mcp__wizard__save_memory",
+        "tool_input": {"content": "x", "category": "test"},
+    }
+
+    stored = _run_cli(
+        "post",
+        {"event": event, "output": "{\"id\":42}" * 20, "success": True},
+        cache_dir=cache_dir,
+    )
+    hit = _run_cli("pre", {"event": event}, cache_dir=cache_dir)
+
+    assert stored == {"stored": False}, "non-whitelisted MCP must NOT store"
     assert hit == {"hit": False}

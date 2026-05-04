@@ -329,3 +329,109 @@ Then on session start, Claude can call `pack_codebase` once instead of reading 5
 | Best fit | Auxiliary signal feeding into `first_moves_predict` | Replace bulk file reads at session warmup |
 
 **Repomix wins on safety and integration shape.** graphify's headline reduction is per-query but with auto-injection overhead that breaks even at ~5 queries/session. Repomix's reduction is per-warmup but stays free of per-prompt cost.
+
+---
+
+## 7. Regression diagnosis: 04-27 → 05-04 (+18 %)
+
+The trendline showed 35.3 M → 41.5 M week-over-week. Suspected at first to be a Phase G gate failure; turned out to be **dominated by a single family**.
+
+| Family | 2026-04-27 | 2026-05-04 | Δ tokens | Δ % | Δ turns |
+|---|---:|---:|---:|---:|---:|
+| **`continuation`** | 2,481,961 | **6,339,898** | **+3,857,937** | **+155 %** | 4,254 → **8,904** |
+| `implement_write` | 3,704,034 | 4,928,786 | +1,224,752 | +33 % | 6,412 → 5,523 |
+| `plan_propose` | 1,948,646 | 2,450,958 | +502,312 | +26 % | 2,831 → 3,004 |
+| `unclassified` | 8,788,629 | 9,550,593 | +761,964 | +9 % | — |
+| `team_app_orchestration` | 7,761,824 | 7,902,903 | +141,079 | +2 % | flat |
+| `commit_message` | 1,626,218 | 1,849,529 | +223,311 | +14 % | flat |
+| `test_output_triage` | 2,982,582 | 2,886,681 | -95,901 | -3 % | -1,055 |
+| `summarize_extract` | 306,963 | 254,246 | -52,717 | -17 % | -79 |
+| `error_diagnosis` | 424,628 | 412,248 | -12,380 | -3 % | -59 |
+| **TOTAL** | 35,253,661 | 41,480,818 | **+6,227,157** | **+18 %** | — |
+
+`continuation` alone explains **62 % of the +6.23 M increase**. Turn count more than doubled while avg per-turn output (705) is unchanged — this is volume-driven user-behavior shift, not a per-turn regression.
+
+### Phase G gate status (the families it actually targets)
+
+`error_diagnosis -3 %`, `summarize_extract -17 %`, `test_output_triage -3 %`, `verification +1 %`, `commit_message +14 %`. **3 of 5 target families improved**; 2 are flat or up due to volume, not per-turn. Phase G is working modestly; its wins are masked by the continuation surge.
+
+### Action implication
+
+The right next family-cap target is **`continuation`, not `team_app_orchestration`**:
+- Largest single Δ this week (+3.86 M).
+- Lower risk than orchestration: "go on" turns have no downstream parser contract — they're for human iteration, not for Erasmus/Fenrus pipeline state.
+- A `max_tokens=1500` cap on continuation turns would catch the 3000+ token long-tail without affecting normal flow.
+- 8,904 turns × ~30 % output reduction ≈ **~1.9 M tokens/week saved**.
+
+Implementation barrier: `claude_cli_wrapper.py` would need family-aware `max_tokens`, and Claude CLI doesn't expose `--max-tokens` directly. Workaround: append a per-family system-prompt instruction ("Keep your response under ~500 words unless the user explicitly asks for more.") for `continuation` family before invoking the CLI. That's a 5-line addition to the wrapper, not a C++ change.
+
+Updated Tier A item 3 priority: replace target from `team_app_orchestration` → `continuation`.
+
+---
+
+## 8. Codex cache tagging gap — root cause + fix
+
+Earlier diagnosis (now superseded — see `reference_codex_cache_tagging_gap.md`) labeled this "structural, needs upstream Codex CLI hook support." Investigation of the custom Codex fork (`C:/Users/Oleh/Documents/GitHub/open_ai/codex`, branch `local-codex-customizations`, commit `2c77068078`) found the structural fix is already shipped:
+
+- **`codex-rs/core/src/tools/operation_cache.rs`** — Rust interceptor calls a Python bridge before/after every tool call
+- **`codex-rs/core/src/tools/registry.rs`** — wired into the dispatch loop (line 380 lookup, line 589 store)
+- **`codex_cache_bridge_cli.py`** — Python CLI subprocess that Rust spawns
+- Env gates: `WIZARD_CODEX_OPERATION_CACHE=1`, `WIZARD_CODEX_CACHE_BRIDGE_PY`, `WIZARD_TOOL_CACHE_DIR`
+- Wrapper scripts: `activate-copied-codex.ps1`, `restore-standard-codex.ps1`, `check-operation-cache.ps1`, `test-operation-cache-runtime.ps1`
+- The active Codex binary IS the custom one (`codex-custom-20260504-000655`), env IS propagated through `codex_wrapper_launcher.py` → `codex_cli_wrapper.py`, and the test runner passes.
+
+**Yet the live DB had 0 production codex rows after 4 days of usage.**
+
+### Root cause
+
+`codex_cache_bridge_cli.py:51-52, 76-77` blanket-rejected any tool whose name starts with `mcp__`:
+
+```python
+def _is_mcp_event(event):
+    return tool_name.startswith("mcp__")
+def _post(payload):
+    if _is_mcp_event(event):
+        return _write_payload({"stored": False})
+```
+
+But `cache_config._MCP_CACHEABLE` whitelists 16 deterministic MCP tools (`project_detect`, `recall_memories`, `smart_context`, `search_symbols`, `cache_stats`, etc.), and the bridge's own `_should_cache` function correctly respects that whitelist. The CLI's blanket reject contradicted both. Since Codex spends most of its tool calls on MCP traffic (via `wizard-codex-rollout`), the cache effectively saw zero of its real workload.
+
+The original justification (per `docs/operation-cache-status.md:54-56`): _"The current Rust integration injects cached hits as function-tool output, which is correct for shell/read/grep style calls but not for MCP response items."_
+
+That reasoning applies only to **hits served via the Codex code path** — the cached text would arrive in the wrong shape. It does NOT apply to **stores**. Stored MCP rows can be served on subsequent Claude calls via `pretool_cache_hook`, which DOES handle the envelope correctly.
+
+### Fix
+
+Removed the MCP exclusion from `_post` (kept it in `_pre` for shape safety):
+
+```diff
+ def _post(payload):
+     ...
+-    if _is_mcp_event(event):
+-        return _write_payload({"stored": False})
++    # MCP stores are safe — bridge._should_cache restricts to _MCP_CACHEABLE
++    # whitelist; Claude's pretool_cache_hook serves hits with the right envelope.
+     ...
+```
+
+### Verification
+
+Before: 0 codex MCP rows in production DB.
+After single live probe: 1 codex MCP row (`mcp__wizard__project_detect`, 114 B, 600 s TTL).
+
+Test coverage updated: `test_cli_whitelisted_mcp_post_stores_but_pre_misses` (proves the new policy) replaces the old `test_cli_mcp_events_are_not_cached_for_rust_codex`. Added `test_cli_non_whitelisted_mcp_post_skips` to lock in that non-whitelisted MCP tools (e.g. `save_memory`) still don't store.
+
+51/51 codex bridge + cache hook tests pass.
+
+### Expected impact
+
+The 16 cacheable MCP tools cover the high-volume Codex traffic:
+- `recall_memories` (300 s TTL) — likely 100s of calls/week
+- `project_detect` (600 s TTL)
+- `smart_context` (300 s TTL)
+- `search_symbols` (300 s TTL)
+- `query-docs` (1800 s TTL — biggest per-call savings)
+- `resolve-library-id` (3600 s TTL)
+- Wizard memory/cache introspection tools (30-300 s TTLs)
+
+Cross-agent collisions: when Codex stores `mcp__wizard__recall_memories(query=X)`, Claude's later identical call hits the same key and serves it for free (and vice versa). This is the actual win — both agents share one DB.
