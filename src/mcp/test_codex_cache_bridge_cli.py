@@ -81,28 +81,36 @@ def test_cli_failed_post_does_not_hit(tmp_path: Path) -> None:
     assert hit == {"hit": False}
 
 
-def test_cli_whitelisted_mcp_post_stores_but_pre_misses(tmp_path: Path) -> None:
-    """D3: whitelisted MCP tools (project_detect, recall_memories, ...) MUST
-    store on `_post` so Claude's pretool_cache_hook can serve them later, but
-    MUST NOT serve hits on Codex's `_pre` because the Rust integration would
-    inject the cache text as function-tool output and MCP expects a
-    CallToolResult shape.
+def test_cli_whitelisted_mcp_post_stores_and_pre_hits(tmp_path: Path) -> None:
+    """D4: whitelisted MCP tools (project_detect, recall_memories, ...) MUST
+    store on `_post` AND serve hits on `_pre`. The Rust integration in
+    registry.rs reconstructs the CallToolResult envelope so MCP tools see
+    the correct shape on a hit.
     """
     cache_dir = tmp_path / "cache"
     event = {
         "tool_name": "mcp__wizard__project_detect",
         "tool_input": {"project_path": str(tmp_path)},
     }
+    # Store the JSON-of-CallToolResult shape that mcp.rs's
+    # post_tool_use_response would produce. The Rust hit-path will parse this
+    # back into a CallToolResult.
+    cached_payload = (
+        '{"content":[{"type":"text","text":"detected: rust-cargo"}],'
+        '"structuredContent":{"detected":"rust-cargo","build_cmd":"cargo build"}}'
+    )
 
     stored = _run_cli(
         "post",
-        {"event": event, "output": "project detect payload " * 20, "success": True},
+        {"event": event, "output": cached_payload, "success": True},
         cache_dir=cache_dir,
     )
     hit = _run_cli("pre", {"event": event}, cache_dir=cache_dir)
 
     assert stored == {"stored": True}, "MCP whitelist tools must store"
-    assert hit == {"hit": False}, "MCP hits must NOT be served via Codex CLI _pre"
+    assert hit["hit"] is True, "whitelisted MCP must HIT via Codex CLI _pre after D4"
+    assert hit["text"] == cached_payload
+    assert hit["sourceAgent"] == "codex"
 
 
 def test_cli_non_whitelisted_mcp_post_skips(tmp_path: Path) -> None:

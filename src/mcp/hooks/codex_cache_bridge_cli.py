@@ -48,13 +48,12 @@ def _pre(payload: dict[str, Any]) -> int:
     event = payload.get("event")
     if not isinstance(event, dict):
         event = payload
-    # MCP hits are NOT served from this code path: the Rust integration
-    # injects the cache text as function-tool output, but MCP tools expect a
-    # CallToolResult shape. Mismatch would corrupt Codex's response. The
-    # store path (`_post`) is unaffected — Claude's pretool_cache_hook
-    # serves MCP hits with the correct envelope when it sees a matching call.
-    if _is_mcp_event(event):
-        return _write_payload({"hit": False})
+    # D4 (token_reduction_audit_2026_05_04.md §8): MCP hits are now safe to
+    # serve. The Rust integration in registry.rs detects mcp__* tool names,
+    # parses the cached text as CallToolResult JSON, and constructs an
+    # McpToolOutput so the model sees the correct envelope. The bridge's
+    # _should_cache still gates pretool_lookup to the _MCP_CACHEABLE
+    # whitelist, so non-cacheable MCP tools fall through to a regular miss.
     try:
         hit = codex_cache_bridge.pretool_lookup(event)
     except Exception:

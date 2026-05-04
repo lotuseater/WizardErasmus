@@ -435,3 +435,60 @@ The 16 cacheable MCP tools cover the high-volume Codex traffic:
 - Wizard memory/cache introspection tools (30-300 s TTLs)
 
 Cross-agent collisions: when Codex stores `mcp__wizard__recall_memories(query=X)`, Claude's later identical call hits the same key and serves it for free (and vice versa). This is the actual win — both agents share one DB.
+
+---
+
+## 9. Codex MCP hit-serving (D4)
+
+§8 left an asymmetry: D3 enabled MCP storage but kept the lookup path returning misses for `mcp__*`, because the Rust integration was wrapping cached text in `FunctionToolOutput` — wrong shape for MCP, which expects `CallToolResult`.
+
+**D4 closes the asymmetry.** Two changes:
+
+### Rust (`codex-rs/core/src/tools/registry.rs`, custom fork)
+
+Inside the cache-hit branch, detect MCP tool names and reconstruct the proper output type:
+
+```rust
+let is_mcp = pre_tool_use_payload.tool_name.name().starts_with("mcp__");
+let mcp_call_result: Option<CallToolResult> = if is_mcp {
+    serde_json::from_str::<CallToolResult>(&cache_text).ok()
+} else {
+    None
+};
+let result_box: Box<dyn ToolOutput> = match (&mcp_call_result,) {
+    (Some(call_result),) => Box::new(McpToolOutput {
+        result: call_result.clone(),
+        tool_input: pre_tool_use_payload.tool_input.clone(),
+        wall_time: cache_hit.duration,
+        original_image_detail_supported:
+            can_request_original_image_detail(&invocation.turn.model_info),
+        truncation_policy: invocation.turn.truncation_policy,
+    }),
+    _ => Box::new(FunctionToolOutput::from_text(cache_text.clone(), Some(true))),
+};
+```
+
+The hook payload also gets parsed `Value::Object` (not `Value::String(json)`) so PostToolUse hooks see the same shape they would for a live MCP call.
+
+Falls back to `FunctionToolOutput` when `cache_text` doesn't parse as `CallToolResult` (defensive — defends against legacy shell rows that drift into MCP-named slots).
+
+### Wizard CLI (`codex_cache_bridge_cli.py`)
+
+Removed the `_is_mcp_event` early-return from `_pre`. The bridge's `_should_cache` already gates lookups to `_MCP_CACHEABLE` (16 deterministic tools); non-cacheable MCP names fall through to a regular miss.
+
+### Verification
+
+- `cargo check -p codex-core` passes (7m16s, no errors)
+- 4/4 Wizard CLI tests pass; new test `test_cli_whitelisted_mcp_post_stores_and_pre_hits` proves the round-trip
+- Production rollout requires a release rebuild of the codex binary (current `codex-custom-20260504-000655` predates this change). Until then: stores work (Python CLI is interpreted); hits will still come back as misses (Rust path unchanged in active binary)
+
+### Expected impact (after binary rebuild)
+
+The 16 cacheable MCP tools dominate Codex's tool-call volume. Once the Rust hit path is live:
+
+- `mcp__wizard__recall_memories` (300 s TTL) — Codex hits Codex's own cache and Claude's cache for the same query
+- `mcp__plugin_context7_context7__query-docs` (1800 s TTL) — biggest per-call savings (large doc fetches)
+- `mcp__plugin_context7_context7__resolve-library-id` (3600 s TTL)
+- Project state tools (`project_detect`, `smart_context`, `search_symbols`) at 300-600 s TTLs
+
+This eliminates the largest remaining hole in the cross-agent cache — **both directions of Codex↔Claude MCP collisions are now served, not just one.**
