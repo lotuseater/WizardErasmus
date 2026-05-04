@@ -1648,9 +1648,31 @@ def test_process_exited_snapshot_blocks_injection_and_emits_signal():
 
 @pytest.fixture
 def no_real_sleep(monkeypatch):
-    """Replace time.sleep inside the module so CLI tests do not block."""
+    """Replace time.sleep inside the module so CLI tests do not block.
+
+    Also strip Wizard loop env vars that the parent process may have set
+    (``WIZARD_LOOP_SIGNAL_DIR``, ``WIZARD_LOOP_SESSION_ID``,
+    ``WIZARD_PWSH_CONTROL_PIPE``). Without this, dummy-mode tests run
+    inside a managed-loop Claude session pick up the parent's idle/busy
+    hook signal directory and hit the hook-driven idle path instead of
+    the regex/dummy path the tests are exercising — observed 2026-05-04
+    on a Wizard-managed Claude Code session.
+    """
     import ai_wrappers.idle_watch_loop as iwl
     monkeypatch.setattr(iwl.time, "sleep", lambda _s: None)
+    for var in (
+        "WIZARD_LOOP_SIGNAL_DIR",
+        "WIZARD_LOOP_SESSION_ID",
+        "WIZARD_PWSH_CONTROL_PIPE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    # Disable the Claude period floor so tests using ``--period 1`` (or
+    # similar tiny values) still fire the configured number of ticks.
+    # In production the floor stops launchers from hammering the Anthropic
+    # API; in tests it would just silence them. Tests that explicitly want
+    # to verify the floor set the env var directly (see
+    # ``test_resolve_period_floors_for_claude``).
+    monkeypatch.setenv("WIZARD_LOOP_CLAUDE_MIN_PERIOD", "0")
 
 
 def test_run_cli_dummy_mode_runs_to_max_ticks(no_real_sleep, capsys):
