@@ -19,6 +19,10 @@
         "WIZARD_CODEX_BINARY": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\build\\wizard_erasmus.exe",
         "WIZARD_CODEX_CONFIG": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\.wizard_tool_rollout\\visual\\visual-control-stage3\\wizard.rollout.config.yaml"
       }
+    },
+    "repomix": {
+      "command": "C:\\Users\\Oleh\\AppData\\Roaming\\npm\\repomix.cmd",
+      "args": ["--mcp"]
     }
   }
 }

@@ -67,6 +67,36 @@ EXCERPT_LINES = 60
 
 _FIRED_DIR = Path.home() / ".claude" / "cache" / "first_moves_fired"
 
+# D2 (token_reduction_audit_2026_05_04.md §1a): the cache_stats audit found 92
+# Claude Read entries with 1 total hit. The most-stored entries — CLAUDE.md,
+# AGENTS.md, README.md, CMakeLists.txt — were prefetched as "project baseline"
+# moves but never re-read because the harness already loads them. CLAUDE.md is
+# in the Claude Code system prompt; AGENTS.md is the equivalent for Codex.
+# Skipping those frees up to 3 of the 5 prefetch slots for files the model
+# actually calls Read on. Filtering only applies when the predictor's reason
+# starts with "project baseline" — explicit user-mentioned files still prefetch.
+_HARNESS_LOADED_BASENAMES_BY_AGENT: dict[str, frozenset[str]] = {
+    "claude": frozenset({"claude.md"}),
+    "codex": frozenset({"agents.md"}),
+}
+
+
+def _harness_already_loads(path: str, reason: str, agent: str) -> bool:
+    """Return True if the harness-loaded basename + baseline-class reason
+    indicates the prefetch would be wasted (file already in system prompt).
+    """
+    if not path:
+        return False
+    if not (reason or "").lower().startswith("project baseline"):
+        return False
+    skip = _HARNESS_LOADED_BASENAMES_BY_AGENT.get(agent.lower(), frozenset())
+    if not skip:
+        return False
+    try:
+        return os.path.basename(path).lower() in skip
+    except Exception:
+        return False
+
 
 def _enabled() -> bool:
     val = os.environ.get("WIZARD_FIRST_MOVES")
@@ -484,11 +514,25 @@ def main() -> None:
         sys.exit(0)
 
     # Pre-execute Reads, write results into tool_cache.
+    # D2: filter harness-loaded baselines (CLAUDE.md for Claude, AGENTS.md for
+    # Codex) BEFORE the slot cap so we don't waste 3-of-5 slots on files the
+    # harness already loaded into the system prompt.
+    agent = _agent_from_env() or "claude"
+    skipped_harness: list[str] = []
+    candidate_reads = []
+    for m in bundle.moves:
+        if m.kind != "read":
+            continue
+        path = m.payload.get("file_path")
+        if path and _harness_already_loads(path, m.reason or "", agent):
+            skipped_harness.append(path)
+            continue
+        candidate_reads.append(m)
+    reads = candidate_reads[:MAX_FILES_TO_PREREAD]
     prefetched: list[tuple[str, int]] = []
     prefetched_metadata: dict[str, dict] = {}
     excerpt_path: str | None = None
     excerpt_text: str | None = None
-    reads = [m for m in bundle.moves if m.kind == "read"][:MAX_FILES_TO_PREREAD]
     for move in reads:
         path = move.payload.get("file_path")
         if not path:
@@ -529,6 +573,12 @@ def main() -> None:
             )
         except Exception:
             pass
+
+    if skipped_harness:
+        bundle.notes.append(
+            "skipped harness-loaded baselines (already in system prompt): "
+            + ", ".join(os.path.basename(p) for p in skipped_harness)
+        )
 
     elapsed_ms = int((time.time() - started) * 1000)
     context = _build_context_block(

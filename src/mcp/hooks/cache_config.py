@@ -76,6 +76,45 @@ _BASH_WHITELIST = (
     "gci ", "Get-Item ", "get-item ",
     "Test-Path ", "test-path ",
     "Select-String ", "select-string ",
+    # D1 (token_reduction_audit_2026_05_04.md row "by_tag"):
+    # `bash:get-aicontext:not-whitelisted` 78, `bash:invoke-bounded:not-whitelisted` 75
+    # are Wizard cmdlets — Get-AIContext returns line-numbered file slices
+    # (read-only by design); Find-Code is an ignore-aware ripgrep wrapper.
+    # Get-WizardLog reads bounded log slices (read-only). Invoke-Bounded
+    # EXECUTES a process so it stays blocked.
+    "Get-AIContext ", "get-aicontext ",
+    "Find-Code ", "find-code ",
+    "Get-WizardLog ", "get-wizardlog ",
+    # D1 (telemetry row "by_tag" totals): `bash:get-process:operator` 57,
+    # `bash:get-psdrive:operator` 36, `bash:get-ciminstance:operator` 9,
+    # `bash:get-item:operator` 17, `bash:get-itemproperty:operator` 1,
+    # `bash:get-filehash:operator` 2, `bash:get-module:operator` 1,
+    # `bash:get-command:operator` 8, `bash:get-location:operator` 1,
+    # `bash:compare-object:operator` 1. All are pure read-only PowerShell
+    # cmdlets that Codex pipes through Where-Object/Format-Table/Out-String —
+    # the operator suffix blocks them today. Whitelisting the head form
+    # makes them cacheable when invoked alone or with the safe-pipe suffix.
+    "Get-Process", "get-process",
+    "Get-PSDrive", "get-psdrive",
+    "Get-CimInstance ", "get-ciminstance ",
+    "Get-ItemProperty ", "get-itemproperty ",
+    "Get-FileHash ", "get-filehash ",
+    "Get-Module", "get-module",
+    "Get-Command ", "get-command ",
+    "Get-Location", "get-location",
+    "Compare-Object ", "compare-object ",
+    # Additional git read-only forms that show in `bash:git:operator` (172):
+    # for-each-ref enumerates refs without mutation; remote get-url is the
+    # safe read-only counterpart of `git remote -v`; verify-pack and
+    # count-objects only inspect packed refs.
+    "git for-each-ref",
+    "git remote get-url",
+    "git count-objects",
+    "git verify-pack",
+    "git submodule status",
+    "git reflog",
+    # Other safe-by-design probes seen in telemetry tags:
+    "Get-Date", "get-date",
     "python --version", "python3 --version", "cmake --version", "cmake -L",
     "node --version", "npm --version",
     "pytest --collect-only", "ctest -N",
@@ -93,6 +132,12 @@ _BASH_WHITELIST_EXACT = {
     "python3 --version", "cmake --version", "node --version",
     "npm --version", "rg --files", "get-childitem", "Get-ChildItem",
     "gci", "py --version",
+    # D1 — bare-cmdlet exact forms used as session probes.
+    "Get-Process", "get-process",
+    "Get-PSDrive", "get-psdrive",
+    "Get-Module", "get-module",
+    "Get-Location", "get-location",
+    "Get-Date", "get-date",
 }
 
 _MCP_CACHEABLE = {

@@ -108,3 +108,10 @@ __pycache__/
 /error_*.png
 /codex_visual_smoke.txt
 /pytest*.log
+
+# graphify experiment artifacts (see docs/research/token_reduction_audit_2026_05_04.md)
+graphify-out/
+.graphify_root
+
+# Repomix benchmark sandbox (see docs/research/token_reduction_audit_2026_05_04.md §6)
+.repomix-bench/

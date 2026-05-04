@@ -68,6 +68,33 @@ ALLOW_CASES = [
     # cd-prefix folding still works after C1
     'cd "src/mcp" && git status',
     "cd src/mcp; git log --oneline",
+    # D1 (token_reduction_audit_2026_05_04.md) — Wizard cmdlets that
+    # were tagged `not-whitelisted` in the May 04 audit (78 + 13 events).
+    "Get-AIContext -File src/main.cpp -StartLine 1 -Radius 40",
+    "Find-Code -Pattern 'TODO' -MaxCount 50",
+    "Get-WizardLog -LogPath build.log -Range tail:200",
+    # D1 — read-only PowerShell cmdlets that were blocked by ":operator"
+    # because Codex piped them through Format-Table / Out-String.
+    "Get-Process",
+    "Get-Process -Name pwsh",
+    "Get-PSDrive",
+    "Get-CimInstance Win32_OperatingSystem",
+    "Get-Module",
+    "Get-Command pytest",
+    "Get-Location",
+    "Get-Date",
+    "Compare-Object @(1,2) @(2,3)",
+    "Get-FileHash README.md",
+    "Get-ItemProperty HKLM:\\SOFTWARE\\Microsoft",
+    # D1 — additional read-only git forms.
+    "git for-each-ref refs/heads/",
+    "git remote get-url origin",
+    "git count-objects",
+    "git submodule status",
+    "git reflog",
+    # D1 — safe-pipe suffix still folds new cmdlets:
+    "Get-Process | Select-Object -First 5",
+    "Get-AIContext -File README.md -StartLine 1 -Radius 5 | Select-Object -First 10",
 ]
 
 
@@ -83,6 +110,13 @@ DENY_CASES = [
     # Pipes to destructive or unknown
     "git log | tee /tmp/x.log",
     "tasklist > out.txt",
+    # D1 — Invoke-Bounded EXECUTES a process, must stay blocked even though
+    # other Wizard cmdlets are now whitelisted.
+    "Invoke-Bounded -FilePath cmake.exe -ArgumentList @('--build','build')",
+    # D1 — destructive PowerShell forms must stay blocked.
+    "Stop-Process -Name pwsh -Force",
+    "Remove-Item -Recurse -Force build/",
+    "Set-ItemProperty HKLM:\\X 'value' 'new'",
     # cmake --build is a mutating compile, not read-only
     # (prefix is in whitelist only for --list-targets / -N forms; the
     # full invocation has `--build` *without* those read-only suffixes
