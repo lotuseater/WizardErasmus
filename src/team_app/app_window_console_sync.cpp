@@ -25,7 +25,8 @@ using team_app::instance_automation::ActiveTeamAppInstance;
 using team_app::instance_automation::sendAutomationCommandToInstance;
 
 constexpr UINT WM_DEFERRED_TERMINAL_REFRESH = WM_APP + 0x33;
-constexpr unsigned long long kDefaultConsoleInspectTimeoutMs = 5000ULL;
+constexpr unsigned long long kDefaultConsoleInspectTimeoutMs = 20000ULL;
+constexpr unsigned long long kPostRestoreConsoleInspectTimeoutMs = 10000ULL;
 
 std::string describeCurrentExceptionLocal() {
     try {
@@ -217,6 +218,18 @@ void AppWindow::startConsoleInspectRequest() {
     if (!console_wrapper_mode_ || console_inspect_inflight_) {
         return;
     }
+    if (console_task_dispatch_inflight_) {
+        return;
+    }
+    const bool pending_task_ready =
+        !trimCopy(pending_console_runtime_task_).empty() &&
+        console_runtime_connected_ &&
+        !console_profile_sync_pending_ &&
+        !console_profile_sync_needed_on_connect_ &&
+        !console_task_dispatch_inflight_;
+    if (pending_task_ready) {
+        return;
+    }
 
     ActiveTeamAppInstance instance;
     instance.pid = console_runtime_pid_;
@@ -234,22 +247,39 @@ void AppWindow::startConsoleInspectRequest() {
 
     const unsigned long long now =
         static_cast<unsigned long long>(GetTickCount64());
+    if (console_next_inspect_allowed_tick_ != 0 &&
+        now < console_next_inspect_allowed_tick_) {
+        return;
+    }
+
     const bool include_chat = current_tab_ == 0 || console_last_chat_payload_.empty();
+    const unsigned long long summary_sync_interval_ms =
+        envUnsignedLongLongOrDefaultLocal(
+            "WIZARD_TEAM_APP_CONSOLE_SUMMARY_SYNC_MS",
+            5000ULL);
+    const bool summary_sync_due =
+        console_last_summary_sync_request_tick_ == 0 ||
+        now <= console_last_summary_sync_request_tick_ ||
+        now - console_last_summary_sync_request_tick_ >= summary_sync_interval_ms;
     const bool include_summary =
         current_tab_ == 2 ||
         trimCopy(console_last_summary_text_).empty() ||
-        wf_->phase == Phase::Synthesis ||
-        wf_->phase == Phase::Validation ||
-        wf_->phase == Phase::Complete;
+        ((wf_->phase == Phase::Synthesis ||
+          wf_->phase == Phase::Validation ||
+          wf_->phase == Phase::Complete) &&
+         summary_sync_due);
     const std::string selected_terminal_id = trimCopy(selected_terminal_agent_id_);
     const bool terminal_tab_active = current_tab_ == 1;
     const bool terminal_cache_empty = remote_terminal_snapshots_.empty();
+    const bool agent_mirror_needs_terminal =
+        wf_->run_mode == TeamRunMode::Agent &&
+        terminal_cache_empty;
     const bool terminal_selection_changed =
         selected_terminal_id != console_last_terminal_sync_agent_id_;
     const unsigned long long terminal_sync_interval_ms =
         envUnsignedLongLongOrDefaultLocal("WIZARD_TEAM_APP_CONSOLE_TERMINAL_SYNC_MS",
                                           750ULL);
-    bool include_terminals = terminal_cache_empty;
+    bool include_terminals = false;
     if (terminal_tab_active && !selected_terminal_id.empty()) {
         include_terminals =
             terminal_cache_empty ||
@@ -257,6 +287,8 @@ void AppWindow::startConsoleInspectRequest() {
             console_last_terminal_sync_request_tick_ == 0 ||
             now <= console_last_terminal_sync_request_tick_ ||
             now - console_last_terminal_sync_request_tick_ >= terminal_sync_interval_ms;
+    } else if (agent_mirror_needs_terminal) {
+        include_terminals = true;
     } else if (terminal_tab_active) {
         include_terminals = terminal_cache_empty;
     }
@@ -273,21 +305,42 @@ void AppWindow::startConsoleInspectRequest() {
         {"terminals_rev", console_terminals_rev_},
         {"managed_terminals_rev", console_managed_terminals_rev_},
     };
-    if (include_terminals && !selected_terminal_id.empty()) {
-        inspect_request["terminal_agent_id"] = selected_terminal_id;
+    if (include_terminals) {
+        const std::string terminal_agent_id =
+            !selected_terminal_id.empty() ? selected_terminal_id : std::string("erasmus");
+        inspect_request["terminal_agent_id"] = terminal_agent_id;
     }
 
     console_inspect_inflight_ = true;
     console_last_inspect_start_tick_ = now;
+    if (include_summary) {
+        console_last_summary_sync_request_tick_ = now;
+    }
     if (include_terminals) {
         console_last_terminal_sync_request_tick_ = now;
-        console_last_terminal_sync_agent_id_ = selected_terminal_id;
+        console_last_terminal_sync_agent_id_ =
+            !selected_terminal_id.empty() ? selected_terminal_id : std::string("erasmus");
     }
+    const bool in_post_restore_grace =
+        console_post_restore_inspect_grace_until_tick_ != 0 &&
+        now < console_post_restore_inspect_grace_until_tick_;
+    const bool in_post_task_grace =
+        console_post_task_inspect_grace_until_tick_ != 0 &&
+        now < console_post_task_inspect_grace_until_tick_;
+    const unsigned long long inspect_timeout_ms =
+        in_post_restore_grace
+            ? kPostRestoreConsoleInspectTimeoutMs
+            : (in_post_task_grace
+                   ? envUnsignedLongLongOrDefaultLocal(
+                         "WIZARD_TEAM_APP_CONSOLE_POST_TASK_INSPECT_TIMEOUT_MS",
+                         45000ULL)
+                   : kDefaultConsoleInspectTimeoutMs);
     auto promise = std::make_shared<std::promise<nlohmann::json>>();
     console_inspect_future_ = promise->get_future();
     std::thread([promise,
                  instance = std::move(instance),
-                 inspect_request]() mutable {
+                 inspect_request,
+                 inspect_timeout_ms]() mutable {
         try {
             ConsoleRuntimeInspectResult result;
             result.target_running = instance.pid == 0 || isProcessRunningPortable(instance.pid);
@@ -304,10 +357,9 @@ void AppWindow::startConsoleInspectRequest() {
             result.ok = sendAutomationCommandToInstance(
                 instance,
                 inspect_request,
-                static_cast<unsigned long>(
-                    envUnsignedLongLongOrDefaultLocal(
-                        "WIZARD_TEAM_APP_CONSOLE_INSPECT_TIMEOUT_MS",
-                        kDefaultConsoleInspectTimeoutMs)),
+                static_cast<unsigned long>(envUnsignedLongLongOrDefaultLocal(
+                    "WIZARD_TEAM_APP_CONSOLE_INSPECT_TIMEOUT_MS",
+                    inspect_timeout_ms)),
                 result.response,
                 result.error);
             promise->set_value(nlohmann::json{
@@ -334,6 +386,26 @@ void AppWindow::pollConsoleRuntime() {
         return;
     }
 
+    if (restore_in_progress_) {
+        return;
+    }
+
+    const unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+    const bool in_post_restore_grace =
+        console_post_restore_inspect_grace_until_tick_ != 0 &&
+        now < console_post_restore_inspect_grace_until_tick_;
+    const bool in_post_task_grace =
+        console_post_task_inspect_grace_until_tick_ != 0 &&
+        now < console_post_task_inspect_grace_until_tick_;
+    const unsigned long long inspect_timeout_ms =
+        in_post_restore_grace
+            ? kPostRestoreConsoleInspectTimeoutMs
+            : (in_post_task_grace
+                   ? envUnsignedLongLongOrDefaultLocal(
+                         "WIZARD_TEAM_APP_CONSOLE_POST_TASK_INSPECT_TIMEOUT_MS",
+                         45000ULL)
+                   : kDefaultConsoleInspectTimeoutMs);
+
     pollConsoleSelectionSync();
 
     if (console_inspect_inflight_) {
@@ -345,7 +417,7 @@ void AppWindow::pollConsoleRuntime() {
             const unsigned long long stale_ms =
                 envUnsignedLongLongOrDefaultLocal(
                     "WIZARD_TEAM_APP_CONSOLE_INSPECT_STALE_MS",
-                    5000ULL);
+                    inspect_timeout_ms);
             if (console_last_inspect_start_tick_ != 0 &&
                 now >= console_last_inspect_start_tick_ &&
                 now - console_last_inspect_start_tick_ >= stale_ms) {
@@ -355,7 +427,8 @@ void AppWindow::pollConsoleRuntime() {
                 // Don't disconnect on stale during that window — the runtime
                 // is busy, not dead. The next tick re-evaluates after the
                 // sync completes.
-                if (console_profile_sync_pending_) {
+                if (console_profile_sync_pending_ &&
+                    trimCopy(pending_console_runtime_task_).empty()) {
                     return;
                 }
                 console_inspect_inflight_ = false;
@@ -364,18 +437,27 @@ void AppWindow::pollConsoleRuntime() {
                 console_last_inspect_error_ =
                     "console inspect request exceeded stale watchdog";
                 console_snapshot_stale_ = true;
-                console_runtime_connected_ = false;
                 setStatusText(0, L"Console runtime syncing...");
                 appendRunLogEvent(
                     "console_inspect_stale",
                     "ms=" + std::to_string(now - console_last_inspect_start_tick_) +
                         " selected_terminal=" + selected_terminal_agent_id_);
+                const unsigned long long backoff_ms =
+                    envUnsignedLongLongOrDefaultLocal(
+                        "WIZARD_TEAM_APP_CONSOLE_INSPECT_BACKOFF_MS",
+                        3000ULL);
+                console_next_inspect_allowed_tick_ = now + backoff_ms;
+                if (!trimCopy(pending_console_runtime_task_).empty()) {
+                    console_next_task_dispatch_allowed_tick_ =
+                        now + backoff_ms;
+                }
                 console_last_inspect_start_tick_ = 0;
             }
             return;
         }
 
         console_inspect_inflight_ = false;
+        console_next_inspect_allowed_tick_ = 0;
         console_last_inspect_start_tick_ = 0;
         const nlohmann::json result = console_inspect_future_.get();
         console_last_inspect_result_tick_ =
@@ -392,6 +474,18 @@ void AppWindow::pollConsoleRuntime() {
             } else {
                 setStatusText(0, L"Console runtime syncing...");
                 console_runtime_connected_ = timed_out ? true : false;
+                if (timed_out) {
+                    const unsigned long long backoff_ms =
+                        envUnsignedLongLongOrDefaultLocal(
+                            "WIZARD_TEAM_APP_CONSOLE_INSPECT_BACKOFF_MS",
+                            3000ULL);
+                    console_next_inspect_allowed_tick_ =
+                        console_last_inspect_result_tick_ + backoff_ms;
+                    if (!trimCopy(pending_console_runtime_task_).empty()) {
+                        console_next_task_dispatch_allowed_tick_ =
+                            console_last_inspect_result_tick_ + backoff_ms;
+                    }
+                }
             }
             console_snapshot_stale_ = true;
             return;
@@ -411,6 +505,13 @@ void AppWindow::pollConsoleRuntime() {
         console_last_inspect_status_ = "ok";
         console_last_inspect_error_.clear();
         applyConsoleInspectPayload(response);
+        if (console_post_restore_inspect_grace_until_tick_ != 0) {
+            console_post_restore_inspect_grace_until_tick_ = 0;
+        }
+        if (console_post_task_inspect_grace_until_tick_ != 0 &&
+            !console_snapshot_stale_) {
+            console_post_task_inspect_grace_until_tick_ = 0;
+        }
     } else {
         startConsoleInspectRequest();
     }
@@ -420,6 +521,9 @@ void AppWindow::pollConsoleRuntime() {
         setStatusText(0, L"Console runtime disconnected");
         console_runtime_connected_ = false;
         console_snapshot_stale_ = true;
+        if (!trimCopy(pending_console_runtime_task_).empty()) {
+            reconnectConsoleRuntime("pending_task_after_console_exit");
+        }
     } else if (!console_inspect_inflight_) {
         // Keep the next fetch in flight without blocking the UI thread.
         startConsoleInspectRequest();

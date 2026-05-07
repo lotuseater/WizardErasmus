@@ -300,6 +300,90 @@ class PredictorTests(unittest.TestCase):
             self.assertTrue(any(p.endswith("README.md") for p in paths))
             self.assertTrue(any(p.endswith("SECURITY.md") for p in paths))
 
+    def test_cache_current_structure_pins_require_cache_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in (
+                "src/mcp/tool_cache.py",
+                "src/mcp/hooks/codex_cache_bridge.py",
+                "src/mcp/hooks/pretool_cache_hook.py",
+                "src/team_app/screenshot_capture.py",
+            ):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("x", encoding="utf-8")
+
+            bundle = move_predictor.predict(
+                str(root),
+                "fix hit testing in team app screenshot capture",
+                index_path=root / "missing_first_moves_index.json",
+            )
+            paths = [
+                m.payload.get("file_path", "")
+                for m in bundle.moves
+                if m.kind == "read"
+            ]
+            normalized_paths = [path.replace("\\", "/") for path in paths]
+
+            self.assertFalse(any(path.endswith("src/mcp/tool_cache.py") for path in normalized_paths), paths)
+            self.assertFalse(any(path.endswith("codex_cache_bridge.py") for path in normalized_paths), paths)
+            self.assertFalse(any(path.endswith("pretool_cache_hook.py") for path in normalized_paths), paths)
+
+    def test_cache_current_structure_pins_still_route_cache_prompts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in (
+                "src/mcp/tool_cache.py",
+                "src/mcp/hooks/codex_cache_bridge.py",
+                "src/mcp/hooks/pretool_cache_hook.py",
+            ):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("x", encoding="utf-8")
+
+            bundle = move_predictor.predict(
+                str(root),
+                "fix cache hit stats in the Codex cache bridge",
+                index_path=root / "missing_first_moves_index.json",
+            )
+            paths = [
+                m.payload.get("file_path", "")
+                for m in bundle.moves
+                if m.kind == "read"
+            ]
+            normalized_paths = [path.replace("\\", "/") for path in paths]
+
+            self.assertTrue(any(path.endswith("src/mcp/tool_cache.py") for path in normalized_paths), paths)
+            self.assertTrue(any(path.endswith("codex_cache_bridge.py") for path in normalized_paths), paths)
+
+    def test_generic_token_prompts_do_not_pin_cache_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in (
+                "src/mcp/tool_cache.py",
+                "src/mcp/hooks/codex_cache_bridge.py",
+                "src/auth/token_refresh.py",
+                "src/auth/auth_token_store.py",
+            ):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("x", encoding="utf-8")
+
+            bundle = move_predictor.predict(
+                str(root),
+                "fix auth token refresh failures",
+                index_path=root / "missing_first_moves_index.json",
+            )
+            paths = [
+                m.payload.get("file_path", "")
+                for m in bundle.moves
+                if m.kind == "read"
+            ]
+            normalized_paths = [path.replace("\\", "/") for path in paths]
+
+            self.assertFalse(any(path.endswith("src/mcp/tool_cache.py") for path in normalized_paths), paths)
+            self.assertFalse(any(path.endswith("codex_cache_bridge.py") for path in normalized_paths), paths)
+
     def test_predict_local_overrides(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -5115,6 +5199,93 @@ class PredictorTests(unittest.TestCase):
             ]
             self.assertNotIn("c_core/src/c_core_tool_calltree_facades.cpp", rel_paths)
             self.assertNotIn("changed sources: 1 candidate(s)", bundle.notes)
+
+    def test_predict_changed_sources_ignore_generic_current_compare_stale_terms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                try:
+                    proc = subprocess.run(
+                        ["git", *args],
+                        cwd=root,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                except FileNotFoundError:
+                    self.skipTest("git is not available")
+                if proc.returncode != 0:
+                    self.fail(f"git {' '.join(args)} failed: {proc.stderr}")
+                return proc
+
+            git("init")
+            team_app = root / "src" / "team_app"
+            team_app.mkdir(parents=True)
+            for name in ("CLAUDE.md", "AGENTS.md", "README.md", "CMakeLists.txt"):
+                (root / name).write_text("x", encoding="utf-8")
+            dirty = team_app / "app_window_console_sync.cpp"
+            dirty.write_text("old", encoding="utf-8")
+            git("add", ".")
+            git(
+                "-c", "user.email=first-moves@example.invalid",
+                "-c", "user.name=First Moves Test",
+                "commit", "-m", "init",
+            )
+            dirty.write_text("new", encoding="utf-8")
+
+            bundle = move_predictor.predict(
+                tmp,
+                "compare current cache strategy against stale conversation findings",
+                index_path=root / "missing-index.json",
+            )
+
+            rel_paths = [
+                Path(m.payload.get("file_path", "")).resolve().relative_to(root.resolve()).as_posix()
+                for m in bundle.moves
+                if m.kind == "read"
+            ]
+            self.assertNotIn("src/team_app/app_window_console_sync.cpp", rel_paths)
+            self.assertFalse(any("changed sources:" in note for note in bundle.notes))
+
+    def test_predict_cache_token_prompt_pins_cache_core_before_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mcp = root / "src" / "mcp"
+            hooks = mcp / "hooks"
+            scripts = root / "scripts"
+            hooks.mkdir(parents=True)
+            scripts.mkdir()
+            for name in ("CLAUDE.md", "AGENTS.md", "README.md", "CMakeLists.txt"):
+                (root / name).write_text("x", encoding="utf-8")
+            for rel in (
+                mcp / "tool_cache.py",
+                mcp / "codex_workflow_audit.py",
+                hooks / "codex_cache_bridge.py",
+                hooks / "pretool_cache_hook.py",
+                mcp / "test_codex_cache_bridge.py",
+                scripts / "benchmark_codex_token_usage.py",
+                scripts / "run_with_digest.py",
+            ):
+                rel.write_text("x", encoding="utf-8")
+
+            bundle = move_predictor.predict(
+                tmp,
+                "improve cache hit rate and token savings for the Codex cache system",
+                index_path=root / "missing-index.json",
+            )
+
+            rel_paths = [
+                Path(m.payload.get("file_path", "")).resolve().relative_to(root.resolve()).as_posix()
+                for m in bundle.moves
+                if m.kind == "read"
+            ]
+            self.assertIn("src/mcp/tool_cache.py", rel_paths)
+            self.assertIn("src/mcp/hooks/codex_cache_bridge.py", rel_paths)
+            self.assertIn("src/mcp/codex_workflow_audit.py", rel_paths)
+            self.assertIn("scripts/run_with_digest.py", rel_paths)
+            self.assertNotIn("src/mcp/test_codex_cache_bridge.py", rel_paths)
 
     def test_predict_first_moves_cache_prompt_ignores_unrelated_dirty_cache_files(self):
         with tempfile.TemporaryDirectory() as tmp:

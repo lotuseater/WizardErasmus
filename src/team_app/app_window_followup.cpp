@@ -1,5 +1,6 @@
 #include "app_window.h"
 #include "app_window_followup_internal.h"
+#include "app_window_instance_automation_internal.h"
 #include "platform_utils.h"
 #include "task_project_path.h"
 #include "team_prompt_builder.h"
@@ -14,6 +15,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -323,7 +325,22 @@ ValidationVerdict parseValidationVerdict(std::string text) {
         }
 
         if (!key.empty() && key != "verdict") {
-            continue;
+            const std::string lower = toLowerCopy(trimmed);
+            size_t verdict_pos = lower.find("verdict:");
+            size_t marker_len = std::string("verdict:").size();
+            if (verdict_pos == std::string::npos) {
+                verdict_pos = lower.find("verdict|");
+                marker_len = std::string("verdict|").size();
+            }
+            if (verdict_pos == std::string::npos) {
+                continue;
+            }
+            key = "verdict";
+            detail = toLowerCopy(trimCopy(trimmed.substr(verdict_pos + marker_len)));
+        }
+        while (!detail.empty() &&
+               (detail.back() == '.' || detail.back() == ';' || detail.back() == ',')) {
+            detail.pop_back();
         }
 
         if (detail == "pass with notes") {
@@ -409,37 +426,8 @@ void AppWindow::sendChatToErasmus() {
             !wf_->tree_agents.empty() ||
             wf_->phase != Phase::Idle;
         if (!has_active_or_restored_session) {
-            const std::string text_utf8 = AppWindow::toUtf8(text);
-            if (!sendCommandToConsoleRuntime(
-                    nlohmann::json{{"cmd", "create_team"},
-                                   {"task", text_utf8}},
-                    10000,
-                    response,
-                    error) ||
-                response.value("status", std::string{}) != "ok") {
-                const std::string detail = error.empty()
-                    ? response.value(
-                          "msg",
-                          response.value("error", nlohmann::json::object())
-                              .value("message", std::string("create_team failed")))
-                    : error;
-                if (detail == "console runtime is not connected") {
-                    pending_console_runtime_task_ = text_utf8;
-                    startup_requests_completed_ = false;
-                    setStatusText(0, L"Waiting for console runtime...");
-                    appendRunLogEvent("console_task_buffered",
-                                      "chat_send_disconnected | prompt=" +
-                                          tailExcerpt(text_utf8, 220));
-                    reconnectConsoleRuntime("chat_send_create_team_disconnected");
-                    return;
-                }
-                addChatLine(L"System",
-                            L"Failed to start the task in the console runtime.\n" +
-                                AppWindow::toWide(detail),
-                            kErrorColor);
-            } else {
-                console_force_ui_apply_ = true;
-            }
+            queueTeamCreation(AppWindow::toUtf8(text));
+            console_force_ui_apply_ = true;
             return;
         }
 
@@ -447,28 +435,30 @@ void AppWindow::sendChatToErasmus() {
         if (target_agent.empty()) {
             target_agent = trimCopy(selected_agent_id_);
         }
-        if (!sendCommandToConsoleRuntime(
+        team_app::instance_automation::ActiveTeamAppInstance instance;
+        instance.pid = console_runtime_pid_;
+        instance.instance_id = console_runtime_instance_id_;
+        instance.session_id = console_runtime_session_id_;
+        instance.cmd_path = console_runtime_cmd_path_;
+        instance.resp_path = console_runtime_resp_path_;
+        instance.events_path = console_runtime_events_path_;
+        const std::string prompt_utf8 = AppWindow::toUtf8(text);
+        std::thread([instance = std::move(instance),
+                     prompt_utf8,
+                     target_agent]() mutable {
+            nlohmann::json ignored_response;
+            std::string ignored_error;
+            (void)team_app::instance_automation::sendAutomationCommandToInstance(
+                instance,
                 nlohmann::json{{"cmd", "submit_follow_up"},
-                               {"prompt", AppWindow::toUtf8(text)},
+                               {"prompt", prompt_utf8},
                                {"target", "self"},
                                {"target_agent_id", target_agent}},
                 10000,
-                response,
-                error) ||
-            response.value("status", std::string{}) != "ok") {
-            const std::string detail = error.empty()
-                ? response.value(
-                      "msg",
-                      response.value("error", nlohmann::json::object())
-                          .value("message", std::string("submit_follow_up failed")))
-                : error;
-            addChatLine(L"System",
-                        L"Failed to send the follow-up to the console runtime.\n" +
-                            AppWindow::toWide(detail),
-                        kErrorColor);
-        } else {
-            console_force_ui_apply_ = true;
-        }
+                ignored_response,
+                ignored_error);
+        }).detach();
+        console_force_ui_apply_ = true;
         return;
     }
 

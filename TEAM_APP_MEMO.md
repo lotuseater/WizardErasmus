@@ -38,158 +38,43 @@ Also agents have access to DAB, visual automation utility and gui app harness an
 
 Problems often happen on session  restore, but in usual flow too.
 It is preferred 1. to avoid such situations at all by correct app logic, 2. still in case they happen the app should resolve them automatically. 3. In case system can't resolve it, supervisors should note and resolve.
- A note in run log with problem description should be saved.
 
-==Implementation note 2026-04-30==
-Managed terminal launch through the custom PowerShell cmdlet is the expected
-default for team app workers. `WIZARD_USE_MANAGED_TERMINAL_CMDLET=1` or an
-unset value uses the cmdlet path; `0` is only a kill switch for debugging the
-legacy spawn path.
+Recent real-launch verification lanes:
+1. Simple "Hi" smoke through the real Codex launcher. Verified passing on 2026-05-06, including a rerun after hardening the trust-approval startup wait in the real-launch harness:
+   `src/team_app/test_team_app_real_launchers_impl.py::TestRealLaunchers::test_real_codex_hi`
+2. Simple byte-exact file creation through the real launcher. Verified passing on 2026-05-06, including the paired rerun with the "Hi" canary after the trust-approval startup wait hardening:
+   `src/team_app/test_team_app_real_launchers_impl.py::TestRealLaunchers::test_real_codex_simple_file_task`
+3. Five-worker timer/file task, with each worker writing unique timed lines to its own file, plus GUI checkpoint screenshots and restore/follow-up validation. Verified passing on 2026-05-06, including a rerun after the hidden-console executable fallback fix:
+   `src/team_app/test_team_app_real_launchers_impl.py::TestRealLaunchers::test_real_codex_visual_full_team_workflow_and_restore`
+4. Five-worker story/dialog line writing through the real launcher. Verified passing on 2026-05-06 with a random topic per run and no predefined dialog phrases: each worker writes three original role-prefixed lines into fixed turn positions, producing a fresh 15-line dialog. Use this less often because it spends more tokens than the timer/file workflow. Completed story files are preserved under `.codex-test-temp/team_app_story_dialogs` with unique timestamp/prefix/topic names; the latest verified sample was `20260506_193026__auto_real_codex_story_dialog_26056_cd9a870b_clockwork_market_doorway_story_dialog.txt`.
+   `src/team_app/test_team_app_real_launchers_impl.py::TestRealLaunchers::test_real_codex_full_story_dialog_by_all_workers`
 
-Recent verification used two real Codex tasks:
-1. Simple byte-exact file creation through the real launcher.
-2. Five-worker story/dialog line writing through the real launcher.
+Focused wrapper responsiveness lanes verified passing on 2026-05-06:
+0. Console-wrapper timed-out `create_team` dispatch is treated as an unknown/deferred outcome instead of reconnecting and re-dispatching the same prompt:
+   `src/team_app/test_team_app_console.py::TestGuiConsoleWrapper::test_gui_create_team_timeout_is_deferred_not_retried`
+0a. Console-wrapper proxy commands keep using high monotonic sequence numbers after the hidden console response log compacts old high responses. This protects live Summary/snapshot/follow-up proxy calls from being rejected as `stale_seq_without_response`:
+   `src/team_app/test_team_app_console.py::TestGuiConsoleWrapper::test_gui_proxy_sequence_survives_hidden_console_response_compaction`
+1. Visible wrapper Terminal tab during an active fake full-team run. Covers Go click dispatch to the hidden runtime, terminal tab opening, repeated wrapper snapshots, nonblank terminal text, and select-agent commands staying responsive:
+   `src/team_app/test_team_app_automation.py::TestVisibleWrapperDragResponsiveness::test_terminal_tab_during_active_team_run_keeps_wrapper_snapshots_responsive`
+2. Visible wrapper Summary tab during an active fake full-team run. Covers opening Summary while the hidden runtime is busy, `get_control_text("summary")` returning from cached/local UI state, and wrapper snapshots staying responsive:
+   `src/team_app/test_team_app_automation.py::TestVisibleWrapperDragResponsiveness::test_summary_tab_during_active_team_run_stays_responsive`
+3. Visible wrapper title-bar drag during an active fake full-team run. Covers the same UI Go-click dispatch path, trust approval path, and follow-up snapshots/window responsiveness while the wrapper is visible:
+   `src/team_app/test_team_app_automation.py::TestVisibleWrapperDragResponsiveness::test_title_bar_drag_during_active_task_keeps_window_responsive`
+4. Visible wrapper latest-session restore responsiveness and failure propagation. Covers successful restore via the hidden runtime without UI stall rows, and verifies wrapper automation reports hidden-runtime restore errors instead of returning early success:
+   `src/team_app/test_team_app_automation.py::TestVisibleWrapperDragResponsiveness::test_restore_latest_session_uses_index_quickly`
+   `src/team_app/test_team_app_automation.py::TestVisibleWrapperDragResponsiveness::test_restore_latest_session_reports_hidden_runtime_failure_in_wrapper_mode`
+5. Managed-terminal DAB follow-up delivery. Covers the fallback console path accepting a successfully submitted prompt even when the submitted line remains visible in scrollback above `Working...`, preventing duplicate fallback injection and false no-reaction reports:
+   `ai_wrappers/test_dab_bridge.py::test_build_dab_injector_accepts_submitted_console_input_left_in_scrollback`
+6. Recent restore list stale-process state. Covers `recent_sessions.json` rows that still say `shutdown_state:"running"` after their `session_pid` has exited, so restore UI entries are reclassified as `abrupt` instead of looking live:
+   `tests/unit/session_restore_service_test.cpp::SessionRestoreServiceTest.RefreshRecentRestoreEntriesReclassifiesStaleRunningIndexEntryAsAbrupt`
+7. Real launcher hidden-console availability. If `wizard_team_app_console.exe` is missing, the GUI wrapper must fail clearly rather than falling back to `wizard_team_app.exe` and recursively spawning wrapper windows. The real `"Hi"` and simple file canaries were rerun after rebuilding both app binaries:
+   `src/team_app/test_team_app_real_launchers_impl.py::TestRealLaunchers::test_real_codex_hi`
+   `src/team_app/test_team_app_real_launchers_impl.py::TestRealLaunchers::test_real_codex_simple_file_task`
+8. Real launcher trust approval wait. The real-launch harness keeps the outer startup wait alive when a short trust-approval poll races hidden-runtime inspect/profile sync, so a healthy launch is not failed after a 3s checkpoint:
+   `src/team_app/test_team_app_real_launchers_impl.py::TestRealLaunchers::test_real_codex_hi`
+9. Console-wrapper profile sync while a task is pending. Covers the reconnect/buffered-task path where the wrapper must keep inspect alive so it can observe hidden-runtime profile state, then dispatch the pending task exactly once:
+   `src/team_app/test_team_app_console.py::TestGuiConsoleWrapper::test_gui_pending_task_dispatches_after_profile_sync_inspect`
+10. Real-launch wrapper progress waits. The real-launch harness waits for user-visible progress through the GUI wrapper and treats direct hidden-runtime snapshots as best-effort only, avoiding command-file contention with the wrapper's own inspect/profile-sync loop. The real Codex `"Hi"` canary was rerun after this harness change:
+   `src/team_app/test_team_app_real_launchers_impl.py::TestRealLaunchers::test_real_codex_hi`
 
-Both pass with auto-selected custom Release PowerShell. Managed Windows
-Terminal tabs now receive stable hash-derived automatic colors with a large
-color space, and spawned shells get an isolated `PSModuleAnalysisCachePath`
-unless the caller provides one.
-
-The real tests also hardened the harness for short-lived phase and terminal
-checkpoint capture timeouts: task output and run-log phase proof are accepted
-when a GUI screenshot attempt misses an already-completed transient state.
-
-==Verification note 2026-04-30==
-After the managed-terminal and test-slicing changes, focused verification
-passed again:
-
-1. `ai_wrappers/test_idle_watch_loop.py` - 235 passed.
-2. C++ managed-terminal/profile contract lane - 18 passed, 1 expected platform skip.
-3. PowerShell `Start-WizardManagedTerminal` and `status.extended` Pester lane - 16 passed.
-4. Real Codex simple file canary - passed.
-5. Real Codex five-worker story/dialog canary - passed.
-
-The idle loop now treats an empty visible Codex prompt as a stronger signal
-than recent PowerShell control-pipe activity, so controller-side status reads
-do not suppress a needed `go on` nudge.
-
-Additional focused verification after the automatic-color change passed:
-PowerShell `Start-WizardManagedTerminal` + `status.extended` Pester lane - 17
-passed; Python `ai_wrappers/test_idle_watch_loop.py` - 235 passed; real Codex
-simple file canary - passed again after publishing the updated Wizard module
-to Debug and Release `PSHOME` module directories. A Release-module self-check
-returned a non-palette automatic tab color (`#1F1FDB`), confirming normal
-launches now use the hash-derived color path.
-
-The automation harness also gained per-request command temp files and accepts
-the normal `status: ok` trust-approval response when no trust prompt remains.
-Focused follow-up verification passed: `TestAutomationClientResponseCache` - 2
-passed; isolated `TestSimpleModePipeline.test_simple_mode_uses_two_leaders` -
-passed; C++ managed-terminal/profile contract lane - 18 passed, 1 expected
-platform skip.
-
-The split-test compatibility aggregator also passed for
-`test_team_app.TestAutomationClientResponseCache` plus
-`test_team_app.TestSimpleModePipeline.test_simple_mode_uses_two_leaders` after
-capturing the simple-mode two-leader snapshot while the pipeline is still
-active, instead of asking the completed headless runtime for one more snapshot.
-All split test modules import through the compatibility aggregator, compile,
-and have no trailing whitespace.
-An AST preservation check against `HEAD:src/team_app/test_team_app.py` found
-the same 59 test classes after splitting. Test methods increased from 145 to
-150; the only removed old method name is the intentional simple-mode behavior
-rename from `test_simple_mode_uses_two_leaders_plus_erana` to
-`test_simple_mode_uses_two_leaders`.
-A compatibility export check confirmed all 59 split `Test*` classes are
-reachable through `test_team_app.py` with no missing or shadowed class exports.
-Cheap real-launcher helper tests also passed for compact visual prompt shape,
-explicit five-worker dialog prompt shape, explicit `WIZARD_PWSH_EXE` honoring,
-and stale Release publish skipping.
-The same four helper tests also pass through the compatibility aggregator
-paths under `test_team_app.TestRealLaunchers`.
-Discovery-only unittest loading found 150 tests through `test_team_app.py`,
-matching the split-module total: automation 30, restore 21, workflows 68,
-console 18, real launchers 13.
-The published Debug and Release `$PSHOME` copies of
-`Start-WizardManagedTerminal.ps1` match the PowerShell source file by SHA-256,
-contain the HSL color implementation, and no longer contain the old fixed
-palette. Those published copies are ignored build artifacts under
-`src/powershell-win-core/bin/`; the tracked commit surface remains the module
-source and tests.
-Post-run cleanup audit found no live `wizard_team_app.exe` processes, no
-remaining `wizard_team_app_tests` temp root, and no Python processes matching
-the Team App fake/test runtime patterns.
-The user-facing Codex launcher also starts cleanly again:
-`codex --version` returns `codex-cli 0.125.0`, so the earlier
-`invalid transport` startup failure is not reproducing.
-Operational environment check: `WIZARD_USE_MANAGED_TERMINAL_CMDLET` is `1` at
-user and current process scope, no user/process `WIZARD_PWSH_EXE` override is
-set, and Release Wizard PowerShell loads both `Start-WizardManagedTerminal`
-and `Invoke-Bounded`.
-PowerShell `StatusExtended.Tests.ps1` uses an ASCII `gamma2` test label, and
-the focused `StartWizardManagedTerminal` + `StatusExtended` Pester pair still
-passes: 17 passed.
-The new split Team App test files are ASCII-only, have no trailing whitespace,
-compile cleanly, and the fast split/helper lane passes: 14 passed.
-Restore launcher-switch recovery was hardened so the trust prompt helper does
-not wait a full pipeline timeout when the restored session has no pending trust
-prompt. Focused restore verification passes:
-`test_restored_paused_claude_work_relaunches_on_codex_after_launcher_switch`
-and `test_restored_launcher_switch_fixture_exports_visible_status_parity` - 2
-passed.
-The same two restore tests also pass through the compatibility aggregator
-under `test_team_app.TestRestoreLauncherSwitchRecovery`.
-Pytest collection was hardened after the split: explicit
-`src/team_app/test_team_app.py` collection still exposes 150 compatibility
-tests, while directory-wide `src/team_app` collection ignores the aggregator to
-avoid duplicate split tests and now collects cleanly. Mac-only Team App tests
-skip at import when no mac app bundle is present instead of failing collection
-on Windows.
-The compatibility aggregator imports `unittest` explicitly, so direct script
-usage no longer depends on names leaked through split-module star imports.
-Unittest discovery was also hardened: direct `test_team_app` module loading
-still exposes 150 compatibility tests, while broad `test_team_app*.py`
-discovery skips the aggregator shim and avoids double-counting the split files.
-`docs/_generated_test_team_app_slicing.md` now records the actual split map,
-entry points, expected discovery counts, and narrow verification commands.
-Legacy script-style invocation remains valid after the discovery guard:
-`python src\team_app\test_team_app.py
-TestAutomationClientResponseCache.test_find_response_recovers_after_in_place_log_compaction`
-ran one compatibility test successfully.
-After the `load_tests` guard, the fast split/helper lane still passes: 14
-passed, and directory-wide `python -m pytest --collect-only -q src/team_app`
-still reports 156 collected tests.
-Compatibility import surface was checked against the old monolithic
-`test_team_app.py`: all 90 public top-level helper/class definitions remain
-available through the aggregator.
-Legacy public top-level assignment names were checked too: 6 old public
-assignment names, 0 missing from the aggregator.
-Known external import consumers of `test_team_app` also import cleanly after
-the split, including the Gemini integration scripts and
-`src/team_app/test_team_app_erana.py`; Erana collection still finds 6 tests.
-The pytest hook also handles mixed explicit commands that name both
-`test_team_app.py` and split files: the aggregator items are deselected, leaving
-150 split-file node IDs instead of running duplicates.
-Runtime pytest de-duplication was checked with
-`pytest -q src/team_app/test_team_app.py src/team_app/test_team_app_automation.py
--k TestAutomationClientResponseCache`: 2 passed, not 4 duplicate executions.
-`test_team_app_workflows.py` was further split into workflow subtopics while
-remaining a compatibility aggregator. Direct workflow aggregator collection
-still exposes 68 tests; directory-wide Team App pytest collection still reports
-156 tests. Mixed workflow aggregator plus `test_team_app_workflows_models.py`
-emits 17 model node IDs and deselects 68 workflow aggregator items.
-The workflow aggregator also has a `load_tests` guard: direct root/workflow
-unittest loads report 150 and 68 tests, while broad `test_team_app*.py`
-discovery is back to 157 without workflow duplicates.
-`test_team_app_restore.py` was further split into restore subtopics while
-remaining a compatibility aggregator. Direct restore loading reports 21 tests,
-root loading remains 150, broad `test_team_app*.py` discovery remains 157, and
-directory-wide Team App pytest collection remains 156. The restored Codex
-launcher-switch test now waits for hidden-console controls to be idle before
-setting the fake Codex command; the focused restore launcher-switch lane passes:
-2 passed.
-`test_team_app_real_launchers.py` is now a compatibility aggregator over
-`test_team_app_real_launchers_impl.py`. Direct real-launcher loading still
-reports 13 tests, mixed explicit pytest collection deselects the 13 aggregator
-items, and the four cheap real-launcher helper tests pass through both entry
-points.
+For visual evidence, set `WIZARD_TEAM_APP_KEEP_SCREENSHOTS=1` when running the GUI tests. Live checkpoint screenshots are written under `%LOCALAPPDATA%\WizardTeamAppTestCheckpoints`; failed or explicitly retained test artifacts are copied under `.codex-test-temp/pytest-tempfiles/wizard_team_app_tests/_retained_checkpoints`.

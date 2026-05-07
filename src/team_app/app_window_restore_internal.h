@@ -19,3 +19,11 @@ struct RestoreLoadCompletion {
     unsigned long long load_elapsed_ms = 0;
     std::optional<team_app::SessionRestoreService::RestoreData> restored;
 };
+
+struct ConsoleRestoreCompletion {
+    unsigned long long request_id = 0;
+    std::filesystem::path state_path;
+    unsigned long long elapsed_ms = 0;
+    bool restored = false;
+    std::string error;
+};

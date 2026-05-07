@@ -644,6 +644,8 @@ private:
     int deferred_automation_tab_index_ = 0;
     bool deferred_automation_tab_select_posted_ = false;
     std::string restored_terminal_selection_lock_;
+    std::string automation_terminal_selection_lock_;
+    unsigned long long automation_terminal_selection_lock_until_tick_ = 0;
     TerminalSelectionSource terminal_selection_source_ = TerminalSelectionSource::Auto;
     bool terminal_execution_autofocus_done_ = false;
 
@@ -673,6 +675,10 @@ private:
     std::string startup_follow_up_prompt_;
     std::string startup_follow_up_agent_id_;
     std::string pending_console_runtime_task_;
+    unsigned long long console_next_task_dispatch_allowed_tick_ = 0;
+    bool console_task_dispatch_inflight_ = false;
+    std::future<nlohmann::json> console_task_dispatch_future_;
+    std::string console_task_dispatch_task_;
 
     AgentManager agents_;
     std::unique_ptr<team_app::runtime::Host> runtime_host_;
@@ -698,6 +704,7 @@ private:
     bool in_move_size_loop_ = false;
     bool deferred_output_poll_ = false;
     bool deferred_automation_poll_ = false;
+    bool suppress_next_automation_poll_stall_ = false;
     bool deferred_tree_refresh_ = false;
     bool deferred_oversight_poll_ = false;
     bool deferred_network_poll_ = false;
@@ -724,9 +731,11 @@ private:
     bool console_runtime_launch_inflight_ = false;
     bool console_inspect_inflight_ = false;
     bool console_selection_sync_inflight_ = false;
+    bool console_profile_sync_inflight_ = false;
     bool console_profile_sync_pending_ = false;
     bool console_profile_sync_needed_on_connect_ = false;
     unsigned long long console_last_profile_sync_retry_tick_ = 0;
+    unsigned long long console_post_restore_inspect_grace_until_tick_ = 0;
     bool console_ui_apply_deferred_for_move_size_ = false;
     bool deferred_startup_complete_ = false;
     std::optional<bool> automation_trust_decision_;
@@ -769,6 +778,7 @@ private:
     std::future<nlohmann::json> console_runtime_launch_future_;
     std::future<nlohmann::json> console_selection_sync_future_;
     std::future<nlohmann::json> console_inspect_future_;
+    std::future<nlohmann::json> console_profile_sync_future_;
     std::string console_profile_sync_payload_;
     std::string console_selection_sync_agent_id_;
     std::string console_last_selected_agent_id_;
@@ -817,6 +827,9 @@ private:
     std::string console_last_inspect_status_;
     unsigned long long console_last_inspect_result_tick_ = 0;
     unsigned long long console_last_inspect_start_tick_ = 0;
+    unsigned long long console_next_inspect_allowed_tick_ = 0;
+    unsigned long long console_post_task_inspect_grace_until_tick_ = 0;
+    unsigned long long console_last_summary_sync_request_tick_ = 0;
     unsigned long long console_last_terminal_sync_request_tick_ = 0;
     std::string console_last_terminal_sync_agent_id_;
     std::string console_last_applied_profile_payload_;

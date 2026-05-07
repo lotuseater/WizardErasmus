@@ -2374,7 +2374,7 @@ bool ConsoleShell::invokeAutomationAction(const std::string& action,
         return true;
     }
     if (key == "resume_pending_agents" || key == "resume_paused_agents") {
-        requestResumePendingAgentPrompts("System", true);
+        requestResumePendingAgentPrompts("System", false);
         return true;
     }
     if (key == "interrupt_selected_agent" || key == "interrupt_current_agent" || key == "interrupt_agent") {

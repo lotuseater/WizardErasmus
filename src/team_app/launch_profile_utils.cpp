@@ -101,7 +101,8 @@ bool wizardPwshHasManagedTerminalFeaturesPortable(const std::filesystem::path& p
             text.find("PSModuleAnalysisCachePath") != std::string::npos &&
             text.find("--tabColor") != std::string::npos &&
             text.find("CommandScript") != std::string::npos &&
-            text.find("teamapp") != std::string::npos;
+            text.find("teamapp") != std::string::npos &&
+            text.find("ShellPid") != std::string::npos;
     } catch (...) {
         return false;
     }

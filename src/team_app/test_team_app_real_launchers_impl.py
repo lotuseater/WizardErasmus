@@ -1,5 +1,7 @@
 from test_team_app_support import *
 
+import re
+
 
 class TestRealClaudeCode(TimeoutTestCase):
     """Integration test that launches a real Claude Code session via the team app."""
@@ -120,6 +122,148 @@ class TestRealLaunchers(TimeoutTestCase):
     def _hash_file(path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
+    def _approve_trust_on_clients(self,
+                                  *clients: AutomationClient | None,
+                                  timeout: float = 30.0) -> None:
+        def clear_snapshot_cache(client: AutomationClient) -> None:
+            if hasattr(client, "_snapshot_rev"):
+                client._snapshot_rev = ""  # type: ignore[attr-defined]
+            if hasattr(client, "_cached_snapshot"):
+                client._cached_snapshot = {}  # type: ignore[attr-defined]
+
+        def has_visible_window(snapshot: dict) -> bool:
+            candidates = [
+                snapshot.get("hwnd"),
+                (snapshot.get("window_process") or {}).get("hwnd")
+                if isinstance(snapshot.get("window_process"), dict) else None,
+                (snapshot.get("instance") or {}).get("hwnd")
+                if isinstance(snapshot.get("instance"), dict) else None,
+            ]
+            for value in candidates:
+                try:
+                    if int(value) > 0:
+                        return True
+                except (TypeError, ValueError):
+                    continue
+            return False
+
+        def looks_like_wrapper(snapshot: dict) -> bool:
+            automation_prefix = str(snapshot.get("automation_prefix") or "")
+            health = snapshot.get("console_health")
+            return has_visible_window(snapshot) or (
+                isinstance(health, dict) and bool(health.get("console_runtime_available"))
+            ) or "_console" not in automation_prefix
+
+        def task_progressed_after_approval(snapshot: dict) -> bool:
+            phase = str(snapshot.get("phase") or "")
+            try:
+                agent_count = int(snapshot.get("agents", 0) or 0)
+            except (TypeError, ValueError):
+                agent_count = 0
+            try:
+                pending_resumes = int(snapshot.get("pending_resumes", 0) or 0)
+            except (TypeError, ValueError):
+                pending_resumes = 0
+            return phase != "idle" or agent_count > 0 or pending_resumes > 0
+
+        deadline = time.time() + timeout
+        unique_clients: list[AutomationClient] = []
+        for client in clients:
+            if client is not None and client not in unique_clients:
+                unique_clients.append(client)
+        last_snapshots: list[dict] = []
+        approval_attempted = False
+        while time.time() < deadline:
+            last_snapshots = []
+            prompt_snapshots: list[tuple[AutomationClient, dict]] = []
+            for client in unique_clients:
+                try:
+                    snapshot = client.send("snapshot", timeout=5.0)
+                except TimeoutError:
+                    continue
+                last_snapshots.append(snapshot)
+                if snapshot.get("trust_status") == "denied":
+                    raise AssertionError(f"unexpected denied trust prompt: {snapshot}")
+                if snapshot.get("trust_status") == "prompt_required":
+                    if approval_attempted and task_progressed_after_approval(snapshot):
+                        return
+                    prompt_snapshots.append((client, snapshot))
+                    continue
+            if not prompt_snapshots:
+                return
+            actionable = [
+                item for item in prompt_snapshots
+                if item[1].get("pending_trust_project")
+            ]
+            if actionable:
+                approver, _ = next(
+                    (item for item in actionable if looks_like_wrapper(item[1])),
+                    actionable[0],
+                )
+                try:
+                    response = approver.send(
+                        "answer_trust_prompt",
+                        timeout=min(max(5.0, deadline - time.time()), 20.0),
+                        approved=True,
+                    )
+                except TimeoutError:
+                    time.sleep(POLL_INTERVAL)
+                    continue
+                approval_attempted = True
+                response_status = response.get("trust_status")
+                pending_project = response.get("pending_trust_project")
+                self.assertTrue(
+                    response_status in {"trusted", "not_checked", None},
+                    f"unexpected trust prompt result: {response}",
+                )
+                self.assertFalse(
+                    response_status in {"not_checked", None} and pending_project,
+                    f"trust prompt stayed pending after approval: {response}",
+                )
+                for client in unique_clients:
+                    clear_snapshot_cache(client)
+                if response_status == "trusted":
+                    continue
+                if not pending_project:
+                    return
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"trust approval did not settle before checkpoint: {last_snapshots}")
+
+    def _wait_for_started_after_go(self,
+                                   progress_client: AutomationClient,
+                                   wrapper_client: AutomationClient | None = None,
+                                   *,
+                                   timeout: float = 60.0) -> dict:
+        deadline = time.time() + timeout
+        clients: list[AutomationClient] = []
+        for client in (progress_client, wrapper_client):
+            if client is not None and client not in clients:
+                clients.append(client)
+        last_snapshots: list[dict] = []
+        while time.time() < deadline:
+            try:
+                self._approve_trust_on_clients(*clients, timeout=3.0)
+            except TimeoutError:
+                # Trust approval can share the hidden-runtime automation channel
+                # with startup inspect/profile sync. Keep the outer startup wait
+                # alive so a short approval poll does not fail an otherwise
+                # healthy launch.
+                pass
+            last_snapshots = []
+            for client in clients:
+                try:
+                    snapshot = client.send("snapshot", timeout=5.0)
+                except TimeoutError:
+                    continue
+                last_snapshots.append(snapshot)
+                if snapshot.get("trust_status") == "prompt_required":
+                    break
+                if snapshot.get("phase") != "idle" or int(snapshot.get("agents", 0) or 0) > 0:
+                    self._approve_trust_on_clients(*clients, timeout=10.0)
+                    return snapshot
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"Go click did not start runtime without pending trust: {last_snapshots}")
+
     def _analyze_checkpoints(self,
                              recorder: GuiCheckpointRecorder,
                              *,
@@ -135,34 +279,37 @@ class TestRealLaunchers(TimeoutTestCase):
         for payload in payloads:
             payloads_by_label.setdefault(str(payload.get("label", "")), []).append(payload)
 
+        def text_is_error(value: object) -> bool:
+            return isinstance(value, str) and value.strip().lower().startswith("<error:")
+
+        def image_ok(payload: dict) -> bool:
+            try:
+                image_path = Path(str(payload["image_path"]))
+                return image_path.exists() and image_path.stat().st_size > 4096
+            except (KeyError, OSError):
+                return False
+
         def checkpoint_ok(payload: dict) -> bool:
             controls = payload.get("controls", {}) or {}
             has_visual_control_evidence = any(
-                isinstance(entry, dict) and str(entry.get("text", "")).strip()
+                isinstance(entry, dict)
+                and str(entry.get("text", "")).strip()
+                and not text_is_error(entry.get("text", ""))
                 for entry in controls.values()
             )
             return (
                 payload.get("capture_response", {}).get("status") == "ok"
+                and image_ok(payload)
                 and (
                     (payload.get("snapshot", {}) or {}).get("status") == "ok"
                     or has_visual_control_evidence
                 )
             )
 
-        def transient_capture_timeout(payload: dict) -> bool:
-            label = str(payload.get("label", ""))
-            if not (label.startswith("phase-") or label.endswith("-terminal")):
-                return False
-            error_text = " ".join(
-                str(payload.get(key, ""))
-                for key in ("capture_error", "snapshot_error")
-            ).lower()
-            return "no response" in error_text or "timed out" in error_text
-
         for label in required_labels:
             label_payloads = payloads_by_label.get(label, [])
             self.assertTrue(
-                any(checkpoint_ok(payload) or transient_capture_timeout(payload) for payload in label_payloads),
+                any(checkpoint_ok(payload) for payload in label_payloads),
                 f"no successful checkpoint payload for {label}: {label_payloads}",
             )
 
@@ -170,8 +317,6 @@ class TestRealLaunchers(TimeoutTestCase):
             label = str(payload.get("label", ""))
             if not checkpoint_ok(payload):
                 if any(checkpoint_ok(candidate) for candidate in payloads_by_label.get(label, [])):
-                    continue
-                if transient_capture_timeout(payload):
                     continue
             image_path = Path(payload["image_path"])
             self.assertTrue(image_path.exists(), image_path)
@@ -181,7 +326,9 @@ class TestRealLaunchers(TimeoutTestCase):
             if snapshot.get("status") != "ok":
                 controls = payload.get("controls", {}) or {}
                 has_visual_control_evidence = any(
-                    isinstance(entry, dict) and str(entry.get("text", "")).strip()
+                    isinstance(entry, dict)
+                    and str(entry.get("text", "")).strip()
+                    and not text_is_error(entry.get("text", ""))
                     for entry in controls.values()
                 )
                 self.assertTrue(has_visual_control_evidence, snapshot)
@@ -202,6 +349,9 @@ class TestRealLaunchers(TimeoutTestCase):
                     text = controls[control].get("text", "")
                     metrics = controls[control].get("metrics", {})
                     self.assertIsInstance(text, str)
+                    self.assertFalse(text_is_error(text), f"{control} text failed at {payload['label']}: {text}")
+                    text_error = str(controls[control].get("text_error", "") or "").strip()
+                    metrics_error = str(controls[control].get("metrics_error", "") or "").strip()
                     if metrics:
                         continue
                     visible_on_label = (
@@ -215,7 +365,8 @@ class TestRealLaunchers(TimeoutTestCase):
                     )
                     self.assertFalse(
                         visible_on_label,
-                        f"missing metrics for visible {control} at {payload['label']}",
+                        f"missing metrics for visible {control} at {payload['label']}: "
+                        f"text_error={text_error} metrics_error={metrics_error}",
                     )
             if "agent_tab" in controls:
                 metrics = controls["agent_tab"].get("metrics", {})
@@ -398,8 +549,17 @@ class TestRealLaunchers(TimeoutTestCase):
                     return snapshot
             time.sleep(POLL_INTERVAL)
         if last_snapshot:
-            return last_snapshot
-        return client.snapshot(timeout=10.0)
+            raise TimeoutError(
+                f"terminal selection did not reach {agent_id}; "
+                f"last selected={last_snapshot.get('selected_terminal_id')}: {last_snapshot}"
+            )
+        snapshot = client.snapshot(timeout=10.0)
+        if snapshot.get("selected_terminal_id") == agent_id:
+            return snapshot
+        raise TimeoutError(
+            f"terminal selection did not reach {agent_id}; "
+            f"last selected={snapshot.get('selected_terminal_id')}: {snapshot}"
+        )
 
     def _wait_for_phase_progress(self,
                                  client: AutomationClient,
@@ -407,12 +567,13 @@ class TestRealLaunchers(TimeoutTestCase):
                                  *,
                                  timeout: float,
                                  expected_workers: int,
-                                 required_phases: tuple[str, ...] | None = None) -> tuple[dict[str, dict], dict]:
+                                 required_phases: tuple[str, ...] | None = None,
+                                 run_log_path_hint: Path | None = None) -> tuple[dict[str, dict], dict]:
         deadline = time.time() + timeout
         seen: dict[str, dict] = {}
         last_snapshot: dict | None = None
         wanted_phases = required_phases or self.VISUAL_EXPECTED_PHASES
-        run_log_path: Path | None = None
+        run_log_path: Path | None = run_log_path_hint
         next_recovery_check = 0.0
 
         def infer_project_path(snapshot: dict) -> str:
@@ -577,7 +738,11 @@ class TestRealLaunchers(TimeoutTestCase):
 
         while time.time() < deadline:
             try:
-                snapshot = client.snapshot(timeout=15.0)
+                # Real Codex managed-terminal snapshots can legitimately spend
+                # tens of seconds collecting live process metadata while workers
+                # are active; keep this longer than the automation default so the
+                # phase wait observes progress instead of discarding late replies.
+                snapshot = client.snapshot(timeout=45.0)
             except TimeoutError:
                 final_from_log = record_run_log_phases()
                 if final_from_log and all(phase in seen for phase in wanted_phases):
@@ -770,7 +935,7 @@ class TestRealLaunchers(TimeoutTestCase):
         self.assertIn("review-visible", labels)
         self.assertIn("working-visible", labels)
 
-    def test_checkpoint_analysis_allows_transient_phase_and_terminal_capture_timeouts(self):
+    def test_checkpoint_analysis_rejects_required_checkpoint_timeouts(self):
         class FakeRecorder:
             def __init__(self) -> None:
                 self.records = [
@@ -804,11 +969,31 @@ class TestRealLaunchers(TimeoutTestCase):
                     },
                 ]
 
-        self._analyze_checkpoints(
-            FakeRecorder(),  # type: ignore[arg-type]
-            required_labels=["phase-synthesis", "worker-5-terminal"],
-            required_controls=["summary", "terminal_rich"],
-        )
+        with self.assertRaises(AssertionError):
+            self._analyze_checkpoints(
+                FakeRecorder(),  # type: ignore[arg-type]
+                required_labels=["phase-synthesis", "worker-5-terminal"],
+                required_controls=["summary", "terminal_rich"],
+            )
+
+    def test_wait_for_selected_terminal_requires_requested_agent(self):
+        class FakeClient:
+            def lightweight_snapshot(self, timeout: float = SHORT_TIMEOUT) -> dict:
+                return {
+                    "status": "ok",
+                    "terminal_tab_count": 7,
+                    "selected_terminal_id": "fenrus",
+                }
+
+            def snapshot(self, timeout: float = SHORT_TIMEOUT) -> dict:
+                return self.lightweight_snapshot(timeout=timeout)
+
+        with self.assertRaises(TimeoutError):
+            self._wait_for_selected_terminal(
+                FakeClient(),  # type: ignore[arg-type]
+                "worker-5",
+                timeout=0.25,
+            )
 
     def test_wizard_pwsh_exe_for_tests_skips_stale_release_publish(self):
         old_explicit = os.environ.pop("WIZARD_PWSH_EXE", None)
@@ -841,7 +1026,7 @@ class TestRealLaunchers(TimeoutTestCase):
                     )
 
                 (debug / "Modules" / "Microsoft.PowerShell.Wizard" / "Start-WizardManagedTerminal.ps1").write_text(
-                    "WtTabColor`nPSModuleAnalysisCachePath`n--tabColor`n",
+                    "WtTabColor`nPSModuleAnalysisCachePath`n--tabColor`nCommandScript`nteamapp`nShellPid`n",
                     encoding="utf-8",
                 )
 
@@ -849,6 +1034,49 @@ class TestRealLaunchers(TimeoutTestCase):
                     Path(wizard_pwsh_exe_for_tests(powershell_root)),
                     debug / "pwsh.exe",
                 )
+        finally:
+            if old_explicit is not None:
+                os.environ["WIZARD_PWSH_EXE"] = old_explicit
+
+    def test_wizard_pwsh_exe_for_tests_accepts_bin_publish_with_managed_features(self):
+        old_explicit = os.environ.pop("WIZARD_PWSH_EXE", None)
+        try:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                powershell_root = Path(temp_dir) / "PowerShell"
+                bin_publish = powershell_root / "bin"
+                bin_publish.mkdir(parents=True, exist_ok=True)
+                (bin_publish / "pwsh.exe").write_text("", encoding="utf-8")
+                module = bin_publish / "Modules" / "Microsoft.PowerShell.Wizard"
+                module.mkdir(parents=True, exist_ok=True)
+                (module / "Start-WizardManagedTerminal.ps1").write_text(
+                    "WtTabColor`nPSModuleAnalysisCachePath`n--tabColor`nCommandScript`nteamapp`nShellPid`n",
+                    encoding="utf-8",
+                )
+
+                self.assertEqual(
+                    Path(wizard_pwsh_exe_for_tests(powershell_root)),
+                    bin_publish / "pwsh.exe",
+                )
+        finally:
+            if old_explicit is not None:
+                os.environ["WIZARD_PWSH_EXE"] = old_explicit
+
+    def test_wizard_pwsh_exe_for_tests_rejects_stale_bin_publish(self):
+        old_explicit = os.environ.pop("WIZARD_PWSH_EXE", None)
+        try:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                powershell_root = Path(temp_dir) / "PowerShell"
+                bin_publish = powershell_root / "bin"
+                bin_publish.mkdir(parents=True, exist_ok=True)
+                (bin_publish / "pwsh.exe").write_text("", encoding="utf-8")
+                module = bin_publish / "Modules" / "Microsoft.PowerShell.Wizard"
+                module.mkdir(parents=True, exist_ok=True)
+                (module / "Start-WizardManagedTerminal.ps1").write_text(
+                    "WtTabColor`nPSModuleAnalysisCachePath`n--tabColor`n",
+                    encoding="utf-8",
+                )
+
+                self.assertEqual(wizard_pwsh_exe_for_tests(powershell_root), "")
         finally:
             if old_explicit is not None:
                 os.environ["WIZARD_PWSH_EXE"] = old_explicit
@@ -970,7 +1198,7 @@ class TestRealLaunchers(TimeoutTestCase):
                                         iterations: int = 5,
                                         interval_seconds: int = 10) -> str:
         assignments = "\n".join(
-            f"{index + 1}: {path.name} => python \"{helper_script}\" --worker-id {index + 1} --output {path.name} --iterations {iterations} --interval-seconds {interval_seconds}"
+            f"{index + 1}: {path.name} => python {helper_script.name} --worker-id {index + 1} --output {path.name} --iterations {iterations} --interval-seconds {interval_seconds}"
             for index, path in enumerate(output_files)
         )
         worker_count = len(output_files)
@@ -992,32 +1220,112 @@ class TestRealLaunchers(TimeoutTestCase):
         )
 
     @staticmethod
-    def _build_real_codex_dialog_prompt(project_dir: Path, dialog_file: Path, helper_script: Path) -> str:
+    def _real_codex_dialog_roles() -> list[tuple[int, str]]:
+        return [
+            (1, "Explorer"),
+            (2, "Skeptic"),
+            (3, "Builder"),
+            (4, "Witness"),
+            (5, "Mediator"),
+            (1, "Explorer"),
+            (2, "Skeptic"),
+            (3, "Builder"),
+            (4, "Witness"),
+            (5, "Mediator"),
+            (1, "Explorer"),
+            (2, "Skeptic"),
+            (3, "Builder"),
+            (4, "Witness"),
+            (5, "Mediator"),
+        ]
+
+    @staticmethod
+    def _random_codex_dialog_topic() -> str:
+        adjectives = [
+            "clockwork",
+            "midnight",
+            "glass",
+            "storm-lit",
+            "paper",
+            "magnetic",
+            "forgotten",
+            "silver",
+        ]
+        places = [
+            "library",
+            "harbor",
+            "greenhouse",
+            "observatory",
+            "railway",
+            "market",
+            "lighthouse",
+            "museum",
+        ]
+        events = [
+            "map",
+            "signal",
+            "key",
+            "festival",
+            "machine",
+            "message",
+            "portrait",
+            "doorway",
+        ]
+        seed = int(hashlib.sha256(str(time.time_ns()).encode("ascii")).hexdigest(), 16)
+        return (
+            f"{adjectives[seed % len(adjectives)]} "
+            f"{places[(seed // 17) % len(places)]} "
+            f"{events[(seed // 131) % len(events)]}"
+        )
+
+    @classmethod
+    def _build_real_codex_dialog_prompt(cls,
+                                        project_dir: Path,
+                                        dialog_file: Path,
+                                        helper_script: Path,
+                                        *,
+                                        topic: str | None = None) -> str:
+        topic = topic or cls._random_codex_dialog_topic()
+        commands = []
+        slots_by_worker: dict[int, list[tuple[int, str]]] = {}
+        for line_number, (worker_id, role) in enumerate(cls._real_codex_dialog_roles(), start=1):
+            slots_by_worker.setdefault(worker_id, []).append((line_number, role))
+        for worker_id in range(1, 6):
+            line_args = " ".join(
+                f'--line-number {line_number} --line "<invented {role} line {round_index} about {topic}>"'
+                for round_index, (line_number, role) in enumerate(slots_by_worker[worker_id], start=1)
+            )
+            commands.append(
+                f"{worker_id}: {dialog_file.name} => "
+                f"`python {helper_script.name} --file \"{dialog_file.name}\" --worker-id {worker_id} {line_args}`"
+            )
         return (
             f"Work only in: {project_dir}\n\n"
             "Full mode. Return only a short plan that starts with `WORKER_COUNT: 5`.\n"
-            "This is a real writing task, not an operational command-mapping task.\n"
-            f"`{helper_script.name}` is present for idempotent file edits; use it for each worker's own line.\n"
-            f"Create `{dialog_file.name}` in the working directory.\n\n"
+            "Operational coordination only. No coding, no repo exploration, no extra helper scripts.\n"
+            f"`{helper_script.name}` already exists and must stay unchanged.\n"
+            f"Create the shared story file `{dialog_file.name}` in the working directory.\n\n"
             "All five workers must be used.\n"
-            "Write a simple coherent five-line dialog where each worker contributes exactly one line in turn from a distinct perspective.\n"
-            f"Worker 1 writes exactly line 1 as the explorer: `Explorer: The bridge has vanished.` Run `python {helper_script.name} --file \"{dialog_file.name}\" --line-number 1 --line \"Explorer: The bridge has vanished.\"`\n"
-            f"Worker 2 appends exactly line 2 as the skeptic: `Skeptic: Bridges do not vanish; people hide them.` Run `python {helper_script.name} --file \"{dialog_file.name}\" --line-number 2 --line \"Skeptic: Bridges do not vanish; people hide them.\"`\n"
-            f"Worker 3 appends exactly line 3 as the builder: `Builder: Then I will build us a louder one.` Run `python {helper_script.name} --file \"{dialog_file.name}\" --line-number 3 --line \"Builder: Then I will build us a louder one.\"`\n"
-            f"Worker 4 appends exactly line 4 as the witness: `Witness: Quiet, the river is carrying lanterns.` Run `python {helper_script.name} --file \"{dialog_file.name}\" --line-number 4 --line \"Witness: Quiet, the river is carrying lanterns.\"`\n"
-            f"Worker 5 appends exactly line 5 as the mediator: `Mediator: Follow the lights, and argue after breakfast.` Run `python {helper_script.name} --file \"{dialog_file.name}\" --line-number 5 --line \"Mediator: Follow the lights, and argue after breakfast.\"`\n"
-            "Keep the file to exactly five non-empty lines total.\n"
-            "Keep each line short and distinct.\n"
-            "Fenrus should keep the explicit five-worker turn-taking structure unless a worker assignment is missing or contradictory.\n"
-            "No repo exploration and no unrelated file changes.\n"
-            "Final result must quote the full five-line dialog.\n"
+            f"Random topic for this run: `{topic}`.\n"
+            "The story lines are NOT authored in this prompt. Each worker must invent their own original lines.\n"
+            "Do not copy old bridge/lantern examples or reuse a previous story.\n"
+            "Each worker runs exactly its mapped command once; replace every angle-bracket placeholder with that worker's own fresh phrase before running it.\n"
+            "Each written line must start with the assigned role prefix and a colon, then an original phrase about the random topic.\n"
+            "Keep this exact mapping:\n"
+            + "\n".join(commands)
+            + "\n"
+            "Keep the file to exactly fifteen non-empty lines total.\n"
+            "The final line order must be three rounds of Worker 1, Worker 2, Worker 3, Worker 4, Worker 5.\n"
+            "Fenrus should keep the exact five-worker command mapping unless a worker assignment is missing or contradictory.\n"
+            "Final result must quote the full fifteen-line dialog.\n"
         )
 
     def _wait_for_dialog_file(self,
                               dialog_file: Path,
                               *,
                               client: AutomationClient | None = None,
-                              timeout: float = 300.0) -> list[str]:
+                              timeout: float = 300.0,
+                              expected_line_count: int = 5) -> list[str]:
         deadline = time.time() + timeout
         next_snapshot = 0.0
         next_health_check = 0.0
@@ -1025,7 +1333,7 @@ class TestRealLaunchers(TimeoutTestCase):
             if dialog_file.exists():
                 text = dialog_file.read_text(encoding="utf-8", errors="replace")
                 lines = [line.strip() for line in text.splitlines() if line.strip()]
-                if len(lines) == 5:
+                if len(lines) == expected_line_count:
                     if client is not None:
                         try:
                             client.ui_invoke("health_check")
@@ -1046,7 +1354,17 @@ class TestRealLaunchers(TimeoutTestCase):
                 except TimeoutError:
                     pass
             time.sleep(POLL_INTERVAL)
-        raise TimeoutError(f"dialog file never reached five non-empty lines: {dialog_file}")
+        raise TimeoutError(
+            f"dialog file never reached {expected_line_count} non-empty lines: {dialog_file}"
+        )
+
+    @staticmethod
+    def _archive_dialog_file(dialog_file: Path) -> Path:
+        archive_dir = ROOT / ".codex-test-temp" / "team_app_story_dialogs"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        archive_path = archive_dir / dialog_file.name
+        shutil.copy2(dialog_file, archive_path)
+        return archive_path
 
     def test_real_codex_visual_prompt_is_compact_and_execution_oriented(self):
         project_dir = fixture_project_dir("_real_codex_visual_prompt_shape")
@@ -1058,21 +1376,33 @@ class TestRealLaunchers(TimeoutTestCase):
         self.assertIn("WORKER_COUNT: 5", prompt)
         self.assertIn("DECISION: EXECUTE", prompt)
         self.assertIn("No coding, no repo exploration", prompt)
-        self.assertEqual(prompt.count(f'=> python "{helper_script}"'), 5, prompt)
+        self.assertEqual(prompt.count(f"=> python {helper_script.name}"), 5, prompt)
 
     def test_real_codex_dialog_prompt_preserves_explicit_five_worker_turn_taking(self):
         project_dir = fixture_project_dir("_real_codex_dialog_prompt_shape")
         dialog_file = project_dir / "story_dialog.txt"
         helper_script = project_dir / "append_dialog_line.py"
-        prompt = self._build_real_codex_dialog_prompt(project_dir, dialog_file, helper_script)
+        prompt = self._build_real_codex_dialog_prompt(
+            project_dir,
+            dialog_file,
+            helper_script,
+            topic="random glass observatory key",
+        )
 
-        self.assertLess(len(prompt), 3200, prompt)
+        self.assertLess(len(prompt), 5200, prompt)
         self.assertIn("WORKER_COUNT: 5", prompt)
         self.assertIn("All five workers must be used", prompt)
-        self.assertIn("distinct perspective", prompt)
-        self.assertIn("Fenrus should keep the explicit five-worker turn-taking structure", prompt)
+        self.assertIn("Random topic for this run", prompt)
+        self.assertIn("Each worker must invent their own original lines", prompt)
+        self.assertIn("exact five-worker command mapping", prompt)
+        self.assertIn("Keep this exact mapping", prompt)
+        self.assertIn("exactly fifteen non-empty lines", prompt)
         self.assertIn(dialog_file.name, prompt)
         self.assertIn(helper_script.name, prompt)
+        self.assertEqual(prompt.count(f"python {helper_script.name}"), 5, prompt)
+        self.assertEqual(prompt.count("--line-number"), 15, prompt)
+        self.assertIn("--line-number 1 --line \"<invented Explorer line 1", prompt)
+        self.assertIn("--line-number 15 --line \"<invented Mediator line 3", prompt)
 
     def _run_launcher(self, combo_index: int, preset_name: str, cli_names: list[str],
                       extra_env: dict[str, str], *,
@@ -1111,8 +1441,9 @@ class TestRealLaunchers(TimeoutTestCase):
 
             client.ui_set_text("prompt", prompt)
             self.assertEqual(client.send("ui_click", timeout=20.0, control="go")["status"], "ok")
-            progress_client = runtime_client or client
-            approve_trust_if_prompted(progress_client, timeout=15.0)
+            startup_client = runtime_client or client
+            self._wait_for_started_after_go(startup_client, client, timeout=45.0)
+            progress_client = client
             recorder.capture("after-go", controls=["chat_display", "summary"])
 
             # Wait for pipeline to leave planning (proves the CLI started + responded)
@@ -1141,14 +1472,17 @@ class TestRealLaunchers(TimeoutTestCase):
                         chat = parent_chat
                 except TimeoutError:
                     pass
-                try:
-                    current_progress = progress_client.snapshot(timeout=SHORT_TIMEOUT)
-                    latest_progress_snapshot = current_progress
-                    runtime_chat = current_progress.get("_debug_chat") or []
-                    if len(runtime_chat) > len(chat):
-                        chat = list(runtime_chat)
-                except TimeoutError:
-                    pass
+                for snapshot_client in (progress_client, runtime_client):
+                    if snapshot_client is None:
+                        continue
+                    try:
+                        current_progress = snapshot_client.snapshot(timeout=SHORT_TIMEOUT)
+                        latest_progress_snapshot = current_progress
+                        runtime_chat = current_progress.get("_debug_chat") or []
+                        if len(runtime_chat) > len(chat):
+                            chat = list(runtime_chat)
+                    except TimeoutError:
+                        pass
                 if len(chat) > 2:
                     break
                 time.sleep(POLL_INTERVAL)
@@ -1307,13 +1641,24 @@ class TestRealLaunchers(TimeoutTestCase):
             self.assertEqual(source_client.ui_set_text("prompt", prompt)["status"], "ok")
             source_recorder.capture("prompt-entered", controls=["prompt"])
             self.assertEqual(source_client.ui_click("go")["status"], "ok")
-            approve_trust_if_prompted(source_runtime_client, timeout=30.0)
+            self._approve_trust_on_clients(source_runtime_client, source_client, timeout=15.0)
 
             def wait_for_source_runtime_start(timeout: float) -> dict:
-                return source_runtime_client.wait_for(
-                    lambda current: current.get("phase") != "idle" or current.get("agents", 0) > 0,
-                    timeout,
-                    "initial Go click did not reach the console runtime",
+                deadline = time.time() + timeout
+                last_snapshots: list[dict] = []
+                while time.time() < deadline:
+                    for client in (source_client, source_runtime_client):
+                        try:
+                            current = client.lightweight_snapshot(timeout=5.0)
+                        except TimeoutError:
+                            continue
+                        last_snapshots.append(current)
+                        if current.get("phase") != "idle" or int(current.get("agents", 0) or 0) > 0:
+                            return current
+                    time.sleep(POLL_INTERVAL)
+                raise TimeoutError(
+                    "initial Go click did not reach the console runtime: "
+                    f"last={last_snapshots[-4:] if last_snapshots else last_snapshots}"
                 )
 
             try:
@@ -1322,7 +1667,7 @@ class TestRealLaunchers(TimeoutTestCase):
                 try:
                     self.assertEqual(source_client.ui_set_text("prompt", prompt)["status"], "ok")
                     self.assertEqual(source_client.ui_click("go")["status"], "ok")
-                    approve_trust_if_prompted(source_runtime_client, timeout=10.0)
+                    self._approve_trust_on_clients(source_runtime_client, source_client, timeout=10.0)
                     wait_for_source_runtime_start(30.0)
                 except TimeoutError:
                     try:
@@ -1330,8 +1675,9 @@ class TestRealLaunchers(TimeoutTestCase):
                         self.assertEqual(response.get("status"), "ok", response)
                     except TimeoutError:
                         pass
-                    approve_trust_if_prompted(source_runtime_client, timeout=10.0)
+                    self._approve_trust_on_clients(source_runtime_client, source_client, timeout=10.0)
                     wait_for_source_runtime_start(120.0)
+            self._approve_trust_on_clients(source_runtime_client, source_client, timeout=30.0)
             source_recorder.capture("after-go", controls=["chat_display", "summary"])
 
             _, active_snap = self._wait_for_phase_progress(
@@ -1340,6 +1686,7 @@ class TestRealLaunchers(TimeoutTestCase):
                 timeout=420.0,
                 expected_workers=5,
                 required_phases=("planning", "execution"),
+                run_log_path_hint=source_run_log,
             )
             try:
                 refreshed = source_runtime_client.lightweight_snapshot(timeout=10.0)
@@ -1463,12 +1810,23 @@ class TestRealLaunchers(TimeoutTestCase):
             self.assertEqual(source_client.ui_select_tab("tab", 1)["status"], "ok")
             worker_1_snapshot = inspect_source_terminal("worker-1", label="worker-1-terminal")
             worker_5_snapshot = inspect_source_terminal("worker-5", label="worker-5-terminal")
-            worker_5_preview = self._retry_ui_response(
-                lambda: source_client.session_preview(timeout=15.0),
-                attempts=5,
-                timeout_message="source worker-5 session preview stayed busy",
-            )
+            worker_5_preview: dict = {}
             if worker_5_snapshot.get("selected_terminal_id") == "worker-5":
+                preview_deadline = time.time() + 30.0
+                while time.time() < preview_deadline:
+                    worker_5_preview = self._retry_ui_response(
+                        lambda: source_client.session_preview(timeout=15.0),
+                        attempts=2,
+                        timeout_message="source worker-5 session preview stayed busy",
+                    )
+                    if worker_5_preview.get("selected_terminal_agent_id") == "worker-5":
+                        break
+                    self._retry_ui_response(
+                        lambda: source_client.select_agent("worker-5", switch_to_terminal=True),
+                        attempts=2,
+                        timeout_message="worker-5 terminal reselection stayed busy",
+                    )
+                    self._wait_for_selected_terminal(source_client, "worker-5", timeout=10.0)
                 self.assertEqual(worker_5_preview.get("selected_terminal_agent_id"), "worker-5", worker_5_preview)
                 self.assertIn("Worker 5", worker_5_preview.get("terminal_title", ""), worker_5_preview)
                 self.assertIn("Phase:", worker_5_preview.get("primary_status", ""), worker_5_preview)
@@ -1495,6 +1853,7 @@ class TestRealLaunchers(TimeoutTestCase):
                 timeout=420.0,
                 expected_workers=5,
                 required_phases=("synthesis", "validation", "complete"),
+                run_log_path_hint=source_run_log,
             )
             try:
                 self.assertEqual(source_client.ui_select_tab("tab", 2, timeout=5.0)["status"], "ok")
@@ -1557,7 +1916,19 @@ class TestRealLaunchers(TimeoutTestCase):
             )
             source_success = True
 
-            source_title = final_snap["session_title"]
+            source_title = str(final_snap.get("session_title") or active_snap.get("session_title") or "").strip()
+            if not source_title:
+                for snapshot_call in (
+                    lambda: source_client.snapshot(timeout=10.0),
+                    lambda: source_runtime_client.snapshot(timeout=10.0),
+                ):
+                    try:
+                        title_snapshot = snapshot_call()
+                    except TimeoutError:
+                        continue
+                    source_title = str(title_snapshot.get("session_title") or "").strip()
+                    if source_title:
+                        break
             self.assertTrue(source_title, final_snap)
             kill_app(source_proc, cooldown=1.0)
             source_proc = None
@@ -1669,11 +2040,20 @@ class TestRealLaunchers(TimeoutTestCase):
         if not any(shutil.which(name) for name in ("codex", "codex.cmd")):
             self.skipTest("codex CLI not found in PATH")
 
-        project_dir = ensure_clean_dir(fixture_project_dir("_real_codex_story_dialog"))
+        project_dir = fixture_project_dir("_real_codex_story_dialog")
+        project_dir.mkdir(parents=True, exist_ok=True)
         prefix = make_automation_prefix("real_codex_story_dialog")
-        dialog_file = project_dir / f"{prefix}_story_dialog.txt"
+        run_stamp = time.strftime("%Y%m%d_%H%M%S")
+        topic = self._random_codex_dialog_topic()
+        topic_slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")
+        dialog_file = project_dir / f"{run_stamp}_{prefix}_{topic_slug}_story_dialog.txt"
         helper_script = create_real_codex_dialog_helper(project_dir)
-        prompt = self._build_real_codex_dialog_prompt(project_dir, dialog_file, helper_script)
+        prompt = self._build_real_codex_dialog_prompt(
+            project_dir,
+            dialog_file,
+            helper_script,
+            topic=topic,
+        )
 
         proc = launch_app(
             automation_prefix=prefix,
@@ -1717,7 +2097,7 @@ class TestRealLaunchers(TimeoutTestCase):
             self.assertEqual(client.ui_set_text("prompt", prompt)["status"], "ok")
             recorder.capture("prompt-entered", controls=["prompt"])
             self.assertEqual(client.ui_click("go")["status"], "ok")
-            approve_trust_if_prompted(runtime_client, timeout=30.0)
+            self._approve_trust_on_clients(runtime_client, client, timeout=30.0)
             try:
                 runtime_client.wait_for(
                     lambda current: current.get("phase") != "idle" or current.get("agents", 0) > 0,
@@ -1737,7 +2117,8 @@ class TestRealLaunchers(TimeoutTestCase):
                     and runtime_snapshot.get("agents", 0) == 0
                 ):
                     self.assertEqual(client.ui_click("go")["status"], "ok")
-                    approve_trust_if_prompted(runtime_client, timeout=30.0)
+                    self._approve_trust_on_clients(runtime_client, client, timeout=30.0)
+            self._approve_trust_on_clients(runtime_client, client, timeout=30.0)
             recorder.capture("after-go", controls=["chat_display", "summary"])
 
             _, active_snap = self._wait_for_phase_progress(
@@ -1773,9 +2154,25 @@ class TestRealLaunchers(TimeoutTestCase):
                 dialog_file,
                 client=runtime_client,
                 timeout=900.0,
+                expected_line_count=15,
             )
-            self.assertEqual(len(dialog_lines), 5, dialog_lines)
-            self.assertEqual(len(set(dialog_lines)), 5, dialog_lines)
+            self.assertEqual(len(dialog_lines), 15, dialog_lines)
+            self.assertEqual(len(set(dialog_lines)), 15, dialog_lines)
+            expected_roles = [role for _, role in self._real_codex_dialog_roles()]
+            for line, role in zip(dialog_lines, expected_roles):
+                self.assertTrue(line.startswith(f"{role}: "), dialog_lines)
+                self.assertNotIn("<invented", line.lower(), dialog_lines)
+            forbidden_old_fragments = [
+                "bridge has vanished",
+                "lanterns on water",
+                "fresh footprints",
+                "argue after breakfast",
+            ]
+            lower_dialog = "\n".join(dialog_lines).lower()
+            for fragment in forbidden_old_fragments:
+                self.assertNotIn(fragment, lower_dialog, dialog_lines)
+            archived_dialog_file = self._archive_dialog_file(dialog_file)
+            self.assertTrue(archived_dialog_file.exists(), archived_dialog_file)
 
             _, final_snap = self._wait_for_phase_progress(
                 runtime_client,
@@ -1819,7 +2216,7 @@ class TestRealLaunchers(TimeoutTestCase):
                 for line in dialog_lines:
                     self.assertIn(line, summary_text, summary_text)
             final_text = dialog_file.read_text(encoding="utf-8", errors="replace")
-            self.assertEqual(len([line for line in final_text.splitlines() if line.strip()]), 5, final_text)
+            self.assertEqual(len([line for line in final_text.splitlines() if line.strip()]), 15, final_text)
             if run_log_path is None:
                 run_log_path = runtime_run_log_path(final_snap)
             if run_log_path is None:
@@ -1861,7 +2258,6 @@ class TestRealLaunchers(TimeoutTestCase):
             kill_app(proc)
             if success:
                 clean_auto_files(prefix)
-                shutil.rmtree(project_dir, ignore_errors=True)
 
     def test_real_gemini_hi(self):
         """Real Gemini CLI with prompt 'Hi'."""

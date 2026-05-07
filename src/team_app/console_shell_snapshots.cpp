@@ -339,7 +339,14 @@ std::string ConsoleShell::buildLightweightSnapshotJson() {
     snapshot["agents"] = countTreeAgents(wf_->tree_agents);
     snapshot["session_id"] = wf_->session_id;
     snapshot["project_path"] = wf_->target_project_path;
+    snapshot["default_profile"] = serializeLaunchProfile(default_profile_);
     snapshot["default_provider"] = providerNameForAgent("erasmus", default_profile_);
+    snapshot["fenrus_launcher_selection"] =
+        fenrus_launcher_override_
+            ? launchPresetNamePortable(*fenrus_launcher_override_)
+            : std::string("default");
+    snapshot["fenrus_launcher_follows_shared_profile"] =
+        !fenrus_launcher_override_.has_value();
     snapshot["active_provider_by_agent"] = std::move(active_providers);
     snapshot["recent_restore_sessions"] = std::move(recent_restore_sessions);
     snapshot["pending_resume_agents"] = std::move(pending_resume_agents);

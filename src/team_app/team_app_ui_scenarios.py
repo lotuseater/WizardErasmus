@@ -19,6 +19,13 @@ def _require(condition: bool, message: str) -> None:
         raise ScenarioFailure(message)
 
 
+def _ui_select_combo_with_timeout(client, control: str, index: int, timeout: float) -> dict:
+    try:
+        return client.ui_select_combo(control, index, timeout=timeout)
+    except TypeError:
+        return client.ui_select_combo(control, index)
+
+
 def set_team_mode(client, mode: str) -> None:
     normalized = mode.strip().lower()
     if normalized == "agent":
@@ -27,7 +34,21 @@ def set_team_mode(client, mode: str) -> None:
         index = 1
     else:
         index = 2
-    _require_ok(client.ui_select_combo("team_mode", index), f"select team mode {mode}")
+    deadline = time.time() + 45.0
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        try:
+            _require_ok(
+                _ui_select_combo_with_timeout(client, "team_mode", index, SHORT_TIMEOUT),
+                f"select team mode {mode}",
+            )
+            return
+        except TimeoutError as exc:
+            last_error = exc
+            time.sleep(POLL_INTERVAL)
+    if last_error is not None:
+        raise TimeoutError(f"select team mode {mode} stayed unresponsive") from last_error
+    raise ScenarioFailure(f"select team mode {mode} failed before sending command")
 
 
 def configure_fake_backend(client, *, team_mode: str = "full") -> None:

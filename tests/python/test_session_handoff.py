@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -776,3 +777,183 @@ def test_cli_resume_loop_dry_run_managed_sidecar_uses_real_resume_target(tmp_pat
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "dry_run"
     assert payload["command"] == ["codex", "resume", "019d-real-session", "loop"]
+
+
+def test_pwsh_control_write_routes_enter_token_as_key(monkeypatch):
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *, pipe_name, connect_timeout_ms):
+            calls.append(("init", pipe_name, connect_timeout_ms))
+
+        def write(self, text, submit=False):
+            calls.append(("write", text, submit))
+            return {"status": "ok", "written": 1}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ai_wrappers.wizard_pwsh_client",
+        type(
+            "FakePwshModule",
+            (),
+            {
+                "WizardPwshClient": FakeClient,
+                "WizardPwshError": RuntimeError,
+                "list_sessions": lambda: [],
+            },
+        )(),
+    )
+
+    payload = session_handoff.powershell_control(pipe="wizard-loop-test", op="write", text="{ENTER}")
+
+    assert payload["status"] == "ok"
+    assert calls[-1] == ("write", "", True)
+
+
+@pytest.mark.parametrize("literal", ["enter", "down", "^u"])
+def test_pwsh_control_write_keeps_key_aliases_literal(monkeypatch, literal):
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *, pipe_name, connect_timeout_ms):
+            pass
+
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok", "written": len(text)}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ai_wrappers.wizard_pwsh_client",
+        type(
+            "FakePwshModule",
+            (),
+            {
+                "WizardPwshClient": FakeClient,
+                "WizardPwshError": RuntimeError,
+                "list_sessions": lambda: [],
+            },
+        )(),
+    )
+
+    payload = session_handoff.powershell_control(
+        pipe="wizard-loop-test",
+        op="write",
+        text=literal,
+    )
+
+    assert payload["status"] == "ok"
+    assert calls == [(literal, True)]
+
+
+def test_pwsh_control_keys_maps_ctrl_u(monkeypatch):
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *, pipe_name, connect_timeout_ms):
+            pass
+
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok", "written": 1}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ai_wrappers.wizard_pwsh_client",
+        type(
+            "FakePwshModule",
+            (),
+            {
+                "WizardPwshClient": FakeClient,
+                "WizardPwshError": RuntimeError,
+                "list_sessions": lambda: [],
+            },
+        )(),
+    )
+
+    payload = session_handoff.powershell_control(pipe="wizard-loop-test", op="keys", text="^u")
+
+    assert payload["status"] == "ok"
+    assert calls == [("\x15", False)]
+
+
+def test_cli_pwsh_control_write_keeps_enter_literal(monkeypatch, capsys):
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *, pipe_name, connect_timeout_ms):
+            pass
+
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok", "written": len(text)}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ai_wrappers.wizard_pwsh_client",
+        type(
+            "FakePwshModule",
+            (),
+            {
+                "WizardPwshClient": FakeClient,
+                "WizardPwshError": RuntimeError,
+                "list_sessions": lambda: [],
+            },
+        )(),
+    )
+
+    rc = session_handoff.main([
+        "pwsh-control",
+        "--pipe",
+        "wizard-loop-test",
+        "--op",
+        "write",
+        "--text",
+        "enter",
+        "--json",
+    ])
+
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "ok"
+    assert calls == [("enter", True)]
+
+
+def test_cli_pwsh_control_keys_accepts_alias(monkeypatch, capsys):
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *, pipe_name, connect_timeout_ms):
+            pass
+
+        def write(self, text, submit=False):
+            calls.append((text, submit))
+            return {"status": "ok", "written": len(text)}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ai_wrappers.wizard_pwsh_client",
+        type(
+            "FakePwshModule",
+            (),
+            {
+                "WizardPwshClient": FakeClient,
+                "WizardPwshError": RuntimeError,
+                "list_sessions": lambda: [],
+            },
+        )(),
+    )
+
+    rc = session_handoff.main([
+        "pwsh-control",
+        "--pipe",
+        "wizard-loop-test",
+        "--op",
+        "keys",
+        "--text",
+        "down",
+        "--json",
+    ])
+
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "ok"
+    assert calls == [("\x1b[B", False)]

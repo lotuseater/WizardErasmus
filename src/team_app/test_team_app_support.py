@@ -21,6 +21,10 @@ import unittest
 import ctypes
 from ctypes import wintypes
 from pathlib import Path
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - non-Windows fallback
+    msvcrt = None
 
 from team_app_ui_scenarios import (
     approve_trust_if_prompted,
@@ -329,36 +333,69 @@ def create_real_codex_dialog_helper(project_dir: Path) -> Path:
 from __future__ import annotations
 
 import argparse
+import os
+import time
 from pathlib import Path
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--file", required=True)
-    parser.add_argument("--line-number", required=True, type=int)
-    parser.add_argument("--line", required=True)
+    parser.add_argument("--line-number", type=int, action="append")
+    parser.add_argument("--line", action="append", required=True)
+    parser.add_argument("--worker-id", default="")
     args = parser.parse_args()
 
     target = Path(args.file)
-    existing = []
-    if target.exists():
-        existing = [line.strip() for line in target.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+    lock = target.with_suffix(target.suffix + ".lock")
+    deadline = time.time() + 30.0
+    fd = None
+    while time.time() < deadline:
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            time.sleep(0.05)
+    if fd is None:
+        raise SystemExit(f"could not acquire lock: {lock}")
+    try:
+        existing = []
+        if target.exists():
+            existing = target.read_text(encoding="utf-8", errors="replace").splitlines()
 
-    index = args.line_number - 1
-    if index < 0:
-        raise SystemExit("line-number must be positive")
-    if len(existing) < index:
-        raise SystemExit(f"missing prior lines: have {len(existing)}, need {index}")
-    if len(existing) > index:
-        if existing[index] != args.line:
-            raise SystemExit(f"line {args.line_number} already differs: {existing[index]!r}")
-    else:
-        existing.append(args.line)
+        if args.line_number is not None:
+            if len(args.line_number) != len(args.line):
+                raise SystemExit("line-number mode requires one --line-number for each --line")
+            for line_number, line in zip(args.line_number, args.line):
+                index = line_number - 1
+                if index < 0:
+                    raise SystemExit("line-number must be positive")
+                while len(existing) <= index:
+                    existing.append("")
+                if existing[index].strip() and existing[index].strip() != line:
+                    raise SystemExit(f"line {line_number} already differs: {existing[index]!r}")
+                existing[index] = line
+        else:
+            existing = [line.strip() for line in existing if line.strip()]
+            for line in args.line:
+                if line not in existing:
+                    existing.append(line)
 
-    target.write_text("\\n".join(existing) + "\\n", encoding="utf-8")
+        target.write_text("\\n".join(existing) + "\\n", encoding="utf-8")
+    finally:
+        os.close(fd)
+        try:
+            lock.unlink()
+        except FileNotFoundError:
+            pass
     print(f"FILE: {target.name}")
-    print(f"COUNT: {len(existing)}")
-    print(f"LINE: {args.line}")
+    print(f"COUNT: {len([line for line in existing if line.strip()])}")
+    if args.worker_id:
+        print(f"WORKER: {args.worker_id}")
+    for index, line in enumerate(args.line):
+        if args.line_number is not None:
+            print(f"LINE-NUMBER: {args.line_number[index]}")
+        print(f"LINE: {line}")
     return 0
 
 
@@ -726,7 +763,7 @@ class AutomationClient:
         self._cached_chat: list[dict] = []
 
     def _max_known_seq(self) -> int:
-        max_seq = int(time.time() * 1000)
+        max_seq = int(time.time() * 1_000_000)
         if not self.resp_file.exists():
             return max_seq
         with self.resp_file.open("r", encoding="utf-8", errors="replace") as handle:
@@ -739,6 +776,9 @@ class AutomationClient:
                     continue
                 max_seq = max(max_seq, int(payload.get("seq", 0)))
         return max_seq
+
+    def _next_seq(self) -> int:
+        return max(self.seq + 1, int(time.time() * 1_000_000))
 
     def _refresh_response_cache(self) -> None:
         if not self.resp_file.exists():
@@ -804,43 +844,66 @@ class AutomationClient:
             self._response_cache = {current: self._response_cache[current] for current in recent}
 
     def send(self, cmd: str, timeout: float = SHORT_TIMEOUT, **kwargs) -> dict:
-        self.seq += 1
-        payload = {"seq": self.seq, "cmd": cmd, **kwargs}
-
         deadline = time.time() + timeout
-        while True:
-            self.cmd_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.cmd_file.with_name(
-                f"{self.cmd_file.stem}.{os.getpid()}.{self.seq}.tmp"
-            )
+        self.cmd_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.cmd_file.with_name(f"{self.cmd_file.name}.lock")
+        with lock_path.open("a+b") as lock_file:
+            locked = False
+            while time.time() < deadline:
+                if msvcrt is None:
+                    locked = True
+                    break
+                try:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    time.sleep(POLL_INTERVAL)
+            if not locked:
+                raise TimeoutError(f"automation command lock unavailable for {cmd} seq={self.seq}")
             try:
-                tmp.write_text(json.dumps(payload), encoding="utf-8")
-                replaced = False
-                for _ in range(20):
+                self.seq = max(self._next_seq(), self._max_known_seq() + 1)
+                payload = {"seq": self.seq, "cmd": cmd, **kwargs}
+                while True:
+                    tmp = self.cmd_file.with_name(
+                        f"{self.cmd_file.stem}.{os.getpid()}.{self.seq}.tmp"
+                    )
                     try:
-                        os.replace(tmp, self.cmd_file)
-                        replaced = True
-                        break
-                    except PermissionError:
-                        time.sleep(0.05)
+                        tmp.write_text(json.dumps(payload), encoding="utf-8")
+                        replaced = False
+                        for _ in range(20):
+                            try:
+                                os.replace(tmp, self.cmd_file)
+                                replaced = True
+                                break
+                            except PermissionError:
+                                time.sleep(0.05)
+                            except FileNotFoundError:
+                                break
+                        if replaced:
+                            break
+                        if time.time() >= deadline:
+                            os.replace(tmp, self.cmd_file)
+                            break
                     except FileNotFoundError:
-                        break
-                if replaced:
-                    break
-                if time.time() >= deadline:
-                    os.replace(tmp, self.cmd_file)
-                    break
-            except FileNotFoundError:
-                pass
-            if time.time() >= deadline:
-                raise TimeoutError(f"automation command path unavailable for {cmd} seq={self.seq}")
-            time.sleep(POLL_INTERVAL)
+                        pass
+                    if time.time() >= deadline:
+                        raise TimeoutError(f"automation command path unavailable for {cmd} seq={self.seq}")
+                    time.sleep(POLL_INTERVAL)
 
-        while time.time() < deadline:
-            time.sleep(POLL_INTERVAL)
-            response = self._find_response(self.seq)
-            if response is not None:
-                return response
+                while time.time() < deadline:
+                    time.sleep(POLL_INTERVAL)
+                    response = self._find_response(self.seq)
+                    if response is not None:
+                        return response
+            finally:
+                if msvcrt is not None:
+                    try:
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
         raise TimeoutError(f"no response for {cmd} seq={self.seq}")
 
     def _find_response(self, seq: int) -> dict | None:
@@ -937,7 +1000,11 @@ class AutomationClient:
         return self.send("ui_set_check", control=control, checked=checked)
 
     def ui_select_tab(self, control: str, index: int, timeout: float = SHORT_TIMEOUT) -> dict:
-        return self.send("ui_select_tab", timeout=timeout, control=control, index=index)
+        response = self.send("ui_select_tab", timeout=timeout, control=control, index=index)
+        if response.get("status") == "ok":
+            self._snapshot_rev = ""
+            self._cached_snapshot = {}
+        return response
 
     def ui_invoke(self, action: str) -> dict:
         return self.send("ui_invoke", action=action)
@@ -946,7 +1013,11 @@ class AutomationClient:
         return self.send("set_runtime_defaults", **kwargs)
 
     def select_agent(self, agent_id: str, switch_to_terminal: bool = True) -> dict:
-        return self.send("select_agent", agent_id=agent_id, switch_to_terminal=switch_to_terminal)
+        response = self.send("select_agent", agent_id=agent_id, switch_to_terminal=switch_to_terminal)
+        if response.get("status") == "ok":
+            self._snapshot_rev = ""
+            self._cached_snapshot = {}
+        return response
 
     def control_text(self, control: str, timeout: float = SHORT_TIMEOUT) -> str:
         return self.send("get_control_text", timeout=timeout, control=control).get("text", "")
@@ -1081,17 +1152,20 @@ def wizard_pwsh_has_managed_terminal_features_for_tests(path_text: str) -> bool:
             / "Start-WizardManagedTerminal.ps1"
         )
     except (OSError, ValueError):
-        return True
+        return False
     if not module_script.is_file():
-        return True
+        return False
     try:
         text = module_script.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return True
+        return False
     return (
         "WtTabColor" in text
         and "PSModuleAnalysisCachePath" in text
         and "--tabColor" in text
+        and "CommandScript" in text
+        and "teamapp" in text
+        and "ShellPid" in text
     )
 
 
@@ -1100,23 +1174,29 @@ def wizard_pwsh_exe_for_tests(powershell_root: Path | None = None) -> str:
     if explicit:
         return explicit
     root = powershell_root or (ROOT.parent / "PowerShell")
-    for configuration in ("Release", "Debug"):
-        sibling_build = (
-            root
-            / "src"
-            / "powershell-win-core"
-            / "bin"
-            / configuration
-            / "net11.0"
-            / "win7-x64"
-            / "publish"
-            / "pwsh.exe"
-        )
-        if (
-            sibling_build.exists()
-            and wizard_pwsh_has_managed_terminal_features_for_tests(str(sibling_build))
-        ):
-            return str(sibling_build)
+    for candidate in (
+        root
+        / "src"
+        / "powershell-win-core"
+        / "bin"
+        / "Release"
+        / "net11.0"
+        / "win7-x64"
+        / "publish"
+        / "pwsh.exe",
+        root
+        / "src"
+        / "powershell-win-core"
+        / "bin"
+        / "Debug"
+        / "net11.0"
+        / "win7-x64"
+        / "publish"
+        / "pwsh.exe",
+        root / "bin" / "pwsh.exe",
+    ):
+        if candidate.exists() and wizard_pwsh_has_managed_terminal_features_for_tests(str(candidate)):
+            return str(candidate)
     return ""
 
 

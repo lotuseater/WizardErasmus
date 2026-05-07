@@ -10,6 +10,7 @@ preflight block into `turn/start` and `turn/steer` text input.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -863,9 +864,26 @@ def _output_distillation_block(summary: dict[str, Any]) -> str:
         stats.append(f"{char_count} chars")
     if stats:
         lines.append("- large output distilled: " + ", ".join(stats))
+    signal_counts = distilled_output.get("signal_counts")
+    if isinstance(signal_counts, dict):
+        count_bits: list[str] = []
+        for key, label in (
+            ("errors", "errors"),
+            ("failures", "failures"),
+            ("warnings", "warnings"),
+            ("passes", "passes"),
+        ):
+            value = signal_counts.get(key)
+            if isinstance(value, int) and value > 0:
+                count_bits.append(f"{label}={value}")
+        if count_bits:
+            lines.append("- output counts: " + ", ".join(count_bits))
     signals = distilled_output.get("signals")
     if isinstance(signals, list) and signals:
         lines.append("- output signals: " + "; ".join(_collapse_line(str(item), 120) for item in signals[:3]))
+    files = distilled_output.get("files")
+    if isinstance(files, list) and files:
+        lines.append("- output files: " + ", ".join(_collapse_line(str(item), 100) for item in files[:4]))
     head = _collapse_line(str(distilled_output.get("head") or ""), 180)
     if head:
         lines.append(f"- output head: {head}")
@@ -874,7 +892,7 @@ def _output_distillation_block(summary: dict[str, Any]) -> str:
         lines.append(f"- output tail: {tail}")
     if not lines:
         return ""
-    return OUTPUT_DISTILLATION_TEMPLATE.format(body="\n".join(lines[:4]))
+    return OUTPUT_DISTILLATION_TEMPLATE.format(body="\n".join(lines[:6]))
 
 
 def _collect_keyword_lines(text: str, keywords: tuple[str, ...], *, limit: int = 4) -> list[str]:
@@ -1217,22 +1235,94 @@ def _distill_output_text(text: str) -> dict[str, Any] | None:
     if len(stripped) < 800 and len(lines) < 12:
         return None
     signal_lines: list[str] = []
+    signal_counts = {
+        "errors": 0,
+        "failures": 0,
+        "warnings": 0,
+        "passes": 0,
+        "build_or_test": 0,
+    }
+    pass_signal_re = re.compile(r"\b(?:passed|success|ok)\b|\bpass\s*:", re.I)
+
+    def remove_zero_status_forms(value: str, category: str) -> str:
+        patterns = {
+            "errors": (
+                r"\b0\s+errors?\b",
+                r"\bno\s+errors?\b",
+                r"\bwithout\s+errors?\b",
+            ),
+            "failures": (
+                r"\b0\s+(?:failed|failures?)\b",
+                r"\bfailed\s*:\s*0\b",
+                r"\bno\s+(?:failed|failures?)\b",
+                r"\bwithout\s+failures?\b",
+            ),
+            "warnings": (
+                r"\b0\s+warnings?\b",
+                r"\bno\s+warnings?\b",
+                r"\bwithout\s+warnings?\b",
+            ),
+        }
+        for pattern in patterns[category]:
+            value = re.sub(pattern, "", value, flags=re.I)
+        return value
+
+    def has_error_signal(line: str) -> bool:
+        lowered = line.lower()
+        if any(token in lowered for token in ("exception", "traceback", "fatal", "panic", "assertionerror")):
+            return True
+        if re.search(r"\b[1-9]\d*\s+errors?\b", lowered):
+            return True
+        return bool(re.search(r"\berrors?\b", remove_zero_status_forms(lowered, "errors")))
+
+    def has_failure_signal(line: str) -> bool:
+        lowered = line.lower()
+        if "assertion" in lowered:
+            return True
+        if re.search(r"\b[1-9]\d*\s+(?:failed|failures?)\b", lowered):
+            return True
+        if re.search(r"\bfailed\s*:\s*[1-9]\d*\b", lowered):
+            return True
+        return bool(re.search(r"\b(?:fail|failed|failure|failures)\b", remove_zero_status_forms(lowered, "failures")))
+
+    def has_warning_signal(line: str) -> bool:
+        lowered = line.lower()
+        if re.search(r"\b[1-9]\d*\s+warnings?\b", lowered):
+            return True
+        return bool(re.search(r"\bwarnings?\b", remove_zero_status_forms(lowered, "warnings")))
+
     for line in lines:
         lowered = line.lower()
-        if any(token in lowered for token in ("fail", "error", "exception", "warning", "passed", "build", "test")):
+        has_error = has_error_signal(line)
+        has_failure = has_failure_signal(line)
+        has_warning = has_warning_signal(line)
+        has_pass = bool(pass_signal_re.search(line))
+        has_build_or_test = any(token in lowered for token in ("build", "test", "pytest", "ctest", "cargo test"))
+        if has_error:
+            signal_counts["errors"] += 1
+        if has_failure:
+            signal_counts["failures"] += 1
+        if has_warning:
+            signal_counts["warnings"] += 1
+        if has_pass:
+            signal_counts["passes"] += 1
+        if has_build_or_test:
+            signal_counts["build_or_test"] += 1
+        if has_error or has_failure or has_warning or has_pass or has_build_or_test:
             summary = _collapse_line(line, 180)
             if summary and summary not in signal_lines:
                 signal_lines.append(summary)
-        if len(signal_lines) >= 4:
-            break
     head = _collapse_line(lines[0], 180) if lines else ""
     tail = _collapse_line(lines[-1], 180) if lines else ""
     return {
         "char_count": len(stripped),
         "line_count": len(lines),
+        "sha256": hashlib.sha256(stripped.encode("utf-8", errors="replace")).hexdigest(),
         "head": head,
         "tail": tail,
-        "signals": signal_lines,
+        "signals": signal_lines[:8],
+        "signal_counts": signal_counts,
+        "files": _extract_file_mentions(stripped, limit=6),
     }
 
 

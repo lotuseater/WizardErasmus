@@ -288,6 +288,9 @@ class WizardPwshClient:
     def write(self, text: str, submit: bool = False) -> dict:
         return self._send({"command": "write", "text": text, "submit": submit})
 
+    def send_keys(self, keys: str) -> dict:
+        return self._send({"command": "keys", "keys": keys})
+
     def interrupt(self) -> dict:
         return self._send({"command": "interrupt"})
 

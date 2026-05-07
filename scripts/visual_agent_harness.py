@@ -38,6 +38,14 @@ def write_json_atomic(path: Path, payload: object) -> None:
     os.replace(tmp, path)
 
 
+def automation_sequence_floor() -> int:
+    return int(time.time() * 1_000_000)
+
+
+def team_app_sequence_base(state: dict) -> int:
+    return max(int(state.get("last_request_seq", 0) or 0), automation_sequence_floor())
+
+
 def latest_matching_extension(glob_pattern: str) -> Path | None:
     root = Path.home() / ".vscode" / "extensions"
     matches = sorted(root.glob(glob_pattern), key=lambda item: item.stat().st_mtime, reverse=True)
@@ -487,7 +495,7 @@ def launch_team_app(run_root: Path, state: dict, timeout: float) -> tuple[subpro
 
     deadline = time.time() + max(timeout, 0.1)
     last_error: Exception | None = None
-    seq = int(state.get("last_request_seq", 0))
+    seq = team_app_sequence_base(state)
     while time.time() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"Team App exited during startup with code {process.returncode}")
@@ -594,7 +602,10 @@ def command_request(args: argparse.Namespace) -> int:
     response_path = run_root / "control" / "responses.jsonl"
     state = load_state(run_root)
 
-    next_seq = int(state.get("last_request_seq", 0)) + 1
+    if state.get("suite") == "team-app":
+        next_seq = team_app_sequence_base(state) + 1
+    else:
+        next_seq = int(state.get("last_request_seq", 0)) + 1
     state["last_request_seq"] = next_seq
     write_json(run_root / "state.json", state)
 
@@ -1531,7 +1542,7 @@ def command_smoke_control(args: argparse.Namespace) -> int:
     state = load_state(run_root)
 
     if state.get("suite") == "team-app":
-        base_seq = int(state.get("last_request_seq", 0))
+        base_seq = team_app_sequence_base(state)
         snapshot = send_team_app_request(state, base_seq + 1, "snapshot", "", args.timeout)
         inspect = send_team_app_request(state, base_seq + 2, "inspect", "", args.timeout)
         state["last_request_seq"] = base_seq + 2
@@ -1561,7 +1572,7 @@ def command_run_suite(args: argparse.Namespace) -> int:
     state = load_state(run_root)
     suite = state.get("suite", "codex")
 
-    base_seq = int(state.get("last_request_seq", 0))
+    base_seq = team_app_sequence_base(state) if suite == "team-app" else int(state.get("last_request_seq", 0))
     steps = suite_requests_for(suite, state) if suite == "team-app" else [
         ("ping", ""),
         *suite_requests_for(suite, state),

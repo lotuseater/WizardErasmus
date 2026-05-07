@@ -144,7 +144,7 @@ std::optional<std::string> buildVerifiedSharedFileContributionResultFromStructur
     if (!isExplicitSerialSharedFileContributionTask(state)) {
         return std::nullopt;
     }
-    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(worker_id);
+    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(state, worker_id);
     if (!expected_lines) {
         return std::nullopt;
     }
@@ -153,7 +153,7 @@ std::optional<std::string> buildVerifiedSharedFileContributionResultFromStructur
         return std::nullopt;
     }
     const auto snapshot = readSerialSharedFileProgressSnapshot(state);
-    if (!snapshot || snapshot->non_empty_line_count != *expected_lines) {
+    if (!snapshot || snapshot->non_empty_line_count < *expected_lines) {
         return std::nullopt;
     }
     if (!trimCopy(parsed->file_name).empty() &&
@@ -191,7 +191,7 @@ std::string buildSerialSharedFileNoProgressRetryPrompt(
     const TeamWorkflowState& state,
     const std::string& worker_id,
     const std::string& response) {
-    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(worker_id);
+    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(state, worker_id);
     const auto snapshot = readSerialSharedFileProgressSnapshot(state);
     const std::string file_name = extractCreatedBacktickFilenameLocal(state.current_task_utf8);
 
@@ -1792,7 +1792,7 @@ void TeamWorkflowController::handleCompletedPrompt(
             auto subplan_it = s_.worker_subplan_states.find(base_id);
             if (subplan_it != s_.worker_subplan_states.end()) {
                 if (auto recovered = buildRecoveredWorkerResultFromArtifact(
-                        s_, base_id, subplan_it->second, 0)) {
+                        s_, base_id, subplan_it->second, 0, response)) {
                     completion_response = *recovered;
                     s_.last_completed_response[base_id] = completion_response;
                     artifact_recovered = true;

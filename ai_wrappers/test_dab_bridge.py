@@ -130,6 +130,198 @@ def test_build_dab_injector_prefers_console_input_for_managed_session(monkeypatc
     assert calls == [("console_text", "/permissions"), ("console_text", "\r"), ("console_keys", "{ENTER}")]
 
 
+def test_build_dab_injector_accepts_submitted_console_input_left_in_scrollback(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Console Scrollback",
+        transport="dab-background-first",
+        capabilities=["write_input"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
+    calls: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_console_text", lambda pid, text: calls.append(("console_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: calls.append(("console_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_console_read",
+        lambda pid: {"status": "ok", "text": "Codex\n› go on\nWorking..."},
+    )
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_post_text",
+        lambda hwnd, text: (_ for _ in ()).throw(AssertionError("submitted console input must not be duplicated")),
+    )
+
+    injector = dab_bridge.build_dab_injector(
+        99,
+        observer=lambda: (_ for _ in ()).throw(AssertionError("console success should not poll UIA")),
+        session_id=str(session["session_id"]),
+    )
+    injector("go on")
+
+    updated = managed_terminal.load_session(str(session["session_id"]))
+    assert calls == [("console_text", "go on"), ("console_text", "\r"), ("console_keys", "{ENTER}")]
+    assert updated is not None
+    assert updated["last_delivery_mode"] == "console_success"
+
+
+def test_build_dab_injector_does_not_require_console_readback_after_write(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Console Readback Error",
+        transport="dab-background-first",
+        capabilities=["write_input"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
+    calls: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_console_text", lambda pid, text: calls.append(("console_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: calls.append(("console_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_console_read",
+        lambda pid: (_ for _ in ()).throw(AssertionError("readback must not gate accepted console writes")),
+    )
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_post_text",
+        lambda hwnd, text: (_ for _ in ()).throw(AssertionError("accepted console input must not be duplicated")),
+    )
+
+    injector = dab_bridge.build_dab_injector(
+        99,
+        observer=lambda: (_ for _ in ()).throw(AssertionError("console success should not poll UIA")),
+        session_id=str(session["session_id"]),
+    )
+    injector("go on")
+
+    updated = managed_terminal.load_session(str(session["session_id"]))
+    assert calls == [("console_text", "go on"), ("console_text", "\r"), ("console_keys", "{ENTER}")]
+    assert updated is not None
+    assert updated["last_delivery_mode"] == "console_success"
+
+
+def test_native_pwsh_snapshot_prompt_contains_wrapped_queued_prompt():
+    prompt = (
+        "Please inspect C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus "
+        "and write a concise status report after checking the Team App summary tab"
+    )
+    snapshot = (
+        "Codex\n"
+        "› Please inspect C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus and write a\n"
+        "concise status report after checking the Team App summary tab"
+    )
+
+    assert dab_bridge._native_pwsh_snapshot_prompt_contains(snapshot, prompt)
+
+
+def test_native_pwsh_snapshot_prompt_contains_wrapped_prompt_with_status_word_continuation():
+    prompt = (
+        "Please inspect C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus "
+        "Working with the Team App summary tab and terminal state"
+    )
+    snapshot = (
+        "Codex\n"
+        "› Please inspect C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\n"
+        "Working with the Team App summary tab and terminal state"
+    )
+
+    assert dab_bridge._native_pwsh_snapshot_prompt_contains(snapshot, prompt)
+
+
+def test_native_pwsh_snapshot_prompt_contains_rejects_submitted_wrapped_scrollback():
+    prompt = (
+        "Please inspect C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus "
+        "and write a concise status report after checking the Team App summary tab"
+    )
+    snapshot = (
+        "Codex\n"
+        "› Please inspect C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus and write a\n"
+        "concise status report after checking the Team App summary tab\n"
+        "• Thinking"
+    )
+
+    assert not dab_bridge._native_pwsh_snapshot_prompt_contains(snapshot, prompt)
+
+
+def test_inject_text_with_fallback_does_not_duplicate_after_console_write(monkeypatch):
+    calls: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "_candidate_console_pids", lambda console_pid=None: [4242])
+    monkeypatch.setattr(dab_bridge, "dab_console_text", lambda pid, text: calls.append(("console_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: calls.append(("console_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_console_read",
+        lambda pid: {"status": "error", "msg": "CONOUT unavailable"},
+    )
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_post_text",
+        lambda hwnd, text: (_ for _ in ()).throw(AssertionError("fallback would duplicate accepted console input")),
+    )
+
+    delivery_mode = dab_bridge._inject_text_with_fallback(99, "go on", observer=lambda: "stale prompt")
+
+    assert delivery_mode == "console_success"
+    assert calls == [("console_text", "go on"), ("console_text", "\r"), ("console_keys", "{ENTER}")]
+
+
+def test_build_dab_injector_accepts_newer_codex_active_status_after_submit(monkeypatch, tmp_path):
+    monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
+    session = managed_terminal.create_session(
+        provider="codex",
+        command_name="codex",
+        child_args=[],
+        cwd=r"C:\Repo",
+        window_title="Codex Loop Console Active Status",
+        transport="dab-background-first",
+        capabilities=["write_input"],
+    )
+    managed_terminal.update_session(str(session["session_id"]), hwnd=99, process_pid=4242)
+    calls: list[tuple[str, str]] = []
+    reads = iter(
+        [
+            {"status": "ok", "text": "Codex\n› go on\n• Architecting"},
+            {"status": "ok", "text": "Codex\n› go on\n· Thinking"},
+        ]
+    )
+
+    monkeypatch.setattr(dab_bridge, "time", type("FakeTime", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(dab_bridge, "dab_console_text", lambda pid, text: calls.append(("console_text", text)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_console_keys", lambda pid, keys: calls.append(("console_keys", keys)) or {"status": "ok"})
+    monkeypatch.setattr(dab_bridge, "dab_console_read", lambda pid: next(reads))
+    monkeypatch.setattr(
+        dab_bridge,
+        "dab_post_text",
+        lambda hwnd, text: (_ for _ in ()).throw(AssertionError("submitted console input must not be duplicated")),
+    )
+
+    injector = dab_bridge.build_dab_injector(
+        99,
+        observer=lambda: (_ for _ in ()).throw(AssertionError("console success should not poll UIA")),
+        session_id=str(session["session_id"]),
+    )
+    injector("go on")
+
+    updated = managed_terminal.load_session(str(session["session_id"]))
+    assert calls == [("console_text", "go on"), ("console_text", "\r"), ("console_keys", "{ENTER}")]
+    assert updated is not None
+    assert updated["last_delivery_mode"] == "console_success"
+
+
 def test_build_dab_injector_prefers_native_powershell_pipe(monkeypatch, tmp_path):
     monkeypatch.setenv("WIZARD_MANAGED_TERMINAL_HOME", str(tmp_path))
     session = managed_terminal.create_session(

@@ -134,7 +134,8 @@ inline std::string pathToUtf8(const std::filesystem::path& path) {
     return std::string(value.begin(), value.end());
 }
 
-inline std::string stripCommandTokenDecorationsLocal(std::string value) {
+inline std::string stripCommandTokenDecorationsLocal(std::string value,
+                                                     bool strip_sentence_period = true) {
     value = trimCopy(std::move(value));
     while (!value.empty() &&
            (value.front() == '`' || value.front() == '\'' || value.front() == '"' ||
@@ -142,10 +143,12 @@ inline std::string stripCommandTokenDecorationsLocal(std::string value) {
         value.erase(value.begin());
         value = trimCopy(std::move(value));
     }
-    while (!value.empty() &&
-           (value.back() == '`' || value.back() == '\'' || value.back() == '"' ||
-            value.back() == '>' || value.back() == '.' || value.back() == ';' ||
-            value.back() == ',')) {
+    while (!value.empty()) {
+        const char tail = value.back();
+        if (!(tail == '`' || tail == '\'' || tail == '"' || tail == '>' ||
+              tail == ';' || tail == ',' || (strip_sentence_period && tail == '.'))) {
+            break;
+        }
         value.pop_back();
         value = trimCopy(std::move(value));
     }
@@ -184,6 +187,77 @@ inline std::string extractCommandOptionValueLocal(const std::string& text,
         ++end;
     }
     return stripCommandTokenDecorationsLocal(text.substr(i, end - i));
+}
+
+inline std::vector<std::string> extractCommandOptionValuesLocal(const std::string& text,
+                                                                std::string_view option) {
+    std::vector<std::string> values;
+    const std::string opt(option);
+    std::size_t search = 0;
+    while (search < text.size()) {
+        const std::size_t pos = text.find(opt, search);
+        if (pos == std::string::npos) {
+            break;
+        }
+        if (pos + opt.size() < text.size() &&
+            std::isspace(static_cast<unsigned char>(text[pos + opt.size()])) == 0) {
+            search = pos + opt.size();
+            continue;
+        }
+        std::size_t i = pos + opt.size();
+        while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])) != 0) {
+            ++i;
+        }
+        if (i >= text.size()) {
+            break;
+        }
+        char quote = 0;
+        if (text[i] == '"' || text[i] == '\'' || text[i] == '`') {
+            quote = text[i++];
+        }
+        std::size_t end = i;
+        while (end < text.size()) {
+            const char ch = text[end];
+            if (quote != 0) {
+                if (ch == quote) {
+                    break;
+                }
+            } else if (std::isspace(static_cast<unsigned char>(ch)) != 0 ||
+                       ch == '`' || ch == ';' || ch == ',') {
+                break;
+            }
+            ++end;
+        }
+        std::string value = stripCommandTokenDecorationsLocal(
+            text.substr(i, end - i),
+            false);
+        if (!value.empty()) {
+            values.push_back(value);
+        }
+        search = end + 1;
+    }
+    return values;
+}
+
+inline std::vector<std::string> extractHelperOutputLineValuesLocal(const std::string& text) {
+    std::vector<std::string> values;
+    std::istringstream input(text);
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        const std::string trimmed = trimCopy(line);
+        const std::string lower = toLowerCopy(trimmed);
+        if (!startsWith(lower, "line:")) {
+            continue;
+        }
+        std::string value = trimCopy(trimmed.substr(std::string("line:").size()));
+        if (!value.empty()) {
+            values.push_back(value);
+        }
+    }
+    return values;
 }
 
 inline std::optional<int> extractCommandOptionIntLocal(const std::string& text,
@@ -243,6 +317,49 @@ inline std::optional<int> expectedSerialSharedFileLineCountForWorker(
     }
 }
 
+inline std::optional<int> parseMaxSerialLineNumberFromContractLocal(
+    const std::string& contract) {
+    int max_line_number = 0;
+    std::size_t search = 0;
+    while (search < contract.size()) {
+        const std::size_t marker = contract.find("--line-number", search);
+        if (marker == std::string::npos) {
+            break;
+        }
+        std::size_t cursor = marker + std::string("--line-number").size();
+        while (cursor < contract.size() &&
+               std::isspace(static_cast<unsigned char>(contract[cursor])) != 0) {
+            ++cursor;
+        }
+        const std::size_t begin = cursor;
+        while (cursor < contract.size() &&
+               std::isdigit(static_cast<unsigned char>(contract[cursor])) != 0) {
+            ++cursor;
+        }
+        if (cursor > begin) {
+            try {
+                max_line_number = std::max(max_line_number, std::stoi(contract.substr(begin, cursor - begin)));
+            } catch (...) {
+            }
+        }
+        search = cursor;
+    }
+    return max_line_number > 0 ? std::optional<int>(max_line_number) : std::nullopt;
+}
+
+inline std::optional<int> expectedSerialSharedFileLineCountForWorker(
+    const TeamWorkflowState& state,
+    const std::string& worker_id) {
+    auto assignment_it = state.worker_subplan_states.find(worker_id);
+    if (assignment_it != state.worker_subplan_states.end()) {
+        const std::string contract = assignment_it->second.assignment + "\n" + assignment_it->second.plan;
+        if (auto parsed = parseMaxSerialLineNumberFromContractLocal(contract)) {
+            return parsed;
+        }
+    }
+    return expectedSerialSharedFileLineCountForWorker(worker_id);
+}
+
 inline bool looksLikeSharedFileNameLocal(const std::string& value) {
     const std::string lower = toLowerCopy(trimCopy(value));
     return lower.ends_with(".txt") || lower.ends_with(".md") ||
@@ -275,7 +392,7 @@ inline std::vector<std::string> quotedSegmentsAfterLocal(
 inline std::optional<std::string> expectedSerialSharedFileLineForWorker(
     const TeamWorkflowState& state,
     const std::string& worker_id) {
-    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(worker_id);
+    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(state, worker_id);
     if (!expected_lines) {
         return std::nullopt;
     }
@@ -385,6 +502,9 @@ inline bool isExplicitSerialSharedFileContributionTask(const TeamWorkflowState& 
         "appends line 4",
         "appends line 5",
         "exactly five non-empty lines total",
+        "exactly fifteen non-empty lines total",
+        "three rounds where workers 1-5 each contribute one line in turn",
+        "each worker writes exactly three assigned lines",
         "turn-taking structure",
         "resolves the dialog cleanly",
     };
@@ -400,11 +520,106 @@ inline std::optional<std::string> buildRecoveredWorkerResultFromArtifact(
     const TeamWorkflowState& state,
     const std::string& worker_id,
     const WorkerSubplanState& subplan,
-    unsigned long long server_wait_ms) {
+    unsigned long long server_wait_ms,
+    const std::string& evidence_text = {}) {
     const std::string contract = subplan.assignment + "\n" + subplan.plan;
     const std::string output_value = extractCommandOptionValueLocal(contract, "--output");
+    const std::string shared_file_value = extractCommandOptionValueLocal(contract, "--file");
+    std::vector<std::string> expected_shared_lines =
+        extractCommandOptionValuesLocal(contract, "--line");
+    std::erase_if(expected_shared_lines, [](const std::string& value) {
+        const std::string lower = toLowerCopy(value);
+        return value.find('<') != std::string::npos ||
+               value.find('>') != std::string::npos ||
+               lower.find("invented ") != std::string::npos ||
+               lower.find("original ") != std::string::npos;
+    });
+    if (expected_shared_lines.empty() && !evidence_text.empty()) {
+        expected_shared_lines = extractCommandOptionValuesLocal(evidence_text, "--line");
+    }
+    std::erase_if(expected_shared_lines, [](const std::string& value) {
+        const std::string lower = toLowerCopy(value);
+        return value.find('<') != std::string::npos ||
+               value.find('>') != std::string::npos ||
+               lower.find("invented ") != std::string::npos ||
+               lower.find("original ") != std::string::npos;
+    });
+    if (expected_shared_lines.empty() && !evidence_text.empty()) {
+        expected_shared_lines = extractHelperOutputLineValuesLocal(evidence_text);
+    }
     if (output_value.empty()) {
-        return std::nullopt;
+        if (shared_file_value.empty() || expected_shared_lines.empty()) {
+            return std::nullopt;
+        }
+
+        std::vector<std::filesystem::path> candidate_dirs;
+        if (auto work_only_in = extractWorkOnlyInPathLocal(state.current_task_utf8)) {
+            candidate_dirs.push_back(*work_only_in);
+        }
+        if (!trimCopy(state.target_project_path).empty()) {
+            candidate_dirs.push_back(std::filesystem::u8path(state.target_project_path));
+        }
+        std::error_code cwd_ec;
+        candidate_dirs.push_back(std::filesystem::current_path(cwd_ec));
+
+        std::filesystem::path output_path = std::filesystem::u8path(shared_file_value);
+        if (output_path.is_relative()) {
+            std::filesystem::path resolved;
+            for (const auto& dir : candidate_dirs) {
+                if (dir.empty()) {
+                    continue;
+                }
+                std::error_code exists_ec;
+                const std::filesystem::path candidate = dir / output_path;
+                if (std::filesystem::exists(candidate, exists_ec) && !exists_ec) {
+                    resolved = candidate;
+                    break;
+                }
+            }
+            if (resolved.empty()) {
+                return std::nullopt;
+            }
+            output_path = resolved;
+        }
+
+        std::ifstream input(output_path, std::ios::binary);
+        if (!input) {
+            return std::nullopt;
+        }
+        std::vector<std::string> lines;
+        std::string raw_line;
+        while (std::getline(input, raw_line)) {
+            if (!raw_line.empty() && raw_line.back() == '\r') {
+                raw_line.pop_back();
+            }
+            if (!trimCopy(raw_line).empty()) {
+                lines.push_back(raw_line);
+            }
+        }
+        for (const auto& expected_line : expected_shared_lines) {
+            bool found = false;
+            for (const auto& line : lines) {
+                if (trimCopy(line) == trimCopy(expected_line)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return std::nullopt;
+            }
+        }
+
+        std::ostringstream summary;
+        summary << "Recovered completed exact-command shared-file worker lane from the owned artifact.\n\n"
+                << "`" << pathToUtf8(output_path.filename()) << "`\n"
+                << "- Worker: " << worker_id << "\n"
+                << "- Non-empty line count: " << lines.size() << "\n"
+                << "- Expected owned lines: " << expected_shared_lines.size() << "\n";
+        for (const auto& expected_line : expected_shared_lines) {
+            summary << "- Owned line present: `" << expected_line << "`\n";
+        }
+        summary << "\nThe assigned command had already produced every owned story line, so Team App used the artifact evidence instead of leaving the lane in review.";
+        return summary.str();
     }
     const int expected_lines = std::max(
         1,
@@ -485,12 +700,12 @@ inline std::optional<std::string> buildRecoveredSharedFileContributionResultFrom
     if (!isExplicitSerialSharedFileContributionTask(state)) {
         return std::nullopt;
     }
-    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(worker_id);
+    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(state, worker_id);
     if (!expected_lines) {
         return std::nullopt;
     }
     auto snapshot = readSerialSharedFileProgressSnapshot(state);
-    if (!snapshot || snapshot->non_empty_line_count != *expected_lines ||
+    if (!snapshot || snapshot->non_empty_line_count < *expected_lines ||
         trimCopy(snapshot->last_non_empty_line).empty()) {
         return std::nullopt;
     }

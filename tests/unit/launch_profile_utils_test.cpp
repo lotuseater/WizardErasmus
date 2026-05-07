@@ -236,7 +236,7 @@ TEST(LaunchProfileUtilsTest, ResolveWizardPwshExePortablePrefersLocalCheckoutWit
     {
         std::ofstream out(module_script, std::ios::binary | std::ios::trunc);
         ASSERT_TRUE(out.good());
-        out << "WtTabColor\nPSModuleAnalysisCachePath\n--tabColor\nCommandScript\nteamapp\n";
+        out << "WtTabColor\nPSModuleAnalysisCachePath\n--tabColor\nCommandScript\nteamapp\nShellPid\n";
     }
 
     const std::string userprofile_value = home.string();
@@ -294,7 +294,7 @@ TEST(LaunchProfileUtilsTest, ResolveWizardPwshExePortableSupportsCheckoutBinLayo
     {
         std::ofstream out(module_script, std::ios::binary | std::ios::trunc);
         ASSERT_TRUE(out.good());
-        out << "WtTabColor\nPSModuleAnalysisCachePath\n--tabColor\nCommandScript\nteamapp\n";
+        out << "WtTabColor\nPSModuleAnalysisCachePath\n--tabColor\nCommandScript\nteamapp\nShellPid\n";
     }
 
     const std::string userprofile_value = home.string();

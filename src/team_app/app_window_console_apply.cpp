@@ -580,19 +580,43 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
     wf_->session_id = jsonStringValueOr(snapshot, "session_id", wf_->session_id);
     console_runtime_session_id_ = wf_->session_id;
 
-    if (const auto it = snapshot.find("default_profile");
-        it != snapshot.end() && it->is_object()) {
-        default_profile_ = launchProfileFromJson(*it);
+    nlohmann::json default_profile_state =
+        jsonObjectValueOr(snapshot, "default_profile");
+    if (default_profile_state.is_object()) {
+        default_profile_state.erase("user_explicit");
+    }
+    nlohmann::json profile_state = {
+        {"team_mode", jsonStringValueOr(snapshot, "team_mode")},
+        {"default_profile", default_profile_state},
+        {"fenrus_launcher_selection",
+         jsonStringValueOr(snapshot, "fenrus_launcher_selection", "default")},
+        {"fenrus_launcher_follows_shared_profile",
+         jsonBoolValueOr(snapshot, "fenrus_launcher_follows_shared_profile", false)},
+    };
+    const std::string profile_payload = profile_state.dump();
+    const bool profile_sync_satisfied =
+        console_profile_sync_pending_ &&
+        profile_payload == console_profile_sync_payload_;
+    const bool preserve_pending_profile =
+        console_profile_sync_pending_ && !profile_sync_satisfied;
+
+    if (!preserve_pending_profile) {
+        if (const auto it = snapshot.find("default_profile");
+            it != snapshot.end() && it->is_object()) {
+            default_profile_ = launchProfileFromJson(*it);
+        }
     }
     const std::string fenrus_value =
         toLowerCopy(jsonStringValueOr(snapshot, "fenrus_launcher_selection", "default"));
-    if (fenrus_value.empty() || fenrus_value == "default") {
-        fenrus_launcher_override_.reset();
-    } else {
-        fenrus_launcher_override_ = launchPresetFromName(fenrus_value);
+    if (!preserve_pending_profile) {
+        if (fenrus_value.empty() || fenrus_value == "default") {
+            fenrus_launcher_override_.reset();
+        } else {
+            fenrus_launcher_override_ = launchPresetFromName(fenrus_value);
+        }
+        fenrus_launcher_sync_with_shared_profile_ =
+            jsonBoolValueOr(snapshot, "fenrus_launcher_follows_shared_profile", false);
     }
-    fenrus_launcher_sync_with_shared_profile_ =
-        jsonBoolValueOr(snapshot, "fenrus_launcher_follows_shared_profile", false);
 
     remote_status_reason_by_agent_.clear();
     remote_status_by_agent_.clear();
@@ -706,23 +730,6 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         }
     }
 
-    nlohmann::json default_profile_state =
-        jsonObjectValueOr(snapshot, "default_profile");
-    if (default_profile_state.is_object()) {
-        default_profile_state.erase("user_explicit");
-    }
-    nlohmann::json profile_state = {
-        {"team_mode", jsonStringValueOr(snapshot, "team_mode")},
-        {"default_profile", default_profile_state},
-        {"fenrus_launcher_selection",
-         jsonStringValueOr(snapshot, "fenrus_launcher_selection", "default")},
-        {"fenrus_launcher_follows_shared_profile",
-         jsonBoolValueOr(snapshot, "fenrus_launcher_follows_shared_profile", false)},
-    };
-    const std::string profile_payload = profile_state.dump();
-    const bool profile_sync_satisfied =
-        console_profile_sync_pending_ &&
-        profile_payload == console_profile_sync_payload_;
     if (profile_sync_satisfied) {
         console_profile_sync_pending_ = false;
         console_profile_sync_payload_.clear();
@@ -797,6 +804,18 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         console_selection_sync_dirty_ || console_selection_sync_inflight_
             ? console_selection_sync_agent_id_
             : console_last_selected_agent_id_;
+    const unsigned long long now =
+        static_cast<unsigned long long>(GetTickCount64());
+    const std::string automation_locked_selection =
+        now <= automation_terminal_selection_lock_until_tick_
+            ? trimCopy(automation_terminal_selection_lock_)
+            : std::string{};
+    if (automation_locked_selection.empty() &&
+        automation_terminal_selection_lock_until_tick_ != 0 &&
+        now > automation_terminal_selection_lock_until_tick_) {
+        automation_terminal_selection_lock_.clear();
+        automation_terminal_selection_lock_until_tick_ = 0;
+    }
     const bool remote_matches_desired_selection =
         !desired_remote_selection.empty() &&
         trimCopy(next_selected_agent) == desired_remote_selection &&
@@ -844,6 +863,10 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         if (!trimCopy(selected_terminal_agent_id_).empty()) {
             next_selected_terminal = selected_terminal_agent_id_;
         }
+    }
+    if (console_wrapper_mode_ && !automation_locked_selection.empty()) {
+        next_selected_agent = automation_locked_selection;
+        next_selected_terminal = automation_locked_selection;
     }
     if (trimCopy(next_selected_terminal).empty()) {
         if (!trimCopy(next_selected_agent).empty()) {

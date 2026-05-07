@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 
 namespace {
 
@@ -55,6 +56,24 @@ TEST(TaskProjectPathTest, PreservesExactWorkOnlyInDirectoryInsideRepo) {
     const std::string task =
         "Work only in: " + project.string() + "\n\n"
         "Operational coordination only.";
+
+    EXPECT_EQ(team_app::inferTaskProjectPath(task), project.lexically_normal().string());
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+TEST(TaskProjectPathTest, ExplicitFilePathInsideRepoResolvesToContainingDirectory) {
+    const std::filesystem::path root = makeTempRoot("explicit_file");
+    const std::filesystem::path repo = root / "Wizard_Erasmus";
+    const std::filesystem::path project = repo / "fixtures" / "bounded_task";
+    const std::filesystem::path file = project / "notes.md";
+    std::filesystem::create_directories(project);
+    std::filesystem::create_directories(repo / ".git");
+    std::ofstream(file) << "notes";
+
+    const std::string task =
+        "Please inspect " + file.string() + " and continue the work there.";
 
     EXPECT_EQ(team_app::inferTaskProjectPath(task), project.lexically_normal().string());
 

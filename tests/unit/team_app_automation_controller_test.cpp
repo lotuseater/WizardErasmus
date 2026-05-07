@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "team_app/app_window_instance_automation_internal.h"
 #include "team_app/automation_controller.h"
 #include "team_app/platform_utils.h"
 
@@ -913,6 +914,38 @@ TEST(TeamAppAutomationControllerTest, StaleSeqWithoutRecordedResponseReturnsExpl
     });
     ASSERT_NE(it, events.end());
     EXPECT_EQ(it->value("seq", -1), 5);
+}
+
+TEST(TeamAppAutomationControllerTest, ProxyCommandSequenceDoesNotRegressAfterResponseCompaction) {
+    ScopedTempDir sandbox("wizard_team_app_proxy_seq_floor");
+    const std::filesystem::path cmd_path = sandbox.path() / "cmd.json";
+    const std::filesystem::path resp_path = sandbox.path() / "resp.jsonl";
+    const std::filesystem::path events_path = sandbox.path() / "events.jsonl";
+
+    writeFile(resp_path, json{{"seq", 42}, {"status", "ok"}}.dump() + "\n");
+    writeFile(cmd_path, json{{"seq", 43}, {"cmd", "inspect"}}.dump());
+
+    team_app::instance_automation::ActiveTeamAppInstance instance;
+    instance.cmd_path = cmd_path;
+    instance.resp_path = resp_path;
+    instance.events_path = events_path;
+
+    json response;
+    std::string error;
+    const bool ok = team_app::instance_automation::sendAutomationCommandToInstance(
+        instance,
+        json{{"cmd", "snapshot_light"}},
+        1,
+        response,
+        error);
+
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(error, "timed out waiting for target instance response");
+
+    const json command = loadJsonFile(cmd_path);
+    const long long seq = command.value("seq", 0LL);
+    EXPECT_GT(seq, 1'000'000'000'000LL);
+    EXPECT_GT(seq, 43);
 }
 
 TEST(TeamAppAutomationControllerTest, InspectUsesLightweightSnapshotWhenHeavyViewsAreDisabled) {

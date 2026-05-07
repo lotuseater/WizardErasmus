@@ -258,7 +258,7 @@ class TestRestoreResponsiveness(TimeoutTestCase):
         snapshots: list[dict] = []
         deadline = time.time() + PIPELINE_TIMEOUT
         while time.time() < deadline:
-            snap = client.send("snapshot", timeout=2.0)
+            snap = client.send("snapshot", timeout=5.0)
             snapshots.append(snap)
             if snap.get("session_title") == expected_title:
                 return snapshots

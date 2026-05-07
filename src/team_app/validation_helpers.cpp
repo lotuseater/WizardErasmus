@@ -60,7 +60,22 @@ ValidationVerdict parseValidationVerdict(std::string text) {
         }
 
         if (!key.empty() && key != "verdict") {
-            continue;
+            const std::string lower = toLowerCopy(trimmed);
+            size_t verdict_pos = lower.find("verdict:");
+            size_t marker_len = std::string("verdict:").size();
+            if (verdict_pos == std::string::npos) {
+                verdict_pos = lower.find("verdict|");
+                marker_len = std::string("verdict|").size();
+            }
+            if (verdict_pos == std::string::npos) {
+                continue;
+            }
+            key = "verdict";
+            detail = toLowerCopy(trimCopy(trimmed.substr(verdict_pos + marker_len)));
+        }
+        while (!detail.empty() &&
+               (detail.back() == '.' || detail.back() == ';' || detail.back() == ',')) {
+            detail.pop_back();
         }
 
         if (detail == "pass with notes") {

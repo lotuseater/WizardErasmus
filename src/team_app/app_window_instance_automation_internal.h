@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -343,6 +344,91 @@ inline long long maxCommandSeq(const std::filesystem::path& command_path) {
     }
 }
 
+inline long long maxAutomationEventSeq(const std::filesystem::path& events_path) {
+    long long max_seq = 0;
+    std::ifstream input(events_path, std::ios::binary);
+    if (!input) {
+        return max_seq;
+    }
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        try {
+            const json payload = json::parse(line);
+            if (payload.value("type", std::string()) != "automation_command_start") {
+                continue;
+            }
+            max_seq = std::max(max_seq, payload.value("seq", 0LL));
+        } catch (...) {
+        }
+    }
+    return max_seq;
+}
+
+inline long long automationSequenceFloor() {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+}
+
+class AutomationCommandFileLock {
+public:
+    AutomationCommandFileLock() = default;
+    AutomationCommandFileLock(const AutomationCommandFileLock&) = delete;
+    AutomationCommandFileLock& operator=(const AutomationCommandFileLock&) = delete;
+    ~AutomationCommandFileLock() {
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            if (locked_) {
+                OVERLAPPED overlapped{};
+                UnlockFileEx(handle_, 0, 1, 0, &overlapped);
+            }
+            CloseHandle(handle_);
+        }
+    }
+
+    bool acquire(const std::filesystem::path& command_path,
+                 DWORD timeout_ms,
+                 std::string& error) {
+        std::error_code ec;
+        std::filesystem::create_directories(command_path.parent_path(), ec);
+        std::filesystem::path lock_path = command_path;
+        lock_path += ".lock";
+        const unsigned long long deadline = GetTickCount64() + timeout_ms;
+        while (GetTickCount64() < deadline) {
+            if (handle_ == INVALID_HANDLE_VALUE) {
+                handle_ = CreateFileW(lock_path.wstring().c_str(),
+                                      GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr,
+                                      OPEN_ALWAYS,
+                                      FILE_ATTRIBUTE_TEMPORARY,
+                                      nullptr);
+            }
+            if (handle_ != INVALID_HANDLE_VALUE) {
+                OVERLAPPED overlapped{};
+                if (LockFileEx(handle_,
+                               LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                               0,
+                               1,
+                               0,
+                               &overlapped)) {
+                    locked_ = true;
+                    return true;
+                }
+            }
+            Sleep(25);
+        }
+        error = "timed out waiting for automation command lock";
+        return false;
+    }
+
+private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    bool locked_ = false;
+};
+
 inline bool writeCommandAtomically(const std::filesystem::path& command_path,
                                    const json& payload,
                                    std::string& error) {
@@ -445,8 +531,15 @@ inline bool sendAutomationCommandToInstance(const ActiveTeamAppInstance& instanc
         }
     }
     std::lock_guard<std::mutex> lock(*instance_mutex);
+    AutomationCommandFileLock file_lock;
+    if (!file_lock.acquire(instance.cmd_path, timeout_ms, error)) {
+        return false;
+    }
+    const long long previous_seq = std::max(
+        std::max(maxResponseSeq(instance.resp_path), maxCommandSeq(instance.cmd_path)),
+        maxAutomationEventSeq(instance.events_path));
     const long long next_seq =
-        std::max(maxResponseSeq(instance.resp_path), maxCommandSeq(instance.cmd_path)) + 1LL;
+        std::max(previous_seq + 1LL, automationSequenceFloor());
     json command = command_without_seq;
     command["seq"] = next_seq;
     if (!writeCommandAtomically(instance.cmd_path, command, error)) {

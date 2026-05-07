@@ -494,7 +494,7 @@ def test_ready_prompt_ignores_full_width_private_use_residue():
 
     assert clock.now == 60.0
     assert loop.last_event == "prompt_idle_injected"
-    assert [text for _, text in injections] == ["ctrl+u", "go on"]
+    assert [text for _, text in injections] == ["go on"]
 
 
 def test_ready_prompt_ignores_drifting_blank_residue_rows():
@@ -526,7 +526,7 @@ def test_ready_prompt_ignores_drifting_blank_residue_rows():
 
     assert clock.now == 60.0
     assert loop.last_event == "prompt_idle_injected"
-    assert [text for _, text in injections] == ["ctrl+u", "go on"]
+    assert [text for _, text in injections] == ["go on"]
 
 
 def test_ready_prompt_ignores_running_word_above_prompt():
@@ -578,6 +578,110 @@ def test_working_status_timer_drift_does_not_block_stale_prompt_nudge():
     assert clock.now == 60.0
     assert loop.last_event == "prompt_idle_injected"
     assert [text for _, text in injections] == ["ctrl+u", "go on"]
+
+
+def test_prompt_tip_is_not_treated_as_user_text():
+    snapshot = """\
+◦ Working (2m 53s • esc to interrupt)
+
+› Use /skills to list available skills
+
+  gpt-5.5 xhigh · ~\\Documents\\GitHub\\open_ai\\codex
+"""
+    loop, clock, injections = _make_loop(
+        snapshots=[snapshot] * 8,
+        period=60.0,
+        menu_detector=default_menu_detector,
+        prompt_idle_timeout=10.0,
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+    )
+
+    loop.run(max_ticks=6)
+
+    assert clock.now == 60.0
+    assert loop.last_event == "prompt_idle_injected"
+    assert [text for _, text in injections] == ["go on"]
+
+
+def test_reset_output_is_not_dropped_as_footer_noise():
+    before = """\
+Previous output
+
+›
+
+  gpt-5.5 xhigh · ~\\Documents\\GitHub\\AutoEarn
+"""
+    after = """\
+Previous output
+error: git reset failed
+
+›
+
+  gpt-5.5 xhigh · ~\\Documents\\GitHub\\AutoEarn
+"""
+
+    assert (
+        iwl._normalize_snapshot_for_change_detection(after)
+        != iwl._normalize_snapshot_for_change_detection(before)
+    )
+    assert "git reset failed" in iwl._normalize_snapshot_for_change_detection(after)
+
+
+def test_reset_footer_hint_is_still_dropped_as_status_noise():
+    snapshot = """\
+Previous output
+
+›
+
+  tab to queue message · reset
+"""
+
+    assert iwl._normalize_snapshot_for_change_detection(snapshot) == "Previous output\n›"
+
+
+def test_queued_go_on_during_active_work_waits_then_submits_once():
+    keys: list[str] = []
+    snapshot = """\
+• Running python scripts/check_service_sprint_sales_pipeline.py
+
+◦ Working (47s • esc to interrupt)
+
+› go on
+
+  tab to queue message · Plan mode
+"""
+    loop, clock, injections = _make_loop(
+        snapshots=[snapshot] * 20,
+        period=60.0,
+        menu_detector=default_menu_detector,
+        prompt_idle_timeout=10.0,
+        prompt_clear_keys=DEFAULT_PROMPT_CLEAR_KEYS,
+        press_keys=keys.append,
+    )
+
+    loop.run(max_ticks=6)
+
+    assert clock.now == 60.0
+    assert loop.last_event == "prompt_idle_injected"
+    assert keys == ["{ENTER}"]
+    assert injections == []
+    assert loop.nudge_count == 1
+
+
+def test_nudge_cooldown_prevents_prompt_idle_spam():
+    snapshot = "Codex ready\nType your message\n› "
+    loop, clock, injections = _make_loop(
+        snapshots=[snapshot] * 30,
+        period=300.0,
+        menu_detector=default_menu_detector,
+        prompt_idle_timeout=60.0,
+    )
+
+    loop.run(max_ticks=8)
+
+    assert clock.now == 120.0
+    assert [text for _, text in injections] == ["go on"]
+    assert loop.last_event == "nudge_cooldown_wait"
 
 
 def test_stale_working_status_above_prompt_allows_full_period_nudge():
@@ -690,7 +794,7 @@ def test_right_margin_glyph_drift_does_not_reset_stale_prompt_timer():
     loop.run(max_ticks=1)
 
     assert loop.last_event == "prompt_idle_injected"
-    assert keys == ["ctrl+u"]
+    assert keys == []
     assert injections == ["go on"]
 
 
@@ -812,7 +916,7 @@ def test_nudge_clears_stale_prompt_text_before_typing_go_on():
     assert injections == ["/plan", "go on"]
 
 
-def test_prompt_text_tip_is_cleared_only_after_idle_timeout():
+def test_prompt_text_tip_is_ignored_after_idle_timeout():
     clock = FakeClock()
     injections: list[str] = []
     keypresses: list[str] = []
@@ -831,7 +935,7 @@ def test_prompt_text_tip_is_cleared_only_after_idle_timeout():
     loop.run(max_ticks=1)
 
     assert clock.now == 60.5
-    assert keypresses == ["ctrl+u"]
+    assert keypresses == []
     assert injections == ["/plan", "go on"]
 
 
@@ -855,7 +959,7 @@ def test_nudge_submits_loop_owned_prompt_text_without_retyping():
     assert injections == []
 
 
-def test_nudge_clears_loop_owned_prompt_text_during_active_work():
+def test_nudge_submits_loop_owned_prompt_text_after_stale_active_work():
     clock = FakeClock()
     injections: list[str] = []
     keypresses: list[str] = []
@@ -877,7 +981,7 @@ def test_nudge_clears_loop_owned_prompt_text_during_active_work():
 
     loop.run(max_ticks=6)
 
-    assert keypresses == ["ctrl+u"]
+    assert keypresses == ["{ENTER}"]
     assert injections == []
     assert loop.last_event == "prompt_idle_injected"
 
@@ -2394,7 +2498,7 @@ def test_maybe_send_initial_nudge_sends_plan_prefix_then_nudge():
     assert sleeps == [0.5]
 
 
-def test_maybe_send_initial_nudge_waits_when_prompt_text_is_visible():
+def test_maybe_send_initial_nudge_ignores_prompt_tip():
     injections: list[str] = []
     keypresses: list[str] = []
 
@@ -2407,9 +2511,9 @@ def test_maybe_send_initial_nudge_waits_when_prompt_text_is_visible():
         sleep_fn=lambda _seconds: None,
     )
 
-    assert sent is False
+    assert sent is True
     assert keypresses == []
-    assert injections == []
+    assert injections == ["/plan", "go on"]
 
 
 def test_maybe_send_initial_nudge_waits_on_codex_welcome_suggestion():
@@ -4105,7 +4209,7 @@ def test_build_wizard_pwsh_injector_writes_via_client_factory():
     assert calls == [("go on", True)]
 
 
-def test_build_wizard_pwsh_injector_clears_queued_nudge_during_active_work():
+def test_build_wizard_pwsh_injector_keeps_queued_nudge_during_active_work():
     calls: list[tuple[str, bool]] = []
 
     class FakeClient:
@@ -4126,7 +4230,7 @@ def test_build_wizard_pwsh_injector_clears_queued_nudge_during_active_work():
 
     assert inject is not None
     assert inject("go on") is True
-    assert calls == [("go on", True), ("\x15", False)]
+    assert calls == [("go on", True)]
 
 
 def test_build_wizard_pwsh_injector_clears_repeated_queued_nudge():
@@ -4319,7 +4423,7 @@ def test_build_wizard_pwsh_injector_keeps_polling_mixed_working_prompt():
     )
     assert inject is not None
     assert inject("go on") is True
-    assert calls == [("go on", True), ("\x15", False)]
+    assert calls == [("go on", True)]
 
 
 def test_build_wizard_pwsh_injector_returns_false_when_submit_leaves_prompt_queued():
@@ -4528,9 +4632,9 @@ def test_freshness_probe_zero_when_history_count_changes():
 
     probe = iwl._build_pwsh_freshness_probe(123, client_factory=lambda _: FakeClient())
     assert probe is not None
-    # First call seeds the baseline; returns whatever lastRequestAt says.
+    # First call seeds the baseline. Controller-side lastRequestAt is ignored.
     age1 = probe(None)
-    assert age1 is not None and age1 > 1_000_000  # year-2020 timestamp is way in the past
+    assert age1 is None
     # Now advance the history; second call must report 0.0.
     state["history"] = 7
     age2 = probe(None)
@@ -4564,10 +4668,9 @@ def test_freshness_probe_returns_none_on_pipe_error():
     assert probe(None) is None
 
 
-def test_freshness_probe_returns_age_from_last_request_at():
-    """When neither history nor buffer changed, the probe returns
-    `now - lastRequestAt` so the silent-tick gate can compare to
-    `period`."""
+def test_freshness_probe_ignores_controller_last_request_at():
+    """Controller reads/status calls update lastRequestAt, so it must not
+    suppress a real idle nudge when history and buffer are unchanged."""
     fixed_now = datetime(2026, 4, 28, 12, 0, 0, tzinfo=ZoneInfo("UTC")).timestamp()
 
     class FakeClient:
@@ -4585,7 +4688,7 @@ def test_freshness_probe_returns_age_from_last_request_at():
     assert probe is not None
     probe(None)  # seed
     age = probe(None)
-    assert 290.0 <= age <= 310.0  # ~300s
+    assert age is None
 
 
 def test_idle_loop_freshness_probe_suppresses_silent_nudge():

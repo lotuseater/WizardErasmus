@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "team_workflow_controller_test_support.h"
+#include "team_workflow_controller_internal.h"
 
 namespace {
 
@@ -926,6 +927,89 @@ TEST(TeamWorkflowControllerTest,
 }
 
 TEST(TeamWorkflowControllerTest,
+     HandleCompletedPromptAcceptsExactSharedFileCommandWithRepeatedLineOptions) {
+    const auto fixture_dir = makeArtifactFixtureDir("accepts_exact_shared_file_command_lines");
+    {
+        std::ofstream output(fixture_dir / "story_dialog.txt", std::ios::binary);
+        ASSERT_TRUE(output.good());
+        output << "Explorer: The bridge has vanished.\n"
+               << "Explorer: Lanterns on water mean someone crossed at dusk.\n"
+               << "Explorer: I see fresh footprints beyond the reeds.\n";
+    }
+
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Work only in: " + pathUtf8(fixture_dir) + "\n\n"
+        "Full mode. Return only a short plan that starts with `WORKER_COUNT: 5`.\n"
+        "Operational coordination only. No coding, no repo exploration, no extra helper scripts.\n"
+        "`append_dialog_line.py` already exists and must stay unchanged.\n"
+        "All five workers must be used.\n"
+        "Each worker runs exactly its mapped command once; each command appends that worker's three assigned lines.\n"
+        "Keep this exact mapping:\n"
+        "1: story_dialog.txt => `python append_dialog_line.py --file \"story_dialog.txt\" --worker-id 1 --line \"Explorer: The bridge has vanished.\" --line \"Explorer: Lanterns on water mean someone crossed at dusk.\" --line \"Explorer: I see fresh footprints beyond the reeds.\"`\n"
+        "Keep the file to exactly fifteen non-empty lines total.\n";
+    wf.target_project_path = pathUtf8(fixture_dir);
+    wf.active_worker_count = 5;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+        makeAgent("worker-2", "Worker 2", "worker", "waiting"),
+    };
+    wf.worker_subplan_states["worker-1"].assignment =
+        "Worker 1\n"
+        "- Target file: `story_dialog.txt`\n"
+        "- Command: `python append_dialog_line.py --file \"story_dialog.txt\" --worker-id 1 --line \"Explorer: The bridge has vanished.\" --line \"Explorer: Lanterns on water mean someone crossed at dusk.\" --line \"Explorer: I see fresh footprints beyond the reeds.\"`";
+    wf.worker_subplan_states["worker-1"].plan =
+        "EXECUTION_MODE: DIRECT\n"
+        "Run the exact mapped command once and report the concrete artifact facts.";
+    wf.worker_subplan_states["worker-1"].execute_directly = true;
+
+    Workstream ws;
+    ws.id = "workstream-2";
+    ws.agent_id = "worker-1";
+    ws.meta.status = "working";
+    wf.workstreams[ws.id] = ws;
+
+    ASSERT_TRUE(team_app::isExactCommandOperationalTask(wf));
+    const auto parsed_lines = team_app::extractCommandOptionValuesLocal(
+        wf.worker_subplan_states["worker-1"].assignment + "\n" +
+            wf.worker_subplan_states["worker-1"].plan,
+        "--line");
+    ASSERT_EQ(parsed_lines.size(), 3u);
+    EXPECT_EQ(parsed_lines[0], "Explorer: The bridge has vanished.");
+    EXPECT_EQ(parsed_lines[1], "Explorer: Lanterns on water mean someone crossed at dusk.");
+    EXPECT_EQ(parsed_lines[2], "Explorer: I see fresh footprints beyond the reeds.");
+    ASSERT_TRUE(team_app::buildRecoveredWorkerResultFromArtifact(
+        wf, "worker-1", wf.worker_subplan_states["worker-1"], 0));
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "worker-1",
+        "worker-1-task-1",
+        "`story_dialog.txt`\n"
+        "- Append command: succeeded\n"
+        "- Script output count: `3`\n"
+        "- File line count: `3`\n"
+        "- Last line: `Explorer: I see fresh footprints beyond the reeds.`\n"
+        "- Timestamp: `2026-05-06T18:51:18.6607804+03:00`\n"
+        "- SHA256: `57C53A6F6BED36964280EDB64B09390C9C375D02F216EA8A89288BB44080223A`\n");
+
+    EXPECT_TRUE(wf.worker_finished["worker-1"]);
+    EXPECT_TRUE(wf.workstreams["workstream-2"].accepted);
+    EXPECT_EQ(wf.workstreams["workstream-2"].meta.status, "approved");
+    EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-1"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "done");
+}
+
+TEST(TeamWorkflowControllerTest,
      HandleCompletedPromptAcceptsSerialSharedFileContributionWhenArtifactMatchesOwnedProgress) {
     const auto fixture_dir = makeArtifactFixtureDir("accepts_serial_shared_file_artifact");
     {
@@ -1368,6 +1452,77 @@ TEST(TeamWorkflowControllerTest,
         }
     }
     EXPECT_TRUE(saw_repair);
+}
+
+TEST(TeamWorkflowControllerTest,
+     RepairInconsistentAgentStatesPromotesExtendedSharedFileArtifactProgress) {
+    const auto fixture_dir = makeArtifactFixtureDir("repairs_extended_shared_file_artifact_state");
+    {
+        std::ofstream output(fixture_dir / "story_dialog.txt", std::ios::binary);
+        ASSERT_TRUE(output.good());
+        for (int index = 1; index <= 15; ++index) {
+            output << "Line " << index << "\n";
+        }
+    }
+
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Work only in: " + pathUtf8(fixture_dir) + "\n\n"
+        "Full mode. Return only a short plan that starts with `WORKER_COUNT: 5`.\n"
+        "Create `story_dialog.txt` in the working directory.\n"
+        "Write a coherent fifteen-line dialog: three rounds where workers 1-5 each contribute one line in turn.\n"
+        "Each worker writes exactly three assigned lines from a distinct perspective.\n"
+        "Keep the file to exactly fifteen non-empty lines total.\n"
+        "Fenrus should keep the explicit five-worker turn-taking structure unless a worker assignment is missing or contradictory.\n";
+    wf.target_project_path = pathUtf8(fixture_dir);
+    wf.active_worker_count = 5;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "awaiting_review"),
+    };
+    wf.worker_finished["worker-1"] = false;
+
+    wf.worker_subplan_states["worker-1"].assignment =
+        "Worker 1 owns lines 1, 6, and 11 in story_dialog.txt.";
+    wf.worker_subplan_states["worker-1"].plan =
+        "EXECUTION_MODE: DIRECT\n"
+        "Run `python append_dialog_line.py --file \"story_dialog.txt\" --line-number 1 --line \"Line 1\"`\n"
+        "Run `python append_dialog_line.py --file \"story_dialog.txt\" --line-number 6 --line \"Line 6\"`\n"
+        "Run `python append_dialog_line.py --file \"story_dialog.txt\" --line-number 11 --line \"Line 11\"`";
+    wf.worker_subplan_states["worker-1"].execute_directly = true;
+
+    Workstream ws;
+    ws.id = "workstream-2";
+    ws.agent_id = "worker-1";
+    ws.assignment = wf.worker_subplan_states["worker-1"].assignment;
+    ws.execution_contract = wf.worker_subplan_states["worker-1"].plan;
+    ws.meta.status = "reviewing";
+    ws.accepted = false;
+    wf.workstreams[ws.id] = ws;
+    wf.last_completed_response["worker-1"] = "Worker 1 completed lines 1, 6, and 11.";
+
+    CompletionReviewState review;
+    review.primary_reviewer = "fenrus";
+    review.primary_review_complete = false;
+    wf.completion_review_states["worker-1"] = review;
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.ensureCriticalReviewTurnsActive();
+
+    EXPECT_TRUE(recovered);
+    EXPECT_TRUE(wf.worker_finished["worker-1"]);
+    EXPECT_TRUE(wf.workstreams["workstream-2"].accepted);
+    EXPECT_EQ(wf.workstreams["workstream-2"].meta.status, "approved");
+    EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-1"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "done");
 }
 
 TEST(TeamWorkflowControllerTest,

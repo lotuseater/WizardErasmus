@@ -636,6 +636,39 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return 0;
+    case WM_CONSOLE_RESTORE_COMPLETE:
+        if (lp) {
+            std::unique_ptr<ConsoleRestoreCompletion> completion(
+                reinterpret_cast<ConsoleRestoreCompletion*>(lp));
+            if (completion->request_id != restore_request_generation_) {
+                return 0;
+            }
+            restore_in_progress_ = false;
+            if (completion->restored) {
+                console_post_restore_inspect_grace_until_tick_ =
+                    static_cast<unsigned long long>(GetTickCount64()) + 15000ULL;
+            }
+            const std::string restore_timing_detail =
+                "section=restore_load | ms=" + std::to_string(completion->elapsed_ms) +
+                " | wrapper path=" + completion->state_path.string();
+            appendRunLogEvent("ui_timing", restore_timing_detail);
+            if (completion->restored) {
+                appendRunLogEvent(
+                    "ui_timing",
+                    "section=restore_apply | ms=" + std::to_string(completion->elapsed_ms) +
+                        " | wrapper path=" + completion->state_path.string());
+                console_force_ui_apply_ = true;
+                setStatusText(0, L"Restored in console runtime");
+                PostMessageW(hwnd_, WM_DEFERRED_CONSOLE_UI_APPLY, 0, 0);
+            } else {
+                setStatusText(0, L"Restore failed");
+                addChatLine(L"System",
+                            L"Restore failed in console runtime.\n" +
+                                toWide(completion->error),
+                            kErrorColor);
+            }
+        }
+        return 0;
     case WM_PERSIST_COMPLETE:
         if (lp) {
             std::unique_ptr<unsigned long long> generation(

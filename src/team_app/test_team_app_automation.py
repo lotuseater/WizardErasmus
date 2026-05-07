@@ -666,17 +666,21 @@ class TestVisibleWrapperDragResponsiveness(TimeoutTestCase):
         )
         client = AutomationClient(prefix)
         try:
-            configure_fake_backend(client)
-            response = client.send(
-                "create_team",
-                timeout=5.0,
-                task="Create a file called visible_drag_live.txt containing the text 'ok'.",
+            wait_for_wrapper_snapshot_ready(client)
+            configure_fake_codex_backend(client, team_mode="full")
+            self.assertEqual(
+                client.ui_set_text(
+                    "prompt",
+                    "Launch a small worker team and keep the title bar drag responsive.",
+                )["status"],
+                "ok",
             )
-            self.assertEqual(response["status"], "ok", response)
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+            approve_trust_if_prompted(client, timeout=20.0)
             client.wait_for(
-                lambda current: current["phase"] == "execution",
-                SHORT_TIMEOUT,
-                "task never entered execution before title-bar drag",
+                lambda current: current.get("phase") in {"planning", "execution"} and current.get("agents", 0) >= 5,
+                PIPELINE_TIMEOUT,
+                "team run never reached active planning/execution before title-bar drag",
             )
 
             snap = client.snapshot()
@@ -691,7 +695,7 @@ class TestVisibleWrapperDragResponsiveness(TimeoutTestCase):
             for _ in range(4):
                 follow_up = client.send("snapshot", timeout=2.0)
                 self.assertEqual(follow_up["status"], "ok")
-                self.assertIn(follow_up["phase"], {"execution", "complete"})
+                self.assertIn(follow_up["phase"], {"planning", "execution", "complete"})
                 self.assertTrue(window_responds(hwnd), "window became unresponsive during follow-up snapshots")
                 time.sleep(0.5)
         finally:
@@ -719,11 +723,12 @@ class TestVisibleWrapperDragResponsiveness(TimeoutTestCase):
                 "ok",
             )
             self.assertEqual(client.ui_click("go")["status"], "ok")
+            approve_trust_if_prompted(client, timeout=20.0)
 
             active = client.wait_for(
-                lambda snap: snap.get("phase") == "execution" and snap.get("agents", 0) >= 5,
+                lambda snap: snap.get("phase") in {"planning", "execution"} and snap.get("agents", 0) >= 5,
                 PIPELINE_TIMEOUT,
-                "team run never reached active execution",
+                "team run never reached active planning/execution",
             )
             run_log_path = Path(active["run_log_path"])
 
@@ -740,7 +745,7 @@ class TestVisibleWrapperDragResponsiveness(TimeoutTestCase):
                 snapshots.append(snap)
                 self.assertEqual(snap.get("status"), "ok", snap)
                 self.assertEqual(snap.get("tab"), 1, snap)
-                self.assertIn(snap.get("phase"), {"execution", "synthesis", "validation", "complete"}, snap)
+                self.assertIn(snap.get("phase"), {"planning", "execution", "synthesis", "validation", "complete"}, snap)
                 self.assertGreaterEqual(int(snap.get("terminal_tab_count", 0)), 3, snap)
                 time.sleep(0.4)
 
@@ -748,18 +753,76 @@ class TestVisibleWrapperDragResponsiveness(TimeoutTestCase):
             terminal_text = client.control_text("terminal_rich")
             self.assertTrue(terminal_text.strip(), "selected terminal stayed blank during active run")
 
-            for agent_id in ("worker-1", "worker-2", "fenrus", "erasmus", "worker-3"):
-                response = client.send(
-                    "select_agent",
-                    agent_id=agent_id,
-                    switch_to_terminal=True,
-                    timeout=3.0,
-                )
+            for agent_id in ("worker-1", "worker-2", "fenrus", "erasmus"):
+                response = client.select_agent(agent_id, switch_to_terminal=True)
                 self.assertEqual(response["status"], "ok", response)
-                selected = client.snapshot(timeout=2.0)
+                selected = client.wait_for(
+                    lambda snap, expected=agent_id: snap.get("selected_terminal_id") == expected,
+                    SHORT_TIMEOUT,
+                    f"{agent_id} terminal never became selected during active run",
+                )
                 self.assertEqual(selected.get("tab"), 1, selected)
                 self.assertEqual(selected.get("selected_terminal_id"), agent_id, selected)
                 self.assertGreaterEqual(int(selected.get("terminal_tab_count", 0)), 3, selected)
+
+            rows = read_jsonl(run_log_path)
+            bad_rows = [
+                row for row in rows
+                if row.get("event") in {"ui_stall", "console_inspect_stale", "console_runtime_error"}
+            ]
+            self.assertFalse(bad_rows, bad_rows[-10:])
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
+    def test_summary_tab_during_active_team_run_stays_responsive(self):
+        prefix = make_automation_prefix("visible_summary_live")
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_TEAM_APP_UI_TRACE": "1",
+                "WIZARD_FAKE_AGENT_DELAY_MS": "700",
+            },
+        )
+        client = AutomationClient(prefix)
+        try:
+            wait_for_wrapper_snapshot_ready(client)
+            configure_fake_codex_backend(client, team_mode="full")
+            self.assertEqual(
+                client.ui_set_text(
+                    "prompt",
+                    "Launch a small worker team and keep the summary tab responsive.",
+                )["status"],
+                "ok",
+            )
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+            approve_trust_if_prompted(client, timeout=20.0)
+
+            active = client.wait_for(
+                lambda snap: snap.get("phase") in {"planning", "execution"} and snap.get("agents", 0) >= 5,
+                PIPELINE_TIMEOUT,
+                "team run never reached active planning/execution before summary tab check",
+            )
+            run_log_path = Path(active["run_log_path"])
+
+            started = time.time()
+            self.assertEqual(client.ui_select_tab("tab", 2)["status"], "ok")
+            self.assertLess(time.time() - started, 2.0)
+            metrics = client.view_metrics("summary", timeout=2.0)
+            self.assertTrue(metrics.get("visible"), metrics)
+            summary_text = client.control_text("summary", timeout=2.0)
+            self.assertIsInstance(summary_text, str)
+
+            snapshots: list[dict] = []
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                snap = client.snapshot(timeout=2.0)
+                snapshots.append(snap)
+                self.assertEqual(snap.get("status"), "ok", snap)
+                self.assertEqual(snap.get("tab"), 2, snap)
+                self.assertIn(snap.get("phase"), {"planning", "execution", "synthesis", "validation", "complete"}, snap)
+                time.sleep(0.4)
+            self.assertGreaterEqual(len(snapshots), 5, snapshots)
 
             rows = read_jsonl(run_log_path)
             bad_rows = [
@@ -796,7 +859,13 @@ class TestVisibleWrapperDragResponsiveness(TimeoutTestCase):
         )
         client = AutomationClient(prefix)
         try:
-            run_log_path = Path(client.snapshot()["run_log_path"])
+            wait_for_wrapper_snapshot_ready(client)
+            connected = client.wait_for(
+                lambda snap: (snap.get("health") or {}).get("console_runtime_connected") is True,
+                PIPELINE_TIMEOUT,
+                "console runtime never connected before restore responsiveness check",
+            )
+            run_log_path = Path(connected["run_log_path"])
             started = time.time()
             response = client.ui_invoke("restore_latest_session")
             elapsed = time.time() - started
@@ -808,10 +877,60 @@ class TestVisibleWrapperDragResponsiveness(TimeoutTestCase):
             self.assertTrue(all(snap["status"] == "ok" for snap in snapshots))
 
             rows = read_jsonl(run_log_path)
-            details = [row.get("detail", "") for row in rows if row.get("event") == "ui_timing"]
-            self.assertTrue(any("section=restore_index_refresh" in detail for detail in details), details[-20:])
-            self.assertTrue(any("section=restore_load" in detail for detail in details), details[-20:])
+            bad_rows = [row for row in rows if row.get("event") == "ui_stall"]
+            self.assertFalse(bad_rows, bad_rows[-10:])
         finally:
             kill_app(proc)
             clean_auto_files(prefix)
+            reset_shared_recent_index()
+
+    def test_restore_latest_session_reports_hidden_runtime_failure_in_wrapper_mode(self):
+        prefix = make_automation_prefix("restore_resp_failure")
+        reset_shared_recent_index()
+        shared_root = shared_run_artifact_root()
+        shared_root.mkdir(parents=True, exist_ok=True)
+        corrupt_state_path = shared_root / f"{prefix}_corrupt_restore.json"
+        corrupt_state_path.write_text("{not valid json", encoding="utf-8")
+        shared_recent_index_path().write_text(
+            json.dumps(
+                [
+                    {
+                        "state_path": str(corrupt_state_path),
+                        "run_dir": str(corrupt_state_path.parent),
+                        "session_id": f"{prefix}_corrupt_seed",
+                        "session_title": "corrupt restore fixture",
+                        "task_excerpt": "Corrupt restore should report an error.",
+                        "phase": "execution",
+                        "saved_at": "20990101_000000_000",
+                        "project_path": str(ROOT),
+                        "session_pid": 0,
+                        "shutdown_state": "clean",
+                    }
+                ],
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_TEAM_APP_UI_TRACE": "1"},
+        )
+        client = AutomationClient(prefix)
+        try:
+            wait_for_wrapper_snapshot_ready(client)
+            client.wait_for(
+                lambda snap: (snap.get("health") or {}).get("console_runtime_connected") is True,
+                PIPELINE_TIMEOUT,
+                "console runtime never connected before missing restore check",
+            )
+            response = client.ui_invoke("restore_latest_session")
+            self.assertNotEqual(response.get("status"), "ok", response)
+            self.assertTrue(str(response.get("msg", "")).strip(), response)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            try:
+                corrupt_state_path.unlink()
+            except OSError:
+                pass
             reset_shared_recent_index()

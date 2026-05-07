@@ -15,6 +15,7 @@ cmake-build-*/
 .vscode/
 .idea/
 .cache/
+.claude/scheduled_tasks.lock
 *.user
 *.suo
 
@@ -59,6 +60,9 @@ data/first_moves/
 data/first_moves_logic_overlay.json
 data/first_moves_embeddings.npy
 data/first_moves_embedding_meta.json
+data/first_moves_refresh.lock
+data/first_moves_refresh_status.json
+data/first_moves_logic_overlay_refresh_status.json
 data/runtime/
 data/session_state.json
 data/cache_stats.json

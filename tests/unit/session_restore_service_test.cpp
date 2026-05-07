@@ -698,6 +698,66 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateReclassifiesStaleRunningSnapshot
     EXPECT_EQ(restored->wf.last_activity_event, "restored");
 }
 
+TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesReclassifiesStaleRunningIndexEntryAsAbrupt) {
+    const auto dir = uniqueTempDir("wizard_session_restore_recent_stale_running");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto run_dir = dir / "runs" / "session";
+    const auto state_path = run_dir / "session_restore.json";
+    std::filesystem::create_directories(run_dir);
+
+    const json state_payload = {
+        {"current_task", "Inspect stale recent session"},
+        {"session_id", "stale-recent-session"},
+        {"session_title", "Stale Recent Session"},
+        {"phase", "execution"},
+        {"saved_at", "20260506_090000"},
+        {"target_project_path", "C:/repo/team"},
+        {"run_artifact_dir", run_dir.string()},
+        {"shutdown_state", "running"},
+        {"session_pid", 999999999u},
+    };
+    {
+        std::ofstream output(state_path, std::ios::binary);
+        ASSERT_TRUE(output.is_open());
+        output << state_payload.dump(2);
+    }
+
+    const json recent = json::array({
+        {
+            {"state_path", state_path.string()},
+            {"run_dir", run_dir.string()},
+            {"session_id", "stale-recent-session"},
+            {"session_title", "Stale Recent Session"},
+            {"task_excerpt", "Inspect stale recent session"},
+            {"phase", "execution"},
+            {"saved_at", "20260506_090000"},
+            {"project_path", "C:/repo/team"},
+            {"shutdown_state", "running"},
+            {"session_pid", 999999999u},
+        },
+    });
+    {
+        std::ofstream output(dir / "recent_sessions.json", std::ios::binary);
+        ASSERT_TRUE(output.is_open());
+        output << recent.dump(2);
+    }
+
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState refresh_wf;
+    bool fallback_scanned = false;
+    service.refreshRecentRestoreEntries({
+        .wf = refresh_wf,
+        .recent_restore_fallback_scanned = fallback_scanned,
+        .derive_session_title = [](const std::string& task, const std::string&) {
+            return task;
+        },
+    });
+
+    ASSERT_EQ(refresh_wf.recent_restore_entries.size(), 1u);
+    EXPECT_EQ(refresh_wf.recent_restore_entries.front().session_id, "stale-recent-session");
+    EXPECT_EQ(refresh_wf.recent_restore_entries.front().shutdown_state, "abrupt");
+}
+
 TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) {
     team_app::SessionRestoreService service;
     team_app::TeamWorkflowState wf;

@@ -291,6 +291,7 @@ bool AppWindow::automationSelectTab(const std::string& control, int index, std::
         error = "tab index out of range";
         return false;
     }
+    deferred_automation_tab_index_ = index;
     TabCtrl_SetCurSel(hwnd, index);
     automation_terminal_render_cooldown_until_tick_ =
         static_cast<unsigned long long>(GetTickCount64()) + 1500ULL;
@@ -316,31 +317,15 @@ std::string AppWindow::automationControlText(const std::string& control, std::st
     }
     if (hwnd == summary_text_) {
         if (console_wrapper_mode_) {
-            nlohmann::json response;
-            std::string inspect_error;
-            if (sendCommandToConsoleRuntime(
-                    nlohmann::json{
-                        {"cmd", "inspect"},
-                        {"include_chat", false},
-                        {"include_summary", true},
-                        {"include_session_preview", false},
-                        {"include_terminals", false},
-                        {"include_managed_terminals", false},
-                        {"snapshot_rev", console_snapshot_rev_},
-                        {"summary_rev", console_summary_rev_},
-                    },
-                    10000,
-                    response,
-                    inspect_error)) {
-                applyConsoleInspectPayload(response);
-                flushPendingConsoleUiState(true);
-            }
             const std::string summary = trimCopy(console_summary_text_);
             if (!summary.empty()) {
                 if (current_tab_ == 2) {
                     ensureSummaryVisibleContent();
                 }
                 return console_summary_text_;
+            }
+            if (current_tab_ == 2) {
+                ensureSummaryVisibleContent();
             }
         }
         return toUtf8(summary_document_->plainText());
@@ -455,6 +440,16 @@ nlohmann::json AppWindow::automationViewMetrics(const std::string& control, std:
 
 bool AppWindow::captureWindowForAutomation(const std::filesystem::path& path,
                                            std::string& error) {
+    std::error_code create_dir_error;
+    const std::filesystem::path parent = path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, create_dir_error);
+        if (create_dir_error) {
+            error = "failed to create capture directory: " + create_dir_error.message();
+            return false;
+        }
+    }
+
     RECT rc{};
     if (!hwnd_ || !GetWindowRect(hwnd_, &rc)) {
         error = "window rect unavailable";

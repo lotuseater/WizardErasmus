@@ -7,6 +7,7 @@
 #include <fstream>
 #include <set>
 #include <string_view>
+#include <thread>
 
 #include "automation_controller_internal.h"
 #include "platform_utils.h"
@@ -426,6 +427,8 @@ void AutomationController::attachResponseEnvelope(json& payload,
     payload["session_id"] = wf.session_id;
     payload["pid"] = currentProcessIdPortable();
     payload["hwnd"] = static_cast<unsigned long long>(hwnd_value_);
+    payload["trust_status"] = wf.trust_status;
+    payload["pending_trust_project"] = wf.pending_trust_project;
     if (!payload.contains("beacon_path")) {
         payload["beacon_path"] = utf8PathString(beaconPath());
     }
@@ -949,6 +952,14 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
             }
         } else if (name == "create_team") {
             delegate_.queueTeamCreation(cmd.value("task", ""));
+            const unsigned long long response_delay_ms =
+                envUnsignedLongLongOrDefault(
+                    "WIZARD_TEAM_APP_TEST_CREATE_TEAM_RESPONSE_DELAY_MS",
+                    0ULL);
+            if (response_delay_ms > 0) {
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(response_delay_ms));
+            }
             resp["status"] = "ok";
             resp["queued"] = true;
         } else if (name == "get_chat") {

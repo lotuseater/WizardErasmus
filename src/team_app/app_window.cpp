@@ -2781,11 +2781,145 @@ void AppWindow::noteWorkflowActivity(const std::string& event, const std::string
 }
 
 void AppWindow::processStartupAutomationRequests() {
-    if (startup_requests_completed_) {
+    if (startup_requests_completed_ &&
+        !console_task_dispatch_inflight_ &&
+        !console_profile_sync_inflight_ &&
+        !(console_wrapper_mode_ && console_profile_sync_pending_) &&
+        !(console_wrapper_mode_ && !trimCopy(pending_console_runtime_task_).empty())) {
         return;
     }
 
-    if (!trimCopy(startup_initial_prompt_).empty()) {
+    const unsigned long long now =
+        static_cast<unsigned long long>(GetTickCount64());
+
+    if (console_profile_sync_inflight_) {
+        if (console_profile_sync_future_.valid() &&
+            console_profile_sync_future_.wait_for(std::chrono::milliseconds(0)) ==
+                std::future_status::ready) {
+            console_profile_sync_inflight_ = false;
+            const nlohmann::json result = console_profile_sync_future_.get();
+            const nlohmann::json response =
+                result.value("response", nlohmann::json::object());
+            const std::string error = result.value("error", std::string{});
+            const std::string payload = result.value("payload", std::string{});
+            const bool ok = result.value("ok", false) &&
+                            response.value("status", std::string{}) == "ok";
+            if (ok) {
+                console_last_profile_sync_retry_tick_ = 0;
+                console_force_ui_apply_ = true;
+            } else {
+                const bool transient_write_failure =
+                    !result.value("target_running", true) ||
+                    error == "failed to write temp command file" ||
+                    error == "failed to publish command file" ||
+                    error == "console runtime is not connected" ||
+                    error == "timed out waiting for target instance response";
+                if (transient_write_failure) {
+                    console_profile_sync_needed_on_connect_ = true;
+                    console_last_profile_sync_retry_tick_ = now;
+                } else if (payload == console_profile_sync_payload_) {
+                    console_profile_sync_pending_ = false;
+                    console_profile_sync_payload_.clear();
+                    console_last_profile_sync_retry_tick_ = 0;
+                    addChatLine(
+                        L"System",
+                        L"Failed to update console runtime startup profile.\n" +
+                            toWide(error.empty()
+                                       ? response.value("msg", std::string("unknown error"))
+                                       : error),
+                        kErrorColor);
+                }
+            }
+        } else {
+            startup_requests_completed_ = false;
+        }
+    }
+
+    if (console_wrapper_mode_ &&
+        console_profile_sync_pending_ &&
+        !console_profile_sync_inflight_ &&
+        console_runtime_connected_ &&
+        currentToolbarProfilePayload() == console_profile_sync_payload_) {
+        const unsigned long long retry_ms =
+            envUnsignedLongLongOrDefault(
+                "WIZARD_TEAM_APP_CONSOLE_PROFILE_SYNC_RETRY_MS",
+                30000ULL);
+        if (console_last_profile_sync_retry_tick_ == 0 ||
+            now <= console_last_profile_sync_retry_tick_ ||
+            now - console_last_profile_sync_retry_tick_ >= retry_ms) {
+            syncConsoleStartupProfileFromUi();
+        }
+    }
+
+    if (console_task_dispatch_inflight_) {
+        if (!console_task_dispatch_future_.valid() ||
+            console_task_dispatch_future_.wait_for(std::chrono::milliseconds(0)) !=
+                std::future_status::ready) {
+            startup_requests_completed_ = false;
+            return;
+        }
+        console_task_dispatch_inflight_ = false;
+        const nlohmann::json result = console_task_dispatch_future_.get();
+        const nlohmann::json response =
+            result.value("response", nlohmann::json::object());
+        const std::string error = result.value("error", std::string{});
+        const bool ok = result.value("ok", false) &&
+                        response.value("status", std::string{}) == "ok";
+        if (ok) {
+            console_next_task_dispatch_allowed_tick_ = 0;
+            console_force_ui_apply_ = true;
+            console_post_task_inspect_grace_until_tick_ =
+                now + envUnsignedLongLongOrDefault(
+                    "WIZARD_TEAM_APP_CONSOLE_POST_TASK_INSPECT_GRACE_MS",
+                    45000ULL);
+            appendRunLogEvent("console_task_dispatch_ok",
+                              tailExcerpt(console_task_dispatch_task_, 220));
+        } else if (!result.value("target_running", true) ||
+                   (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_)) ||
+                   error == "console runtime is not connected") {
+            pending_console_runtime_task_ = console_task_dispatch_task_;
+            console_next_task_dispatch_allowed_tick_ = now +
+                envUnsignedLongLongOrDefault(
+                    "WIZARD_TEAM_APP_CONSOLE_TASK_DISPATCH_BACKOFF_MS",
+                    1500ULL);
+            appendRunLogEvent("console_task_buffered",
+                              "async_dispatch_disconnected | error=" +
+                                  tailExcerpt(error, 180) +
+                                  " | prompt=" +
+                                  tailExcerpt(console_task_dispatch_task_, 220));
+            reconnectConsoleRuntime("async_create_team_disconnected");
+        } else if (error == "timed out waiting for target instance response") {
+            // The hidden runtime may have accepted create_team and then stayed
+            // busy launching agents longer than our background wait. Do not
+            // duplicate the task; let the next inspect synchronize visible state.
+            console_force_ui_apply_ = true;
+            console_post_task_inspect_grace_until_tick_ =
+                now + envUnsignedLongLongOrDefault(
+                    "WIZARD_TEAM_APP_CONSOLE_POST_TASK_INSPECT_GRACE_MS",
+                    45000ULL);
+            setStatusText(0, L"Console runtime starting team...");
+            appendRunLogEvent("console_task_dispatch_deferred",
+                              "error=" + tailExcerpt(error, 180) +
+                                  " | prompt=" +
+                                  tailExcerpt(console_task_dispatch_task_, 220));
+        } else {
+            pending_console_runtime_task_ = console_task_dispatch_task_;
+            startup_requests_completed_ = false;
+            console_next_task_dispatch_allowed_tick_ = now +
+                envUnsignedLongLongOrDefault(
+                    "WIZARD_TEAM_APP_CONSOLE_TASK_DISPATCH_BACKOFF_MS",
+                    1500ULL);
+            setStatusText(0, L"Console runtime busy; retrying task...");
+            appendRunLogEvent("console_task_buffered",
+                              "async_dispatch_failed | error=" +
+                                  tailExcerpt(error, 180) +
+                                  " | prompt=" +
+                                  tailExcerpt(console_task_dispatch_task_, 220));
+        }
+        console_task_dispatch_task_.clear();
+    }
+
+    if (!console_wrapper_mode_ && !trimCopy(startup_initial_prompt_).empty()) {
         const std::string task = trimCopy(startup_initial_prompt_);
         startup_initial_prompt_.clear();
         queueTeamCreation(task);
@@ -2822,8 +2956,26 @@ void AppWindow::processStartupAutomationRequests() {
 
     if (console_wrapper_mode_ &&
         !trimCopy(pending_console_runtime_task_).empty()) {
-        if (!console_runtime_connected_ ||
-            console_profile_sync_pending_ ||
+        if (console_next_task_dispatch_allowed_tick_ != 0 &&
+            now < console_next_task_dispatch_allowed_tick_) {
+            startup_requests_completed_ = false;
+            return;
+        }
+        if (console_inspect_inflight_) {
+            startup_requests_completed_ = false;
+            return;
+        }
+        if (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_)) {
+            startup_requests_completed_ = false;
+            reconnectConsoleRuntime("pending_console_task_process_exited");
+            return;
+        }
+        if (!console_runtime_connected_) {
+            startup_requests_completed_ = false;
+            reconnectConsoleRuntime("pending_console_task_disconnected");
+            return;
+        }
+        if (console_profile_sync_pending_ ||
             console_profile_sync_needed_on_connect_) {
             startup_requests_completed_ = false;
             return;
@@ -2835,6 +2987,9 @@ void AppWindow::processStartupAutomationRequests() {
     }
 
     startup_requests_completed_ =
+        !console_task_dispatch_inflight_ &&
+        !console_profile_sync_inflight_ &&
+        !(console_wrapper_mode_ && console_profile_sync_pending_) &&
         trimCopy(startup_initial_prompt_).empty() &&
         trimCopy(startup_follow_up_prompt_).empty() &&
         trimCopy(pending_console_runtime_task_).empty();
@@ -2932,7 +3087,16 @@ void AppWindow::pollAutomation() {
          headless_prompts_,
          automation_trust_decision_},
         *wf_);
-    appendUiTraceTiming("automation_poll", GetTickCount64() - start_tick);
+    const unsigned long long elapsed = GetTickCount64() - start_tick;
+    if (suppress_next_automation_poll_stall_) {
+        suppress_next_automation_poll_stall_ = false;
+        appendRunLogEvent(
+            "ui_timing",
+            "section=automation_poll | ms=" + std::to_string(elapsed) +
+                " | expected wrapper restore proxy");
+    } else {
+        appendUiTraceTiming("automation_poll", elapsed);
+    }
 }
 
 void AppWindow::showRecentRestoreMenu() {
@@ -3414,13 +3578,58 @@ void AppWindow::queueTeamCreation(const std::string& task) {
     }
 
     if (console_wrapper_mode_) {
+        const unsigned long long now =
+            static_cast<unsigned long long>(GetTickCount64());
+        const unsigned long long dispatch_backoff_ms =
+            envUnsignedLongLongOrDefault(
+                "WIZARD_TEAM_APP_CONSOLE_TASK_DISPATCH_BACKOFF_MS",
+                1500ULL);
+        const unsigned long long dispatch_timeout_ms =
+            envUnsignedLongLongOrDefault(
+                "WIZARD_TEAM_APP_CONSOLE_TASK_DISPATCH_TIMEOUT_MS",
+                30000ULL);
         auto bufferForConsoleConnect = [&](const std::string& reason) {
             pending_console_runtime_task_ = trimmed_task;
             startup_requests_completed_ = false;
+            console_next_task_dispatch_allowed_tick_ =
+                static_cast<unsigned long long>(GetTickCount64()) +
+                dispatch_backoff_ms;
             setStatusText(0, L"Waiting for console runtime...");
             appendRunLogEvent("console_task_buffered",
                               reason + " | prompt=" + tailExcerpt(trimmed_task, 220));
         };
+        auto bufferForConsoleBusy = [&](const std::string& reason) {
+            pending_console_runtime_task_ = trimmed_task;
+            startup_requests_completed_ = false;
+            console_next_task_dispatch_allowed_tick_ =
+                static_cast<unsigned long long>(GetTickCount64()) +
+                dispatch_backoff_ms;
+            setStatusText(0, L"Console runtime busy; retrying task...");
+            appendRunLogEvent("console_task_buffered",
+                              reason + " | prompt=" + tailExcerpt(trimmed_task, 220));
+        };
+
+        if (console_next_task_dispatch_allowed_tick_ != 0 &&
+            now < console_next_task_dispatch_allowed_tick_) {
+            bufferForConsoleBusy("dispatch backoff active");
+            return;
+        }
+        if (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_)) {
+            bufferForConsoleConnect("console runtime process exited");
+            reconnectConsoleRuntime("queue_team_creation_process_exited");
+            return;
+        }
+        if (console_task_dispatch_inflight_) {
+            if (trimCopy(console_task_dispatch_task_) == trimmed_task) {
+                startup_requests_completed_ = false;
+                setStatusText(0, L"Console runtime starting team...");
+                appendRunLogEvent("console_task_duplicate_ignored",
+                                  tailExcerpt(trimmed_task, 220));
+                return;
+            }
+            bufferForConsoleBusy("console task dispatch in flight");
+            return;
+        }
 
         if (!console_runtime_connected_) {
             bufferForConsoleConnect("console runtime not connected");
@@ -3428,31 +3637,50 @@ void AppWindow::queueTeamCreation(const std::string& task) {
             return;
         }
 
-        nlohmann::json response;
-        std::string error;
-        if (!sendCommandToConsoleRuntime(
-                nlohmann::json{{"cmd", "create_team"},
-                               {"task", trimmed_task}},
-                10000,
-                response,
-                error)) {
-            if (error == "console runtime is not connected") {
-                bufferForConsoleConnect(error);
-                reconnectConsoleRuntime("queue_team_creation_send_failed");
-                return;
-            }
-            if (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_)) {
-                bufferForConsoleConnect("console runtime process exited");
-                reconnectConsoleRuntime("queue_team_creation_process_exited");
-                return;
-            }
-            addChatLine(L"System",
-                        L"Failed to queue a task in the console runtime.\n" +
-                            toWide(error),
-                        kErrorColor);
-        } else {
-            console_force_ui_apply_ = true;
+        ActiveTeamAppInstance instance;
+        instance.pid = console_runtime_pid_;
+        instance.instance_id = console_runtime_instance_id_;
+        instance.session_id = console_runtime_session_id_;
+        instance.cmd_path = console_runtime_cmd_path_;
+        instance.resp_path = console_runtime_resp_path_;
+        instance.events_path = console_runtime_events_path_;
+        console_task_dispatch_task_ = trimmed_task;
+        console_task_dispatch_inflight_ = true;
+        startup_requests_completed_ = false;
+        setStatusText(0, L"Console runtime starting team...");
+        if (console_inspect_inflight_) {
+            appendRunLogEvent("console_task_dispatch_waiting_for_inspect",
+                              tailExcerpt(trimmed_task, 220));
         }
+        auto promise = std::make_shared<std::promise<nlohmann::json>>();
+        console_task_dispatch_future_ = promise->get_future();
+        std::thread([promise,
+                     instance = std::move(instance),
+                     task = trimmed_task,
+                     dispatch_timeout_ms]() mutable {
+            nlohmann::json response;
+            std::string error;
+            const bool target_running =
+                instance.pid == 0 || isProcessRunningPortable(instance.pid);
+            bool ok = false;
+            if (target_running) {
+                ok = sendAutomationCommandToInstance(
+                    instance,
+                    nlohmann::json{{"cmd", "create_team"},
+                                   {"task", task}},
+                    static_cast<unsigned long>(dispatch_timeout_ms),
+                    response,
+                    error);
+            } else {
+                error = "console runtime is not connected";
+            }
+            promise->set_value(nlohmann::json{
+                {"ok", ok},
+                {"target_running", target_running},
+                {"response", response},
+                {"error", error},
+            });
+        }).detach();
         return;
     }
     onGoClicked(toWide(trimmed_task));
@@ -3469,6 +3697,9 @@ void AppWindow::selectAgentForAutomation(const std::string& agent_id,
     markTerminalSelectionManual();
     selected_agent_id_ = agent_id;
     selected_terminal_agent_id_ = agent_id;
+    automation_terminal_selection_lock_ = agent_id;
+    automation_terminal_selection_lock_until_tick_ =
+        static_cast<unsigned long long>(GetTickCount64()) + 10000ULL;
     if (console_wrapper_mode_) {
         console_last_selected_agent_id_ = agent_id;
         console_last_selected_switch_to_terminal_ = switch_to_terminal;

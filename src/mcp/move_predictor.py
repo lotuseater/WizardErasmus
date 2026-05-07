@@ -110,6 +110,26 @@ _SUBSYSTEM_FOCUS_TOKENS = {
     "plugin", "plugins", "hook", "hooks", "command", "commands", "skill", "skills",
 }
 
+_CACHE_CONTEXT_TOKENS = {
+    "cache", "caching", "tool_cache", "prompt_cache", "codex_cache",
+    "token_usage", "savings", "hotspot", "hotspots",
+    "digest", "digests", "distill", "distillation", "output_digest",
+}
+
+_CACHE_METRIC_TOKENS = {
+    "hit", "hits", "miss", "misses", "operation", "operations", "stats",
+}
+
+_CACHE_CONTEXT_PHRASES = (
+    r"\bcache[-_ ]?(?:hit|hits|miss|misses|stat|stats|operation|operations)\b",
+    r"\b(?:hit|miss)[-_ ]?(?:rate|rates|reason|reasons)\b",
+    r"\boperation[-_ ]cache\b",
+    r"\b(?:tool|prompt|codex|claude)[-_ ]cache\b",
+    r"\btoken[-_ ](?:usage|saving|savings|cache|stats)\b",
+    r"\b(?:output|stdout|stderr|command)[-_ ]?(?:digest|distill|distillation|summary)\b",
+    r"\blarge[-_ ]output\b",
+)
+
 _LOW_SIGNAL_PATH_TOKENS = {
     "repo", "repository", "project", "codebase", "workspace", "tree",
     "read", "reads", "file", "files", "agent", "agents", "tool", "tools",
@@ -290,7 +310,12 @@ def _should_route_filename_concepts(
 ) -> bool:
     if intent in {"explore", "research", "explain", "audit", "review"}:
         return True
-    if any(token in _distinctive_tokens(message, limit=12) for token in {"first_moves", "move_predictor"}):
+    concept_tokens = set(_distinctive_tokens(message, limit=16))
+    if concept_tokens & {
+        "first_moves", "move_predictor",
+    }:
+        return True
+    if _has_cache_or_token_context(concept_tokens, message):
         return True
     if is_repo_readonly_prompt(message, project_root=project_root):
         return True
@@ -755,7 +780,7 @@ def _git_changed_source_files(
 
 _CHANGED_SOURCE_FALLBACK_TOKENS = {
     "refactor", "refactoring", "changed", "dirty", "fresh",
-    "current", "direct", "compare", "stale",
+    "modified", "unmodified", "untracked", "uncommitted",
 }
 
 
@@ -943,6 +968,33 @@ def _source_identity(path: Path) -> str:
     return " ".join(pieces).replace("-", "_").replace(".", "_").lower()
 
 
+def _has_cache_or_token_context(prompt_tokens: set[str], message: str = "") -> bool:
+    if prompt_tokens & _CACHE_CONTEXT_TOKENS:
+        return True
+    if (prompt_tokens & _CACHE_METRIC_TOKENS) and (
+        prompt_tokens & {
+            "cache", "caching", "tool_cache", "codex", "claude",
+            "token_usage",
+        }
+    ):
+        return True
+    normalized = message.lower()
+    return any(re.search(pattern, normalized) for pattern in _CACHE_CONTEXT_PHRASES)
+
+
+def _path_looks_like_cache_surface(path: str | Path) -> bool:
+    identity = _source_identity(Path(path))
+    return any(
+        marker in identity
+        for marker in (
+            "tool_cache", "cache_bridge", "cache_hook", "cache_config",
+            "cache_sweeper", "cache_stats", "cache_miss", "cache_hotspot",
+            "codex_workflow_audit", "token_usage", "run_with_digest",
+            "output_digest", "output_distill",
+        )
+    )
+
+
 def _source_identity_terms(path: Path) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", _source_identity(path).replace("_", " ")))
 
@@ -1068,15 +1120,25 @@ def _source_quality_adjustment(path: Path, prompt_tokens: list[str]) -> float:
     path_text = "/".join(part.lower() for part in path.parts[-5:])
     suffix = path.suffix.lower()
     score = 0.0
+    test_requested = any(
+        token in {"test", "tests", "coverage", "pytest", "ctest"}
+        for token in prompt_tokens
+    )
     if suffix in {".h", ".hpp", ".hh", ".pyi"}:
         score += 0.9
     if suffix == ".py":
         score += 0.35
-    if any(part in {"tests", "test"} for part in path.parts):
-        if any(token in {"test", "tests", "coverage", "pytest", "ctest"} for token in prompt_tokens):
+    test_filename = (
+        filename.startswith("test_")
+        or filename.endswith(("_test.py", "_tests.py"))
+        or filename.endswith(("_test.rs", "_tests.rs"))
+        or filename.startswith("test-")
+    )
+    if any(part in {"tests", "test"} for part in path.parts) or test_filename:
+        if test_requested:
             score += 0.8
         else:
-            score -= 1.4
+            score -= 6.0
     if any(part in {"docs", "doc"} for part in path.parts):
         score += 0.25
     if any(part in {"internal", "private"} for part in path.parts):
@@ -1257,14 +1319,33 @@ def _current_structure_score_detail(
         "evaluate_first_moves_quality": 7.5,
         "ab_test_first_moves": 7.0,
     }
-    if stem in wizard_first_moves_flow and has(
-        "first_moves", "move_predictor", "predict", "predictor", "hooks",
-        "hook", "preflight", "cache", "freshness", "tests", "ab_test",
-        "logic", "overlay", "prolog", "problog", "refresh", "quality",
-        "evaluate", "evaluation", "mcp", "tool", "server",
-    ):
+    first_moves_prompt = has(
+        "first_moves", "move_predictor", "first_steps", "predict",
+        "predictor", "preflight", "ab_test", "logic", "overlay",
+        "prolog", "problog", "refresh", "quality", "evaluate",
+        "evaluation",
+    )
+    if stem in wizard_first_moves_flow and first_moves_prompt:
         score += wizard_first_moves_flow[stem]
         reasons.append("current first_moves architecture")
+
+    wizard_cache_flow = {
+        "tool_cache": 12.0,
+        "codex_cache_bridge": 11.0,
+        "codex_cache_bridge_cli": 10.5,
+        "pretool_cache_hook": 10.0,
+        "posttool_cache_hook": 9.8,
+        "cache_config": 9.0,
+        "cache_sweeper": 8.5,
+        "codex_workflow_audit": 8.3,
+        "wizard_mcp_report_tools": 8.0,
+        "wizard_mcp_server": 7.6,
+        "run_with_digest": 7.4,
+        "benchmark_codex_token_usage": 7.0,
+    }
+    if stem in wizard_cache_flow and _has_cache_or_token_context(tokens):
+        score += wizard_cache_flow[stem]
+        reasons.append("current cache/token architecture")
 
     return score, reasons
 
@@ -3181,7 +3262,7 @@ def predict(
                         )
             related_prompt = any(
                 token in {
-                    "first_moves", "first_steps", "preflight", "codex",
+                    "first_moves", "first_steps", "preflight",
                     "hook", "hooks", "test", "tests", "explore",
                 }
                 for token in prompt_tokens_2a
@@ -3279,6 +3360,77 @@ def predict(
                     "mempalace/mcp_server.py",
                     reason="current memory MCP server entrypoint",
                 )
+            if _has_cache_or_token_context(prompt_token_set, first_user_message):
+                _add_current_structure_pin(
+                    bundle,
+                    seen_paths,
+                    project_root,
+                    "src/mcp/tool_cache.py",
+                    confidence=0.93,
+                    reason="current operation-cache core",
+                )
+                _add_current_structure_pin(
+                    bundle,
+                    seen_paths,
+                    project_root,
+                    "src/mcp/hooks/codex_cache_bridge.py",
+                    confidence=0.90,
+                    reason="current Codex cache bridge",
+                )
+                _add_current_structure_pin(
+                    bundle,
+                    seen_paths,
+                    project_root,
+                    "src/mcp/hooks/pretool_cache_hook.py",
+                    confidence=0.88,
+                    reason="current Claude pretool cache hook",
+                )
+                _add_current_structure_pin(
+                    bundle,
+                    seen_paths,
+                    project_root,
+                    "src/mcp/codex_workflow_audit.py",
+                    confidence=0.89,
+                    reason="current cache hotspot/miss audit helper",
+                )
+                _add_current_structure_pin(
+                    bundle,
+                    seen_paths,
+                    project_root,
+                    "src/mcp/wizard_mcp_report_tools.py",
+                    confidence=0.88,
+                    reason="current cache report tool helper",
+                )
+                _add_current_structure_pin(
+                    bundle,
+                    seen_paths,
+                    project_root,
+                    "src/mcp/wizard_mcp_server.py",
+                    confidence=0.87,
+                    reason="current cache MCP tool wrapper",
+                )
+                if prompt_token_set & {"token", "tokens", "token_usage", "benchmark"}:
+                    _add_current_structure_pin(
+                        bundle,
+                        seen_paths,
+                        project_root,
+                        "scripts/benchmark_codex_token_usage.py",
+                        confidence=0.84,
+                        reason="current Codex token benchmark harness",
+                    )
+                if prompt_token_set & {
+                    "token", "tokens", "token_usage", "digest", "digests",
+                    "distill", "distillation", "output_digest", "stdout",
+                    "stderr", "log", "logs",
+                }:
+                    _add_current_structure_pin(
+                        bundle,
+                        seen_paths,
+                        project_root,
+                        "scripts/run_with_digest.py",
+                        confidence=0.85,
+                        reason="current compact command-output digest helper",
+                    )
             if prompt_token_set & {
                 "sdk", "architecture", "agent", "agents", "runner", "run",
                 "execution", "tool", "tools",
@@ -3845,6 +3997,11 @@ def predict(
         path = entry.get("path")
         count = int(entry.get("count") or 0)
         if not path or count < topic_min_count:
+            continue
+        if _path_looks_like_cache_surface(str(path)) and not _has_cache_or_token_context(
+            prompt_token_set,
+            first_user_message,
+        ):
             continue
         real = _existing_project_file(path, project_root)
         if not real:

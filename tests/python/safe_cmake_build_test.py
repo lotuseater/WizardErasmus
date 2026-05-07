@@ -104,6 +104,80 @@ class SafeCMakeBuildTest(unittest.TestCase):
         ensure_configured.assert_not_called()
         build_target.assert_not_called()
 
+    def test_bridge_target_stops_and_restarts_existing_bridge(self) -> None:
+        process = safe_cmake_build.wizard_server_lifecycle.WizardProcess(
+            pid=123,
+            executable_path=Path("C:/repo/build/wizard_erasmus.exe"),
+            command_line="",
+        )
+
+        with mock.patch.object(safe_cmake_build, "changed_files", return_value=[]), \
+             mock.patch.object(
+                 safe_cmake_build.wizard_server_lifecycle,
+                 "repo_bridge_processes",
+                 return_value=[process],
+             ), \
+             mock.patch.object(
+                 safe_cmake_build.wizard_server_lifecycle,
+                 "stop_bridge",
+                 return_value=0,
+             ) as stop_bridge, \
+             mock.patch.object(
+                 safe_cmake_build.wizard_server_lifecycle,
+                 "start_bridge",
+                 return_value=0,
+             ) as start_bridge, \
+             mock.patch.object(safe_cmake_build, "ensure_configured", return_value=0), \
+             mock.patch.object(safe_cmake_build, "build_target", return_value=0):
+            result = safe_cmake_build.main(["--target", "wizard_erasmus"])
+
+        self.assertEqual(result, 0)
+        stop_bridge.assert_called_once_with(safe_cmake_build.ROOT, quiet=True, dry_run=False)
+        start_bridge.assert_called_once_with(safe_cmake_build.ROOT, quiet=True, dry_run=False)
+
+    def test_bridge_target_restarts_existing_bridge_after_build_failure(self) -> None:
+        process = safe_cmake_build.wizard_server_lifecycle.WizardProcess(
+            pid=123,
+            executable_path=Path("C:/repo/build/wizard_erasmus.exe"),
+            command_line="",
+        )
+
+        with mock.patch.object(safe_cmake_build, "changed_files", return_value=[]), \
+             mock.patch.object(
+                 safe_cmake_build.wizard_server_lifecycle,
+                 "repo_bridge_processes",
+                 return_value=[process],
+             ), \
+             mock.patch.object(
+                 safe_cmake_build.wizard_server_lifecycle,
+                 "stop_bridge",
+                 return_value=0,
+             ), \
+             mock.patch.object(
+                 safe_cmake_build.wizard_server_lifecycle,
+                 "start_bridge",
+                 return_value=0,
+             ) as start_bridge, \
+             mock.patch.object(safe_cmake_build, "ensure_configured", return_value=0), \
+             mock.patch.object(safe_cmake_build, "build_target", return_value=7):
+            result = safe_cmake_build.main(["--target", "wizard_erasmus"])
+
+        self.assertEqual(result, 7)
+        start_bridge.assert_called_once_with(safe_cmake_build.ROOT, quiet=True, dry_run=False)
+
+    def test_no_bridge_restart_skips_lifecycle_management(self) -> None:
+        with mock.patch.object(safe_cmake_build, "changed_files", return_value=[]), \
+             mock.patch.object(
+                 safe_cmake_build.wizard_server_lifecycle,
+                 "repo_bridge_processes",
+             ) as repo_bridge_processes, \
+             mock.patch.object(safe_cmake_build, "ensure_configured", return_value=0), \
+             mock.patch.object(safe_cmake_build, "build_target", return_value=0):
+            result = safe_cmake_build.main(["--target", "wizard_erasmus", "--no-bridge-restart"])
+
+        self.assertEqual(result, 0)
+        repo_bridge_processes.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

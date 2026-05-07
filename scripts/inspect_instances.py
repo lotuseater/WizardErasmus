@@ -11,6 +11,7 @@ Usage:
   python scripts/inspect_instances.py -o report.md # write to file instead of stdout
 """
 import argparse
+import ctypes
 import json
 import os
 import sys
@@ -23,6 +24,31 @@ BEACON_PATH = os.path.join(
     "wizard_team_app",
     "active_instances.json",
 )
+
+
+def process_is_alive(pid) -> bool:
+    try:
+        value = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if value <= 0:
+        return False
+    if os.name == "nt":
+        access = 0x100000  # SYNCHRONIZE is enough for WaitForSingleObject.
+        handle = ctypes.windll.kernel32.OpenProcess(access, False, value)
+        if not handle:
+            return False
+        try:
+            return ctypes.windll.kernel32.WaitForSingleObject(handle, 0) == 0x00000102
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(value, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def load_beacon():
@@ -84,13 +110,29 @@ def get_seq(instance):
     pid = instance.get("pid", 0)
     get_seq._counters[pid] = get_seq._counters.get(pid, 0) + 1
     # Use a time-based base to avoid collision with prior commands across runs.
-    return int(time.time() * 1000) + get_seq._counters[pid]
+    return int(time.time() * 1_000_000) + get_seq._counters[pid]
 
 
 def inspect_instance(instance, include_terminals=True):
     """Gather all data from a single instance. Returns a dict."""
     pid = instance.get("pid", "?")
-    result = {"pid": pid, "session_id": instance.get("session_id", "")}
+    result = {
+        "pid": pid,
+        "session_id": instance.get("session_id", ""),
+        "instance_id": instance.get("instance_id", ""),
+        "automation_prefix": instance.get("automation_prefix", ""),
+    }
+    if not process_is_alive(pid):
+        result.update({
+            "snapshot": None,
+            "chat": [],
+            "summary_text": "",
+            "terminals": {},
+            "stale": True,
+            "stale_reason": "process_not_running",
+            "error": "Stale beacon entry: process is not running",
+        })
+        return result
 
     # Preferred fast path: one app-side dump with snapshot + chat + summary + terminals.
     inspect = send_command(instance, {
@@ -305,6 +347,7 @@ def main():
     parser.add_argument("--pid", type=int, default=0, help="Inspect only this PID")
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
     parser.add_argument("--no-terminals", action="store_true", help="Skip terminal text (faster)")
+    parser.add_argument("--include-stale", action="store_true", help="Include stale beacon entries for dead processes")
     parser.add_argument("-o", "--output", type=str, default="", help="Write to file instead of stdout")
     args = parser.parse_args()
 
@@ -319,7 +362,17 @@ def main():
             print(f"No instance with PID {args.pid} found.")
             sys.exit(1)
 
-    print(f"Found {len(instances)} instance(s). Inspecting...", file=sys.stderr)
+    stale_instances = [i for i in instances if not process_is_alive(i.get("pid"))]
+    if not args.include_stale:
+        instances = [i for i in instances if process_is_alive(i.get("pid"))]
+    if not instances:
+        stale_note = f" ({len(stale_instances)} stale beacon entr{'y' if len(stale_instances) == 1 else 'ies'} ignored)" if stale_instances else ""
+        print(f"No running instances found{stale_note}.")
+        sys.exit(1)
+
+    print(f"Found {len(instances)} running instance(s). Inspecting...", file=sys.stderr)
+    if stale_instances and not args.include_stale:
+        print(f"Ignored {len(stale_instances)} stale beacon entr{'y' if len(stale_instances) == 1 else 'ies'} for dead process(es).", file=sys.stderr)
 
     results = []
     for inst in instances:

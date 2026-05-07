@@ -152,6 +152,8 @@ def build_response(prompt: str, state: dict) -> str:
 
     # Priority 2: Check for specific roles at the START of the prompt
     if starts.startswith("you are fenrus"):
+        if "validate the final result" in lower or "validate the final operational result" in lower:
+            return "Validation complete. VERDICT: PASS"
         if "review" in lower or "team plan" in lower or "synthesis" in lower:
             # WIZARD_FAKE_FENRUS_PLAN_REVISES exercises the F5 "auto-accept on
             # round 4" path: Fenrus returns DECISION: REVISE for the first N
@@ -174,6 +176,8 @@ def build_response(prompt: str, state: dict) -> str:
         return "Fenrus online and monitoring the workflow."
 
     if starts.startswith("you are wizard erasmus"):
+        if "agent mode" in lower and "execute the task directly" in lower:
+            return "VERDICT: PASS\nExecution complete. Completed the requested step in the simulated agent backend."
         if "review" in lower and "sub-plan" in lower:
             return "Erasmus review: the sub-plan is concrete enough to execute. DECISION: APPROVE"
         if "worker count" in lower or "worker_count" in lower:

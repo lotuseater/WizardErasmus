@@ -231,7 +231,7 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
         return true;
     }
     else if (key == "resume_pending_agents" || key == "resume_paused_agents") {
-        requestResumePendingAgentPrompts("System", true);
+        requestResumePendingAgentPrompts("System", false);
         return true;
     }
     else if (key == "interrupt_selected_agent" || key == "interrupt_current_agent" ||
@@ -250,24 +250,47 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
     else if (key == "restore_latest_session") {
         if (console_wrapper_mode_) {
             const unsigned long long started = currentTickMs();
+            if (!console_runtime_connected_ ||
+                console_runtime_cmd_path_.empty() ||
+                console_runtime_resp_path_.empty()) {
+                error = "console runtime is not connected";
+                return false;
+            }
+            ActiveTeamAppInstance instance;
+            instance.pid = console_runtime_pid_;
+            instance.instance_id = console_runtime_instance_id_;
+            instance.session_id = console_runtime_session_id_;
+            instance.cmd_path = console_runtime_cmd_path_;
+            instance.resp_path = console_runtime_resp_path_;
+            instance.events_path = console_runtime_events_path_;
             nlohmann::json response;
             std::string command_error;
-            if (!sendCommandToConsoleRuntime(
+            auto note_proxy_elapsed = [&]() {
+                const unsigned long long elapsed = currentTickMs() - started;
+                appendRunLogEvent(
+                    "ui_timing",
+                    "section=restore_index_refresh | ms=" +
+                        std::to_string(elapsed) +
+                        " | wrapper proxy");
+                if (elapsed < 5000ULL) {
+                    suppress_next_automation_poll_stall_ = true;
+                }
+            };
+            if (!sendAutomationCommandToInstance(
+                    instance,
                     nlohmann::json{{"cmd", "ui_invoke"}, {"action", "restore_latest_session"}},
                     15000,
                     response,
                     command_error)) {
+                note_proxy_elapsed();
                 error = command_error.empty() ? "restore latest session failed" : command_error;
                 return false;
             }
-            const unsigned long long elapsed = currentTickMs() - started;
-            appendUiTraceTiming("restore_index_refresh", elapsed, "wrapper proxy");
+            note_proxy_elapsed();
             if (response.value("status", std::string{}) != "ok") {
                 error = response.value("msg", std::string("no recent sessions"));
                 return false;
             }
-            appendUiTraceTiming("restore_load", elapsed, "wrapper latest");
-            appendUiTraceTiming("restore_apply", elapsed, "wrapper latest");
             console_force_ui_apply_ = true;
             return true;
         }

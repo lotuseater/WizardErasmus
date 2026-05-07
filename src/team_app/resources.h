@@ -54,6 +54,7 @@
 #define WM_INITIAL_REPAINT  (WM_APP + 7)
 #define WM_PERSIST_COMPLETE (WM_APP + 8)
 #define WM_TEAM_PLAN_WRITE_COMPLETE (WM_APP + 9)
+#define WM_CONSOLE_RESTORE_COMPLETE (WM_APP + 10)
 
 // ── Window geometry ────────────────────────────────────────────────
 constexpr int kWindowWidth  = 1100;

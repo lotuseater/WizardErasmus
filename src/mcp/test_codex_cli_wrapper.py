@@ -396,6 +396,101 @@ def test_turn_request_injects_output_distillation_summary(monkeypatch, tmp_path)
     assert "<codex-continuation>" in text
 
 
+def test_output_distillation_keeps_late_failure_signals(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    long_output = "\n".join(
+        ["Starting long verification log"]
+        + [f"neutral progress line {i}" for i in range(120)]
+        + [
+            "FAILED tests/parser/test_tail.py::test_tail - AssertionError: bad token",
+            "error: unexpected token in src/parser.py",
+        ]
+    )
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-late-distill",
+        cwd=r"c:\repo",
+        last_user="Run tests and inspect the failing output.",
+        earlier_user="Please continue.",
+        assistant_text=long_output,
+    )
+
+    summary = codex_cli_wrapper._load_latest_summary(
+        "output_distillation",
+        thread_id="thread-late-distill",
+        cwd=r"c:\repo",
+    )
+    assert summary is not None
+    distilled = summary["distilled_output"]
+    assert distilled["signal_counts"]["errors"] == 2
+    assert distilled["signal_counts"]["failures"] == 1
+    assert any("test_tail.py" in signal for signal in distilled["signals"])
+    assert "src/parser.py" in distilled["files"]
+
+    block = codex_cli_wrapper._output_distillation_block(summary)
+    assert "output counts: errors=2, failures=1" in block
+    assert "src/parser.py" in block
+
+
+def test_output_distillation_pass_signals_use_word_boundaries():
+    long_output = "\n".join(
+        [
+            "starting output distillation",
+            "token refresh still pending",
+            "look at src/auth/token_refresh.py",
+            "smoke fixture prepared",
+            "ok",
+            "pass: parser smoke",
+        ]
+        + [f"neutral trace line {i}" for i in range(80)]
+    )
+
+    distilled = codex_cli_wrapper._distill_output_text(long_output)
+
+    assert distilled is not None
+    assert distilled["signal_counts"]["passes"] == 2
+    assert "ok" in distilled["signals"]
+    assert "pass: parser smoke" in distilled["signals"]
+    assert not any(signal == "token refresh still pending" for signal in distilled["signals"])
+    assert not any(signal == "look at src/auth/token_refresh.py" for signal in distilled["signals"])
+    assert not any(signal == "smoke fixture prepared" for signal in distilled["signals"])
+
+
+def test_output_distillation_does_not_count_zero_result_statuses_as_failures():
+    long_output = "\n".join(
+        [
+            "pytest summary",
+            "100 passed, 0 failed, 0 errors, 0 warnings in 12.34s",
+            "Build succeeded with no errors and no warnings",
+        ]
+        + [f"neutral trace line {i}" for i in range(80)]
+    )
+
+    distilled = codex_cli_wrapper._distill_output_text(long_output)
+
+    assert distilled is not None
+    assert distilled["signal_counts"]["failures"] == 0
+    assert distilled["signal_counts"]["errors"] == 0
+    assert distilled["signal_counts"]["warnings"] == 0
+    assert distilled["signal_counts"]["passes"] >= 1
+
+
+def test_output_distillation_counts_nonzero_category_only():
+    long_output = "\n".join(
+        [
+            "pytest summary",
+            "1 failed, 0 errors, 0 warnings in 1.23s",
+        ]
+        + [f"neutral trace line {i}" for i in range(80)]
+    )
+
+    distilled = codex_cli_wrapper._distill_output_text(long_output)
+
+    assert distilled is not None
+    assert distilled["signal_counts"]["failures"] == 1
+    assert distilled["signal_counts"]["errors"] == 0
+    assert distilled["signal_counts"]["warnings"] == 0
+
+
 def test_turn_request_injects_chain_packets_for_commit_prompt(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     assistant_text = "\n".join(

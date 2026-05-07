@@ -572,6 +572,9 @@ void AppWindow::applyAgentSelection(const std::string& agent_id,
     markTerminalSelectionManual();
     selected_agent_id_ = agent_id;
     selected_terminal_agent_id_ = agent_id;
+    automation_terminal_selection_lock_ = agent_id;
+    automation_terminal_selection_lock_until_tick_ =
+        static_cast<unsigned long long>(GetTickCount64()) + 10000ULL;
     terminal_last_rendered_size_ = 0;
     terminal_last_rendered_agent_id_.clear();
     terminal_last_rendered_transcript_.clear();
@@ -610,6 +613,9 @@ void AppWindow::applyAutomationAgentSelection(const std::string& agent_id,
     markTerminalSelectionManual();
     selected_agent_id_ = agent_id;
     selected_terminal_agent_id_ = agent_id;
+    automation_terminal_selection_lock_ = agent_id;
+    automation_terminal_selection_lock_until_tick_ =
+        static_cast<unsigned long long>(GetTickCount64()) + 10000ULL;
     terminal_last_rendered_size_ = 0;
     terminal_last_rendered_agent_id_.clear();
     terminal_last_rendered_transcript_.clear();
@@ -769,6 +775,7 @@ void AppWindow::refreshFenrusLauncherUi() {
 
 void AppWindow::refreshTree() {
     SendMessageW(tree_view_, WM_SETREDRAW, FALSE, 0);
+    suppress_tree_selection_ = true;
     TreeView_DeleteAllItems(tree_view_);
     tree_item_agent_ids_.clear();
 
@@ -794,11 +801,10 @@ void AppWindow::refreshTree() {
 
     if (!selected_agent_id_.empty()) {
         if (HTREEITEM item = findTreeItemById(tree_view_, TreeView_GetRoot(tree_view_), selected_agent_id_)) {
-            suppress_tree_selection_ = true;
             TreeView_SelectItem(tree_view_, item);
-            suppress_tree_selection_ = false;
         }
     }
+    suppress_tree_selection_ = false;
     SendMessageW(tree_view_, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(tree_view_, nullptr, FALSE);
 }

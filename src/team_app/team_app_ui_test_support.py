@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
 from pathlib import Path
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - non-Windows fallback
+    msvcrt = None
 
 
 ROOT = Path(__file__).resolve().parents[2]
+DAB_SCRIPT = ROOT / "src" / "automation" / "python" / "dab.py"
 LEGACY_ROOT_ARTIFACT_PATTERNS = (
     "_auto_*",
     "_wp_*",
@@ -78,8 +85,26 @@ def output_dir_for(prefix: str) -> Path:
     return artifact_root() / prefix / "output"
 
 
+def _short_path_component(value: str, max_len: int) -> str:
+    slug = "".join(
+        ch if ch.isalnum() or ch in ("-", "_", ".") else "-"
+        for ch in value
+    ).strip("-") or "checkpoint"
+    if len(slug) <= max_len:
+        return slug
+    digest = hashlib.sha1(value.encode("utf-8", errors="replace")).hexdigest()[:10]
+    keep = max(8, max_len - len(digest) - 1)
+    return f"{slug[:keep].rstrip('-_.')}_{digest}"
+
+
 def checkpoint_root_for(prefix: str) -> Path:
-    return artifact_root() / prefix / "checkpoints"
+    root_override = os.environ.get("WIZARD_TEAM_APP_CHECKPOINT_ROOT", "").strip()
+    if root_override:
+        base = Path(root_override)
+    else:
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app_data) / "WizardTeamAppTestCheckpoints" if local_app_data else artifact_root() / "_checkpoints"
+    return base / _short_path_component(prefix, 40)
 
 
 def retained_checkpoint_root() -> Path:
@@ -150,21 +175,69 @@ def keep_checkpoint_artifacts() -> bool:
     return os.environ.get("WIZARD_TEAM_APP_KEEP_SCREENSHOTS", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _snapshot_hwnd(snapshot: dict[str, object]) -> int | None:
+    candidates = [
+        snapshot.get("hwnd"),
+        (snapshot.get("window_process") or {}).get("hwnd") if isinstance(snapshot.get("window_process"), dict) else None,
+        (snapshot.get("instance") or {}).get("hwnd") if isinstance(snapshot.get("instance"), dict) else None,
+    ]
+    for value in candidates:
+        try:
+            hwnd = int(value)
+        except (TypeError, ValueError):
+            continue
+        if hwnd > 0:
+            return hwnd
+    return None
+
+
+def _capture_with_dab(hwnd: int, path: Path) -> dict[str, object]:
+    completed = subprocess.run(
+        [sys.executable, str(DAB_SCRIPT), "screenshot", str(hwnd), str(path)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=25.0,
+    )
+    stdout = completed.stdout.strip()
+    try:
+        payload = json.loads(stdout) if stdout else {}
+    except json.JSONDecodeError:
+        payload = {"status": "error", "msg": "DAB returned non-JSON stdout"}
+    if not isinstance(payload, dict):
+        payload = {"status": "error", "msg": "DAB returned non-object JSON"}
+    payload.setdefault("status", "ok" if completed.returncode == 0 else "error")
+    payload["returncode"] = completed.returncode
+    payload["stdout"] = stdout
+    payload["stderr"] = completed.stderr.strip()
+    payload["path"] = str(path)
+    payload["hwnd"] = hwnd
+    if completed.returncode != 0 and payload.get("status") == "ok":
+        payload["status"] = "error"
+    return payload
+
+
 class GuiCheckpointRecorder:
     def __init__(self, client: "AutomationClient", prefix: str, test_name: str) -> None:
         self.client = client
         self.prefix = prefix
         self.test_name = test_name
-        self.root = ensure_clean_dir(checkpoint_root_for(prefix) / test_name)
+        self.root = ensure_clean_dir(checkpoint_root_for(prefix) / self._short_test_name(test_name))
         self._index = 0
         self._retained = False
         self._records: list[dict[str, Path | str]] = []
+
+    @staticmethod
+    def _short_test_name(test_name: str) -> str:
+        return _short_path_component(test_name, 64)
 
     def capture(self, label: str, *, controls: list[str] | None = None, note: str = "") -> Path:
         self._index += 1
         slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in label.lower()).strip("-") or "checkpoint"
         stem = f"{self._index:02d}_{slug}"
-        image_path = self.root / f"{stem}.bmp"
+        internal_image_path = self.root / f"{stem}.bmp"
+        dab_image_path = self.root / f"{stem}.png"
+        image_path = internal_image_path
         json_path = self.root / f"{stem}.json"
 
         snapshot: dict[str, object]
@@ -174,31 +247,76 @@ class GuiCheckpointRecorder:
         except Exception as exc:
             snapshot = {"status": "error"}
             snapshot_error = str(exc)
-        capture: dict[str, object]
-        capture_error = ""
-        for attempt in range(3):
+        internal_capture: dict[str, object]
+        internal_capture_error = ""
+        for attempt in range(5):
             try:
-                capture = self.client.send("capture_window", timeout=20.0, path=str(image_path))
+                internal_capture = self.client.send("capture_window", timeout=20.0, path=str(internal_image_path))
                 break
             except Exception as exc:
-                capture = {"status": "error"}
-                capture_error = str(exc)
-                if attempt == 2:
+                internal_capture = {"status": "error"}
+                internal_capture_error = str(exc)
+                if attempt == 4:
                     break
-                time.sleep(0.2 * (attempt + 1))
+                time.sleep(0.35 * (attempt + 1))
+        dab_capture: dict[str, object] = {"status": "skipped"}
+        dab_capture_error = ""
+        capture_method = "automation_capture_window"
+        capture: dict[str, object] = internal_capture
+        capture_error = internal_capture_error
+        hwnd = _snapshot_hwnd(snapshot)
+        if os.name == "nt" and DAB_SCRIPT.exists() and hwnd is not None:
+            try:
+                dab_capture = _capture_with_dab(hwnd, dab_image_path)
+            except Exception as exc:
+                dab_capture = {"status": "error"}
+                dab_capture_error = str(exc)
+            if (
+                dab_capture.get("status") == "ok"
+                and dab_image_path.exists()
+                and dab_image_path.stat().st_size > 4096
+            ):
+                image_path = dab_image_path
+                capture = dab_capture
+                capture_error = dab_capture_error
+                capture_method = "dab_printwindow"
+        if image_path == internal_image_path and not (
+            internal_capture.get("status") == "ok"
+            and internal_image_path.exists()
+            and internal_image_path.stat().st_size > 4096
+        ):
+            capture_method = "none"
         control_dump: dict[str, dict] = {}
         for control in controls or []:
             text = ""
             metrics: dict = {}
-            try:
-                text = self.client.control_text(control)
-            except Exception as exc:
-                text = f"<error: {exc}>"
-            try:
-                metrics = self.client.view_metrics(control)
-            except Exception:
-                metrics = {}
-            control_dump[control] = {"text": text, "metrics": metrics}
+            text_error = ""
+            metrics_error = ""
+            for attempt in range(3):
+                try:
+                    text = self.client.control_text(control)
+                    text_error = ""
+                    break
+                except Exception as exc:
+                    text_error = str(exc)
+                    if attempt < 2:
+                        time.sleep(0.2 * (attempt + 1))
+            for attempt in range(3):
+                try:
+                    metrics = self.client.view_metrics(control)
+                    metrics_error = ""
+                    break
+                except Exception as exc:
+                    metrics = {}
+                    metrics_error = str(exc)
+                    if attempt < 2:
+                        time.sleep(0.2 * (attempt + 1))
+            control_dump[control] = {
+                "text": text,
+                "text_error": text_error,
+                "metrics": metrics,
+                "metrics_error": metrics_error,
+            }
 
         write_json(
             json_path,
@@ -206,8 +324,16 @@ class GuiCheckpointRecorder:
                 "label": label,
                 "note": note,
                 "image_path": str(image_path),
+                "capture_method": capture_method,
+                "capture_hwnd": hwnd,
                 "capture_response": capture,
                 "capture_error": capture_error,
+                "internal_image_path": str(internal_image_path),
+                "internal_capture_response": internal_capture,
+                "internal_capture_error": internal_capture_error,
+                "dab_image_path": str(dab_image_path),
+                "dab_capture_response": dab_capture,
+                "dab_capture_error": dab_capture_error,
                 "snapshot": snapshot,
                 "snapshot_error": snapshot_error,
                 "controls": control_dump,
@@ -238,7 +364,7 @@ class GuiCheckpointRecorder:
             shutil.rmtree(self.root, ignore_errors=True)
             return
 
-        if not success:
+        if not success or keep_checkpoint_artifacts():
             os.environ["WIZARD_TEAM_APP_KEEP_TEST_ARTIFACTS"] = "1"
 
         if self.root.exists():
@@ -246,7 +372,39 @@ class GuiCheckpointRecorder:
             retained.parent.mkdir(parents=True, exist_ok=True)
             if retained.exists():
                 shutil.rmtree(retained, ignore_errors=True)
+            original_root = self.root
             shutil.move(str(self.root), str(retained))
+            for json_path in retained.glob("*.json"):
+                try:
+                    payload = json.loads(json_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                changed = False
+                for key in ("image_path", "internal_image_path", "dab_image_path"):
+                    raw_value = str(payload.get(key, "") or "")
+                    if not raw_value:
+                        continue
+                    try:
+                        relative = Path(raw_value).relative_to(original_root)
+                    except ValueError:
+                        continue
+                    retained_value = str(retained / relative)
+                    payload[f"original_{key}"] = raw_value
+                    payload[key] = retained_value
+                    changed = True
+                capture_response = payload.get("capture_response")
+                if isinstance(capture_response, dict):
+                    raw_path = str(capture_response.get("path", "") or "")
+                    try:
+                        relative = Path(raw_path).relative_to(original_root)
+                    except ValueError:
+                        relative = None
+                    if relative is not None:
+                        capture_response["original_path"] = raw_path
+                        capture_response["path"] = str(retained / relative)
+                        changed = True
+                if changed:
+                    write_json(json_path, payload)
             self._retained = True
 
     @property
@@ -372,7 +530,7 @@ class AutomationClient:
         self.seq = self._max_known_seq()
 
     def _max_known_seq(self) -> int:
-        max_seq = int(time.time() * 1000)
+        max_seq = int(time.time() * 1_000_000)
         if not self.resp_file.exists():
             return max_seq
         for line in self.resp_file.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -385,28 +543,54 @@ class AutomationClient:
             max_seq = max(max_seq, int(payload.get("seq", 0)))
         return max_seq
 
+    def _next_seq(self) -> int:
+        return max(self.seq + 1, int(time.time() * 1_000_000))
+
     def send(self, cmd: str, timeout: float = SHORT_TIMEOUT, **kwargs) -> dict:
-        self.seq += 1
-        payload = {"seq": self.seq, "cmd": cmd, **kwargs}
-
-        tmp = self.cmd_file.with_suffix(".json.tmp")
-        tmp.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        for _ in range(20):
-            try:
-                os.replace(tmp, self.cmd_file)
-                break
-            except PermissionError:
-                time.sleep(0.05)
-        else:
-            os.replace(tmp, self.cmd_file)
-
         deadline = time.time() + timeout
-        while time.time() < deadline:
-            time.sleep(POLL_INTERVAL)
-            response = self._find_response(self.seq)
-            if response is not None:
-                return response
+        self.cmd_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.cmd_file.with_name(f"{self.cmd_file.name}.lock")
+        with lock_path.open("a+b") as lock_file:
+            locked = False
+            while time.time() < deadline:
+                if msvcrt is None:
+                    locked = True
+                    break
+                try:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    time.sleep(POLL_INTERVAL)
+            if not locked:
+                raise TimeoutError(f"automation command lock unavailable for {cmd} seq={self.seq}")
+            try:
+                self.seq = max(self._next_seq(), self._max_known_seq() + 1)
+                payload = {"seq": self.seq, "cmd": cmd, **kwargs}
+                tmp = self.cmd_file.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                for _ in range(20):
+                    try:
+                        os.replace(tmp, self.cmd_file)
+                        break
+                    except PermissionError:
+                        time.sleep(0.05)
+                else:
+                    os.replace(tmp, self.cmd_file)
+
+                while time.time() < deadline:
+                    time.sleep(POLL_INTERVAL)
+                    response = self._find_response(self.seq)
+                    if response is not None:
+                        return response
+            finally:
+                if msvcrt is not None:
+                    try:
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
         raise TimeoutError(f"no response for {cmd} seq={self.seq}")
 
     def _find_response(self, seq: int) -> dict | None:
@@ -461,13 +645,25 @@ class AutomationClient:
         return self.send("ui_set_check", control=control, checked=checked)
 
     def ui_select_tab(self, control: str, index: int) -> dict:
-        return self.send("ui_select_tab", control=control, index=index)
+        response = self.send("ui_select_tab", control=control, index=index)
+        if response.get("status") == "ok":
+            if hasattr(self, "_snapshot_rev"):
+                self._snapshot_rev = ""
+            if hasattr(self, "_cached_snapshot"):
+                self._cached_snapshot = {}
+        return response
 
     def ui_invoke(self, action: str) -> dict:
         return self.send("ui_invoke", action=action)
 
     def select_agent(self, agent_id: str, switch_to_terminal: bool = True) -> dict:
-        return self.send("select_agent", agent_id=agent_id, switch_to_terminal=switch_to_terminal)
+        response = self.send("select_agent", agent_id=agent_id, switch_to_terminal=switch_to_terminal)
+        if response.get("status") == "ok":
+            if hasattr(self, "_snapshot_rev"):
+                self._snapshot_rev = ""
+            if hasattr(self, "_cached_snapshot"):
+                self._cached_snapshot = {}
+        return response
 
     def control_text(self, control: str, timeout: float = SHORT_TIMEOUT) -> str:
         return self.send("get_control_text", timeout=timeout, control=control).get("text", "")

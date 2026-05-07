@@ -556,6 +556,13 @@ void AppWindow::reconnectConsoleRuntime(const std::string& reason) {
         return;
     }
     appendRunLogEvent("console_wrapper_reconnect_requested", reason);
+    if (trimCopy(startup_initial_prompt_).empty() &&
+        !trimCopy(pending_console_runtime_task_).empty()) {
+        startup_initial_prompt_ = trimCopy(pending_console_runtime_task_);
+        pending_console_runtime_task_.clear();
+        appendRunLogEvent("console_wrapper_reconnect_startup_task",
+                          tailExcerpt(startup_initial_prompt_, 220));
+    }
     closeOwnedConsoleRuntime();
     console_runtime_launch_failed_ = false;
     console_profile_sync_needed_on_connect_ = true;
@@ -665,6 +672,30 @@ void AppWindow::syncConsoleStartupProfileFromUi() {
         return;
     }
 
+    TeamRunMode run_mode = teamRunModeFromComboIndex(ComboBox_GetCurSel(team_mode_combo_));
+    LaunchProfile profile = buildProfileFromToolbar(false);
+    const LaunchProfile previous_default = default_profile_;
+    default_profile_ = profile;
+    wf_->run_mode = run_mode;
+    syncManagedFenrusLauncherOverride();
+    if (!team_app::launchProfileSharesLauncherIdentityPortable(previous_default, default_profile_) ||
+        previous_default.model != default_profile_.model ||
+        previous_default.reasoning_effort != default_profile_.reasoning_effort) {
+        syncOverridesWithDefaultLauncher(previous_default);
+    }
+
+    const int fenrus_index = fenrus_combo_ ? ComboBox_GetCurSel(fenrus_combo_) : 0;
+    if (fenrus_index <= 0) {
+        fenrus_launcher_override_.reset();
+        fenrus_launcher_sync_with_shared_profile_ = true;
+        agent_overrides_.erase("fenrus");
+    } else {
+        const LaunchPreset fenrus_preset = presetFromComboIndex(fenrus_index - 1);
+        fenrus_launcher_override_ = fenrus_preset;
+        fenrus_launcher_sync_with_shared_profile_ = false;
+        agent_overrides_["fenrus"] = buildProfileFromToolbarPreset(fenrus_preset, false);
+    }
+
     if (!console_runtime_connected_) {
         console_profile_sync_payload_ = currentToolbarProfilePayload();
         console_profile_sync_pending_ = true;
@@ -672,8 +703,6 @@ void AppWindow::syncConsoleStartupProfileFromUi() {
         return;
     }
 
-    TeamRunMode run_mode = teamRunModeFromComboIndex(ComboBox_GetCurSel(team_mode_combo_));
-    LaunchProfile profile = buildProfileFromToolbar(false);
     const std::string desired_profile_payload = currentToolbarProfilePayload();
     nlohmann::json command{
         {"cmd", "set_startup_profile"},
@@ -694,55 +723,64 @@ void AppWindow::syncConsoleStartupProfileFromUi() {
         command["reasoning_effort"] = profile.reasoning_effort;
     }
 
-    int fenrus_index = fenrus_combo_ ? ComboBox_GetCurSel(fenrus_combo_) : 0;
     if (fenrus_index <= 0) {
         command["fenrus_launcher"] = "default";
     } else {
         command["fenrus_launcher"] = launchPresetName(presetFromComboIndex(fenrus_index - 1));
     }
 
-    nlohmann::json response;
-    std::string error;
     console_profile_sync_payload_ = desired_profile_payload;
     console_profile_sync_pending_ = true;
     console_profile_sync_needed_on_connect_ = false;
     console_last_profile_sync_retry_tick_ = static_cast<unsigned long long>(GetTickCount64());
+
+    if (console_profile_sync_inflight_) {
+        return;
+    }
+
+    ActiveTeamAppInstance instance;
+    instance.pid = console_runtime_pid_;
+    instance.instance_id = console_runtime_instance_id_;
+    instance.session_id = console_runtime_session_id_;
+    instance.cmd_path = console_runtime_cmd_path_;
+    instance.resp_path = console_runtime_resp_path_;
+    instance.events_path = console_runtime_events_path_;
+
     const unsigned long long profile_sync_timeout_ms =
         envUnsignedLongLongOrDefaultLocal(
             "WIZARD_TEAM_APP_CONSOLE_PROFILE_SYNC_TIMEOUT_MS",
             5000ULL);
-    // Keep each UI-thread attempt short; transient startup lag is handled by
-    // the retry path below instead of blocking wrapper automation for 30s.
-    if (!sendCommandToConsoleRuntime(
-            command,
-            static_cast<unsigned long>(profile_sync_timeout_ms),
-            response,
-            error) ||
-        response.value("status", std::string{}) != "ok") {
-        // Treat target-instance timeouts as transient too — the runtime is
-        // alive (we just spawned it) but its automation loop has not yet
-        // drained the command file. Defer to the on-connect retry hook.
-        const bool transient_write_failure =
-            error == "failed to write temp command file" ||
-            error == "console runtime is not connected" ||
-            error == "timed out waiting for target instance response";
-        if (transient_write_failure) {
-            console_profile_sync_needed_on_connect_ = true;
-            console_last_profile_sync_retry_tick_ =
-                static_cast<unsigned long long>(GetTickCount64());
-            return;
+    auto promise = std::make_shared<std::promise<nlohmann::json>>();
+    console_profile_sync_future_ = promise->get_future();
+    console_profile_sync_inflight_ = true;
+    std::thread([promise,
+                 instance = std::move(instance),
+                 command = std::move(command),
+                 payload = desired_profile_payload,
+                 profile_sync_timeout_ms]() mutable {
+        nlohmann::json response;
+        std::string error;
+        const bool target_running =
+            instance.pid == 0 || isProcessRunningPortable(instance.pid);
+        bool ok = false;
+        if (target_running) {
+            ok = sendAutomationCommandToInstance(
+                instance,
+                command,
+                static_cast<unsigned long>(profile_sync_timeout_ms),
+                response,
+                error);
+        } else {
+            error = "console runtime is not connected";
         }
-        console_profile_sync_pending_ = false;
-        console_profile_sync_payload_.clear();
-        console_last_profile_sync_retry_tick_ = 0;
-        addChatLine(L"System",
-                    L"Failed to update console runtime startup profile.\n" +
-                        toWide(error.empty() ? response.value("msg", std::string("unknown error")) : error),
-                    kErrorColor);
-    } else {
-        console_last_profile_sync_retry_tick_ = 0;
-        console_force_ui_apply_ = true;
-    }
+        promise->set_value(nlohmann::json{
+            {"ok", ok},
+            {"target_running", target_running},
+            {"payload", payload},
+            {"response", response},
+            {"error", error},
+        });
+    }).detach();
 }
 
 void AppWindow::closeOwnedConsoleRuntime() {

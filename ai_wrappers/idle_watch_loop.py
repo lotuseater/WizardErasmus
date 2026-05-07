@@ -506,6 +506,18 @@ _CLAUDE_ELAPSED_TIMER = re.compile(
     r"\(?\s*\d+\s*[smh]\s*(?:·|\|)?\s*esc\s+to\s+(?:interrupt|cancel)\s*\)?",
     re.IGNORECASE,
 )
+_PROMPT_SUGGESTION_TEXT = re.compile(
+    r"^(?:use\s+/skills\s+to\s+list\s+available\s+skills"
+    r"|run\s+/review\s+on\s+my\s+current\s+changes"
+    r"|summari[sz]e\s+recent\s+commits)\s*$",
+    re.IGNORECASE,
+)
+_STATUS_FOOTER_LINE = re.compile(
+    r"^(?:gpt-\S+(?:\s|$)"
+    r"|tab\s+to\s+queue\s+message\b(?:.*\breset\b)?"
+    r"|.*\b\d+%\s+tokens\b(?:.*\breset\b)?)",
+    re.IGNORECASE,
+)
 
 
 def _strip_right_edge_artifact(line: str) -> str:
@@ -535,6 +547,19 @@ def _normalize_claude_dynamic_fragments(line: str) -> str:
     return line
 
 
+def _normalize_prompt_ui_noise(line: str) -> str:
+    stripped = line.strip()
+    if not stripped:
+        return ""
+    if _STATUS_FOOTER_LINE.search(stripped):
+        return ""
+    if re.match(r"^[›>❯]\s+(.+?)\s*$", stripped):
+        value = re.sub(r"^[›>❯]\s*", "", stripped).strip()
+        if _PROMPT_SUGGESTION_TEXT.match(value):
+            return ""
+    return line
+
+
 # Active-status detector. Matches:
 #   - Codex spinner bullets: ``• Working`` / ``◦ Running``
 #   - Parenthesized active-status with elapsed timer:
@@ -547,7 +572,7 @@ def _normalize_claude_dynamic_fragments(line: str) -> str:
 # tabs as "busy" and made ``_inject_nudge`` abort the typing of "go on"
 # (2026-05-03 live verification).
 _ACTIVE_STATUS_PATTERN = (
-    r"(?:^|\n)\s*[•◦]\s+(?:Working|Running)\b"
+    r"(?:^|\n)\s*[•◦·]\s+(?:Working|Running|Architecting|Thinking)\b"
     r"|\([^()]*\besc\s+to\s+(?:interrupt|cancel)\b[^()]*\)"
 )
 
@@ -571,6 +596,7 @@ def _normalize_snapshot_for_change_detection(snapshot: str) -> str:
         line = _normalize_active_status_for_change_detection(line)
         line = _normalize_claude_footer_for_change_detection(line)
         line = _normalize_claude_dynamic_fragments(line)
+        line = _normalize_prompt_ui_noise(line)
         if not line:
             continue
         normalized.append(line)
@@ -607,6 +633,8 @@ def active_prompt_text(snapshot: str) -> str:
             value = match.group(1).strip()
             if re.match(r"^\d+\.\s+\S", value):
                 return ""
+            if _PROMPT_SUGGESTION_TEXT.match(value):
+                return ""
             return value
         if re.match(r"^\s*[›>]\s*$", line):
             return ""
@@ -616,6 +644,25 @@ def active_prompt_text(snapshot: str) -> str:
 def effective_active_prompt_text(snapshot: str) -> str:
     """Return text already queued at the active prompt, if visible."""
     return active_prompt_text(snapshot)
+
+
+def _has_prompt_suggestion(snapshot: str) -> bool:
+    region = current_prompt_region(snapshot)
+    for raw_line in region.splitlines():
+        line = _strip_claude_box_borders(_strip_right_edge_artifact(raw_line)).strip()
+        match = re.match(r"^[›>❯]\s+(.+?)\s*$", line)
+        if match and _PROMPT_SUGGESTION_TEXT.match(match.group(1).strip()):
+            return True
+    return False
+
+
+def _looks_like_fresh_codex_welcome_suggestion(snapshot: str) -> bool:
+    text = snapshot or ""
+    return (
+        bool(re.search(r"\bOpenAI\s+Codex\b", text, re.IGNORECASE))
+        and "Tip:" in text
+        and _has_prompt_suggestion(text)
+    )
 
 
 def _has_visible_empty_prompt(snapshot: str) -> bool:
@@ -632,6 +679,9 @@ def _has_visible_empty_prompt(snapshot: str) -> bool:
             continue
         normalized = _strip_claude_box_borders(line).strip()
         if re.match(r"^[›>]\s*$", normalized):
+            return True
+        match = re.match(r"^[›>❯]\s+(.+?)\s*$", normalized)
+        if match and _PROMPT_SUGGESTION_TEXT.match(match.group(1).strip()):
             return True
     return False
 
@@ -1215,9 +1265,8 @@ def _build_pwsh_freshness_probe(
 
     - 0.0   → activity detected since last probe (history++ or buffer
               hash differs)
-    - float → seconds since `lastRequestAt` per status.extended
-    - None  → probe could not run (no client / pipe error / unparseable
-              timestamp). Caller falls back to OCR-only logic.
+    - None  → no agent activity detected since the previous probe
+    - None  → no activity, no client, pipe error, or unusable status.
 
     Used by the silent-tick path to suppress over-frequent "go on" when
     pwsh tells us the agent is actually doing work even though OCR
@@ -1264,8 +1313,10 @@ def _build_pwsh_freshness_probe(
             state["buffer_hash"] = current_buffer_hash
         if history_changed or buffer_changed:
             return 0.0
-        last_at = str(ext.get("lastRequestAt") or "")
-        return _parse_iso_timestamp_to_age_seconds(last_at, now_fn=now_fn)
+        # Deliberately ignore status.extended.lastRequestAt here. The loop
+        # itself reads/statuses the target pipe, so that timestamp mostly
+        # measures controller activity, not Codex/Claude work.
+        return None
 
     return probe
 
@@ -1433,10 +1484,11 @@ def _build_wizard_pwsh_injector(
                         pass
                     return False
                 if _snapshot_has_active_status(snapshot):
-                    try:
-                        return _write_ok(client.write("\x15", submit=False))
-                    except Exception:
-                        return False
+                    # The text is queued while the agent still looks busy.
+                    # Do not clear it and do not fall back to DAB; the loop
+                    # will submit the queued prompt once the active marker is
+                    # stale enough.
+                    return True
                 if not _submit_prompt():
                     return False
                 for _ in range(8):
@@ -1511,6 +1563,21 @@ def _build_wizard_pwsh_key_sender(
 
     def send(keys: str) -> bool:
         normalized = (keys or "").strip().lower()
+        send_keys = getattr(client, "send_keys", None)
+        if callable(send_keys) and normalized in {
+            "{enter}", "enter", "ctrl+u", "^u", "^c", "ctrl+c",
+            "{down}", "down", "{up}", "up", "shift+{tab}", "shift+tab",
+            "{backspace}", "backspace", "{escape}", "{esc}", "escape", "esc",
+        }:
+            try:
+                resp = send_keys(keys)
+            except Exception:
+                resp = None
+            ok = isinstance(resp, dict) and resp.get("status") in (None, "ok", "success")
+            if ok:
+                if normalized in {"{enter}", "enter", "ctrl+u", "^u"}:
+                    time.sleep(0.15)
+                return True
         if normalized in {"{enter}", "enter"}:
             before_prompt = _active_prompt_text()
             try:
@@ -1651,6 +1718,7 @@ class IdleWatchLoop:
     post_wake_retry_at: Optional[float] = None  # Fix 4: 5-min retry deadline
     post_wake_baseline: Optional[str] = None  # snapshot at wake to compare for progress
     _wake_last_seq: int = 0  # signal-bus cursor for early wake
+    nudge_cooldown_until: float = 0.0
 
     def _record(self, kind: str) -> None:
         self.last_event = kind
@@ -1972,31 +2040,59 @@ class IdleWatchLoop:
             return False
         return True
 
-    def _inject_nudge(self) -> None:
+    def _mark_nudge_attempt(self, delivery: str) -> None:
+        self.nudge_count += 1
+        self.nudge_cooldown_until = max(
+            self.nudge_cooldown_until,
+            self.clock() + max(0.0, float(self.period or 0.0)),
+        )
+        self._emit("wizard.loop.nudge_sent", {
+            "delivery": delivery,
+            "nudge": self.nudge,
+            "cooldown_until": float(self.nudge_cooldown_until),
+            "at": time.time(),
+        })
+
+    def _nudge_cooldown_active(self, snapshot: str) -> bool:
+        if self.clock() >= self.nudge_cooldown_until:
+            return False
+        prompt_text = effective_active_prompt_text(snapshot)
+        if prompt_text and _is_loop_owned_prompt_text(prompt_text, self.nudge):
+            return False
+        return True
+
+    def _inject_nudge(self, *, submit_stale_active: bool = False) -> bool:
         snapshot = self.observer()
         prompt_text = effective_active_prompt_text(snapshot)
+        if self._nudge_cooldown_active(snapshot):
+            self._status(f"Skip {self.nudge!r}; nudge cooldown active")
+            self._emit("wizard.loop.nudge_suppressed", {
+                "reason": "cooldown",
+                "cooldown_until": float(self.nudge_cooldown_until),
+                "at": time.time(),
+            })
+            self._record("nudge_cooldown_wait")
+            return False
         if prompt_text and _is_loop_owned_prompt_text(prompt_text, self.nudge):
             if _has_repeated_loop_owned_prompt_text(snapshot, self.nudge):
                 if self.prompt_clear_keys:
                     self._status("Clear repeated queued loop nudge")
                     self._send_keys(self.prompt_clear_keys)
                 prompt_text = ""
-            elif _snapshot_has_active_status(snapshot):
-                if self.prompt_clear_keys:
-                    self._status("Clear queued loop nudge during active work")
-                    self._send_keys(self.prompt_clear_keys)
-                self._record("active_work_queued_nudge_cleared")
-                return
+            elif _snapshot_has_active_status(snapshot) and not submit_stale_active:
+                self._status(f"Keep queued {self.nudge!r}; active work still visible")
+                self._emit("wizard.loop.nudge_pending", {
+                    "reason": "active_status",
+                    "nudge": self.nudge,
+                    "at": time.time(),
+                })
+                self._record("active_work_queued_nudge_pending")
+                return False
         if prompt_text and _is_loop_owned_prompt_text(prompt_text, self.nudge):
             self._status(f"Type {self.nudge!r} by submitting queued prompt")
             self._send_keys("{ENTER}")
-            self.nudge_count += 1
-            self._emit("wizard.loop.nudge_sent", {
-                "delivery": "submit_queued_prompt",
-                "nudge": self.nudge,
-                "at": time.time(),
-            })
-            return
+            self._mark_nudge_attempt("submit_queued_prompt")
+            return True
         if prompt_text and self.prompt_clear_keys:
             self._status("Clear stale prompt text")
             self._send_keys(self.prompt_clear_keys)
@@ -2012,12 +2108,8 @@ class IdleWatchLoop:
                 self.sleep_fn(self.menu_type_gap)
         self._status(f"Type {self.nudge!r}")
         self.injector(self.nudge)
-        self.nudge_count += 1
-        self._emit("wizard.loop.nudge_sent", {
-            "delivery": "injector",
-            "nudge": self.nudge,
-            "at": time.time(),
-        })
+        self._mark_nudge_attempt("injector")
+        return True
 
     def tick(self) -> str:
         """Run one sleep→observe→decide cycle and return the event kind.
@@ -2289,12 +2381,14 @@ class IdleWatchLoop:
                 self.silence_start = self.clock()
                 self._record("activity_detected_via_pwsh")
                 return "activity_detected_via_pwsh"
-            self._inject_nudge()
+            nudge_sent = self._inject_nudge(submit_stale_active=stable_active_prompt_visible)
             self.baseline = self.observer()
             self._refresh_menu_tracking(self.baseline)
             self.silence_start = self.clock()
-            self._record("prompt_idle_injected")
-            return "prompt_idle_injected"
+            if nudge_sent:
+                self._record("prompt_idle_injected")
+                return "prompt_idle_injected"
+            return self.last_event
         if silence_duration < self.period:
             self._record("silent_wait")
             return "silent_wait"
@@ -2306,14 +2400,16 @@ class IdleWatchLoop:
             self.silence_start = self.clock()
             self._record("activity_detected_via_pwsh")
             return "activity_detected_via_pwsh"
-        self._inject_nudge()
+        nudge_sent = self._inject_nudge()
         # Refresh the baseline so our own typing does not register as new
         # output on the next tick.
         self.baseline = self.observer()
         self._refresh_menu_tracking(self.baseline)
         self.silence_start = self.clock()
-        self._record("injected")
-        return "injected"
+        if nudge_sent:
+            self._record("injected")
+            return "injected"
+        return self.last_event
 
     def _consume_idle_signal(self) -> Optional[str]:
         """Check the per-session idle/busy hook signal.
@@ -2343,15 +2439,17 @@ class IdleWatchLoop:
         if idle_age < max(0.0, float(self.prompt_idle_timeout or 0.0)):
             self._record("hook_idle_waiting")
             return "hook_idle_waiting"
-        self._inject_nudge()
+        nudge_sent = self._inject_nudge()
         try:
             self.baseline = self.observer()
         except Exception:
             pass
         self._refresh_menu_tracking(self.baseline or "")
         self.silence_start = self.clock()
-        self._record("hook_idle_injected")
-        return "hook_idle_injected"
+        if nudge_sent:
+            self._record("hook_idle_injected")
+            return "hook_idle_injected"
+        return self.last_event
 
     def _freshness_says_recent_activity(self, current_snapshot: str) -> bool:
         """Consult the wizard pwsh freshness probe; return True when pwsh
@@ -2366,9 +2464,9 @@ class IdleWatchLoop:
             # reads/status probes can be recent while the agent itself is
             # stale and waiting for input.
             return False
-        # Hash a stable suffix of the snapshot — last 4KB is enough to
-        # detect output growth without sensitivity to scrollback drift.
-        tail = (current_snapshot or "")[-4096:]
+        # Hash a normalized suffix so spinner timers, status footers, and
+        # right-edge residue do not look like real agent progress.
+        tail = _normalize_snapshot_for_change_detection(current_snapshot or "")[-4096:]
         try:
             import hashlib
             buffer_hash = hashlib.md5(tail.encode("utf-8", errors="replace")).hexdigest()
@@ -3393,12 +3491,16 @@ def _spawn_via_cmdlet(
     if analysis_cache:
         run_env.setdefault("PSModuleAnalysisCachePath", analysis_cache)
     try:
+        spawn_timeout = float(os.environ.get("WIZARD_MANAGED_TERMINAL_SPAWN_TIMEOUT", "60") or "60")
+    except ValueError:
+        spawn_timeout = 60.0
+    try:
         completed = subprocess.run(
             [pwsh_exe, "-NoLogo", "-NoProfile", "-Command", invoke],
             capture_output=True,
             text=True,
             env=run_env,
-            timeout=20,
+            timeout=spawn_timeout,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return None
@@ -3999,6 +4101,8 @@ def classify_terminal_state(
         if state == "no_claude":
             return "no_codex"
         if state == "plan_mode":
+            if effective_active_prompt_text(snapshot) and _snapshot_has_active_status(snapshot):
+                return "codex"
             return "plan_mode"
         if state == "rate_limited":
             return "rate_limited"
@@ -4018,6 +4122,8 @@ def classify_terminal_state(
     if state == "process_exited":
         return "process_exited"
     if state == "plan_mode":
+        if effective_active_prompt_text(snapshot) and _snapshot_has_active_status(snapshot):
+            return "codex"
         return "plan_mode"
     if state == "rate_limited":
         return "rate_limited"
@@ -4555,6 +4661,9 @@ def maybe_send_initial_nudge(
     type_text = seed_text or nudge
     use_provider_plan_mode = bool(seed_text) and initial_prompt_in_plan_mode
     prompt_text = effective_active_prompt_text(snapshot)
+    if not seed_text and _looks_like_fresh_codex_welcome_suggestion(snapshot):
+        status("Initial nudge skipped: fresh Codex welcome suggestion is visible")
+        return False
     if (
         not seed_text
         and prompt_text

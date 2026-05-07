@@ -197,38 +197,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
             return;
         }
         SetWindowTextW(chat_input_, L"");
-        const std::string task_utf8 = toUtf8(task);
-        nlohmann::json response;
-        std::string error;
-        if (!sendCommandToConsoleRuntime(
-                nlohmann::json{{"cmd", "create_team"},
-                               {"task", task_utf8}},
-                10000,
-                response,
-                error)) {
-            const bool runtime_process_exited =
-                console_runtime_pid_ != 0 &&
-                !isProcessRunningPortable(console_runtime_pid_);
-            if (error == "console runtime is not connected" ||
-                runtime_process_exited) {
-                pending_console_runtime_task_ = task_utf8;
-                startup_requests_completed_ = false;
-                setStatusText(0, L"Waiting for console runtime...");
-                appendRunLogEvent("console_task_buffered",
-                                  "go_click_disconnected | error=" +
-                                      tailExcerpt(error, 180) +
-                                      " | prompt=" +
-                                      tailExcerpt(task_utf8, 220));
-                reconnectConsoleRuntime("go_click_create_team_disconnected");
-                return;
-            }
-            addChatLine(L"System",
-                        L"Failed to create the team in the console runtime.\n" +
-                            toWide(error),
-                        kErrorColor);
-        } else {
-            console_force_ui_apply_ = true;
-        }
+        queueTeamCreation(toUtf8(task));
         return;
     }
     if (restore_in_progress_) {
@@ -276,6 +245,8 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     selected_terminal_agent_id_.clear();
     resetTerminalSelectionTracking();
     restored_terminal_selection_lock_.clear();
+    automation_terminal_selection_lock_.clear();
+    automation_terminal_selection_lock_until_tick_ = 0;
     terminal_tab_order_.clear();
     terminal_readable_cache_.clear();
     terminal_last_requested_size_by_agent_.clear();

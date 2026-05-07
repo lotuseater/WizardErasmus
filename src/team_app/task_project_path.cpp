@@ -181,7 +181,7 @@ std::string inferTaskProjectPath(const std::string& task_text,
             return gitRootOrSelf(child);
         }
         if (!candidate_str.empty()) {
-            return gitRootOrSelf(candidate_str);
+            return candidate_str;
         }
     }
 

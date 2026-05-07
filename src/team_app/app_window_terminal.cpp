@@ -7,6 +7,7 @@
 #include "team_workflow_controller.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -86,6 +87,28 @@ bool envFlagEnabledLocal(const char* name, bool default_value = true) {
         return true;
     }
     return default_value;
+}
+
+std::string safePipeSegmentLocal(std::string_view value) {
+    std::string result;
+    result.reserve(std::min<size_t>(value.size(), 96));
+    for (unsigned char ch : value) {
+        if (std::isalnum(ch) || ch == '-' || ch == '_') {
+            result.push_back(static_cast<char>(ch));
+        } else {
+            result.push_back('-');
+        }
+        if (result.size() >= 96) {
+            break;
+        }
+    }
+    while (!result.empty() && result.front() == '-') {
+        result.erase(result.begin());
+    }
+    while (!result.empty() && result.back() == '-') {
+        result.pop_back();
+    }
+    return result.empty() ? std::string("session") : result;
 }
 
 std::filesystem::path envPathLocal(const char* name) {
@@ -467,7 +490,8 @@ void AppWindow::syncSingleAgentTerminalMirror() {
         bool launched = false;
 
         if (envFlagEnabledLocal("WIZARD_USE_MANAGED_TERMINAL_CMDLET", true)) {
-            const std::string session_id = "teamapp-mirror-" + agent_id;
+            const std::string session_id = "teamapp-mirror-" + safePipeSegmentLocal(agent_id);
+            const std::string pipe_name = "wizard-" + session_id;
             const auto psq = [](const std::string& value) {
                 return quoteForPowerShellSingleQuotedLocal(utf8ToWideLocal(value));
             };
@@ -486,6 +510,7 @@ void AppWindow::syncSingleAgentTerminalMirror() {
                 L"-Env @{ "
                 L"'WIZARD_TEAM_APP_AGENT_ID' = '" + psq(agent_id) + L"'; "
                 L"'WIZARD_TEAM_APP_MIRROR_LOG' = '" + escaped_path + L"'; "
+                L"'WIZARD_PWSH_CONTROL_PIPE' = '" + psq(pipe_name) + L"'; "
                 L"'WIZARD_TEAM_APP_MIRROR' = '1' "
                 L"}; "
                 L"$result | ConvertTo-Json -Compress -Depth 6";
@@ -508,17 +533,40 @@ void AppWindow::syncSingleAgentTerminalMirror() {
             const nlohmann::json payload =
                 nlohmann::json::parse(payload_text, nullptr, false);
             if (launch_result.success && payload.is_object()) {
-                single_agent_terminal_mirror_pid_ = payload.value("Pid", 0u);
+                const unsigned int launcher_pid = payload.value("Pid", 0u);
+                const unsigned int shell_pid = payload.value("ShellPid", 0u);
+                const std::string display_host =
+                    payload.value("TerminalDisplayHost", std::string{});
+                const std::string shell_pipe =
+                    payload.value("ShellPipe", payload.value("Pipe", std::string{}));
+                if (shell_pid != 0) {
+                    single_agent_terminal_mirror_pid_ = shell_pid;
+                } else if (display_host != "windows_terminal") {
+                    single_agent_terminal_mirror_pid_ = launcher_pid;
+                } else {
+                    appendRunLogEvent(
+                        "single_agent_terminal_visible_failed",
+                        "title=" + title +
+                            " | spawn_via=start_wizard_managed_terminal" +
+                            " | host=" + display_host +
+                            " | launcher_pid=" + std::to_string(launcher_pid) +
+                            " | error=missing_shell_pid");
+                    single_agent_terminal_mirror_pid_ = 0;
+                }
                 launched = single_agent_terminal_mirror_pid_ != 0;
                 single_agent_terminal_mirror_managed_ = launched;
-                appendRunLogEvent(
-                    "single_agent_terminal_visible",
-                    "pid=" + std::to_string(single_agent_terminal_mirror_pid_) +
-                        " | title=" + title +
-                        " | spawn_via=start_wizard_managed_terminal" +
-                        " | host=" + payload.value("TerminalDisplayHost", std::string{}) +
-                        " | tab_color=" + payload.value("WtTabColor", std::string{}) +
-                        " | pwsh=" + payload.value("ShellExecutable", std::string{}));
+                if (launched) {
+                    appendRunLogEvent(
+                        "single_agent_terminal_visible",
+                        "pid=" + std::to_string(single_agent_terminal_mirror_pid_) +
+                            " | launcher_pid=" + std::to_string(launcher_pid) +
+                            " | pipe=" + shell_pipe +
+                            " | title=" + title +
+                            " | spawn_via=start_wizard_managed_terminal" +
+                            " | host=" + display_host +
+                            " | tab_color=" + payload.value("WtTabColor", std::string{}) +
+                            " | pwsh=" + payload.value("ShellExecutable", std::string{}));
+                }
             } else {
                 appendRunLogEvent(
                     "single_agent_terminal_visible_failed",

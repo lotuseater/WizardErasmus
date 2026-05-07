@@ -320,7 +320,7 @@ def _inject_text_with_fallback(
     dab_post_text(hwnd, text)
     time.sleep(0.1)
     dab_post_keys(hwnd, "{ENTER}")
-    if _background_change_verified(observer, before):
+    if _background_change_verified(observer, before) and not _observer_prompt_contains(observer, text):
         return "background_success"
     return "background_failed_no_focus"
 
@@ -377,6 +377,57 @@ def _console_write_ok(result: Dict) -> bool:
         return int(written) > 0
     except (TypeError, ValueError):
         return True
+
+
+_CONSOLE_PROMPT_ROW = re.compile(r"^\s*(?:[│|]\s*)?[›>❯]\s*(?P<content>.*?)(?:\s*[│|])?\s*$")
+_CONSOLE_SUBMITTED_AFTER_PROMPT_MARKER = re.compile(
+    r"(?:^|\n)\s*(?:[•◦·]\s+(?:Working|Running|Architecting|Thinking)\b|(?:Working|Running|Architecting|Thinking)(?:[.…]+)?|esc\s+to\s+interrupt)\s*(?=\n|$)",
+    re.IGNORECASE,
+)
+
+
+def _visible_prompt_text_contains(visible_text: str, queued_text: str) -> bool:
+    value = (queued_text or "").strip()
+    if not value:
+        return False
+    visible = (visible_text or "").strip()
+    if value in visible:
+        return True
+    normalized_visible = re.sub(r"\s+", " ", visible).strip()
+    normalized_value = re.sub(r"\s+", " ", value).strip()
+    if normalized_value and normalized_value in normalized_visible:
+        return True
+    compact_visible = re.sub(r"\s+", "", visible)
+    compact_value = re.sub(r"\s+", "", value)
+    return bool(compact_value and compact_value in compact_visible)
+
+
+def _active_prompt_region_contains_text(region: str, text: str) -> bool:
+    value = (text or "").strip()
+    if not value:
+        return False
+    lines = (region or "").splitlines()
+    for index in range(len(lines) - 1, -1, -1):
+        match = _CONSOLE_PROMPT_ROW.match(lines[index].strip())
+        if not match:
+            continue
+        content = match.group("content").strip()
+        after = "\n".join(lines[index + 1 :])
+        if _CONSOLE_SUBMITTED_AFTER_PROMPT_MARKER.search(after):
+            return False
+        visible_prompt = "\n".join([content, *lines[index + 1 :]]).strip()
+        return _visible_prompt_text_contains(visible_prompt, value)
+    return False
+
+
+def _observer_prompt_contains(observer: Optional[Callable[[], str]], text: str) -> bool:
+    if observer is None:
+        return True
+    try:
+        snapshot = observer()
+    except Exception:
+        return True
+    return _native_pwsh_snapshot_prompt_contains(str(snapshot or ""), text)
 
 
 def _console_read_text(console_pid: int | None) -> tuple[str, int] | None:
@@ -553,7 +604,7 @@ def _native_pwsh_snapshot_prompt_contains(snapshot: str, text: str) -> bool:
     value = (text or "").strip()
     if not value:
         return False
-    return bool(snapshot and value in current_prompt_region(snapshot))
+    return _active_prompt_region_contains_text(current_prompt_region(snapshot), value)
 
 
 def _native_pwsh_prompt_visible(pipe: str) -> bool:
@@ -564,7 +615,7 @@ def _native_pwsh_prompt_visible(pipe: str) -> bool:
     if not isinstance(snapshot, str):
         snapshot = _native_pwsh_text_from_response(result)
     region = current_prompt_region(snapshot or "")
-    if re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", region, re.IGNORECASE):
+    if _CONSOLE_SUBMITTED_AFTER_PROMPT_MARKER.search(region):
         return False
     return bool(re.search(r"(?:^|\n)\s*[›>](?:\s+\S|\s*$)", region))
 
@@ -588,7 +639,7 @@ def _native_pwsh_verify_submitted_or_submit_queued(pipe: str, text: str) -> bool
                     return True
             return False
         region = current_prompt_region(snapshot or "")
-        working = re.search(r"(?:^|\n)\s*[•◦]\s+Working\b|esc to interrupt|Running\b", region, re.IGNORECASE)
+        working = _CONSOLE_SUBMITTED_AFTER_PROMPT_MARKER.search(region)
         prompt_visible = bool(re.search(r"(?:^|\n)\s*[›>](?:\s+\S|\s*$)", region)) and not working
         if not prompt_visible:
             return True

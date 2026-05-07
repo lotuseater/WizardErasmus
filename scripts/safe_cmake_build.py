@@ -13,6 +13,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import wizard_server_lifecycle
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_DIR = "build"
@@ -148,6 +150,27 @@ def build_target(target: str | None, jobs: int) -> int:
     return first.returncode
 
 
+def targets_rebuild_bridge(targets: list[str]) -> bool:
+    return any(target in {"", "wizard_erasmus"} for target in targets)
+
+
+def stop_bridge_for_rebuild(*, dry_run: bool = False) -> bool:
+    running = wizard_server_lifecycle.repo_bridge_processes(ROOT)
+    if not running:
+        return False
+    pids = ", ".join(str(process.pid) for process in running)
+    print(f"Stopping wizard_erasmus.exe before bridge rebuild: {pids}", flush=True)
+    result = wizard_server_lifecycle.stop_bridge(ROOT, quiet=True, dry_run=dry_run)
+    if result != 0:
+        raise RuntimeError("failed to stop wizard_erasmus.exe before bridge rebuild")
+    return True
+
+
+def restart_bridge_after_rebuild(*, dry_run: bool = False) -> int:
+    print("Restarting wizard_erasmus.exe after successful bridge rebuild.", flush=True)
+    return wizard_server_lifecycle.start_bridge(ROOT, quiet=True, dry_run=dry_run)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true", help="Run broad `cmake --build build`.")
@@ -156,6 +179,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--ctest", action="store_true", help="Run ctest after successful build.")
     parser.add_argument("--show-plan", action="store_true", help="Print inferred changed files and targets.")
     parser.add_argument("--dry-run", action="store_true", help="Print the build plan without running CMake.")
+    parser.add_argument(
+        "--no-bridge-restart",
+        action="store_true",
+        help="Do not stop/restart wizard_erasmus.exe even when rebuilding the bridge target.",
+    )
     return parser.parse_args(argv)
 
 
@@ -183,18 +211,33 @@ def main(argv: list[str] | None = None) -> int:
         print("No C++ build needed for the current changed files.")
         return 0
 
-    configured = ensure_configured()
-    if configured != 0:
-        return configured
+    bridge_was_running = False
+    if targets_rebuild_bridge(targets) and not args.no_bridge_restart:
+        try:
+            bridge_was_running = stop_bridge_for_rebuild()
+        except RuntimeError as exc:
+            print(f"Build aborted: {exc}", flush=True)
+            return 1
 
-    for target in targets:
-        result = build_target(target or None, jobs)
-        if result != 0:
-            return result
+    result = 0
+    try:
+        configured = ensure_configured()
+        if configured != 0:
+            result = configured
+        else:
+            for target in targets:
+                result = build_target(target or None, jobs)
+                if result != 0:
+                    break
 
-    if args.ctest:
-        return run_capture(["ctest", "--test-dir", BUILD_DIR, "--output-on-failure"]).returncode
-    return 0
+        if result == 0 and args.ctest:
+            result = run_capture(["ctest", "--test-dir", BUILD_DIR, "--output-on-failure"]).returncode
+    finally:
+        if bridge_was_running:
+            restart_result = restart_bridge_after_rebuild()
+            if result == 0 and restart_result != 0:
+                result = restart_result
+    return result
 
 
 if __name__ == "__main__":

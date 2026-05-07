@@ -177,9 +177,15 @@ def _build_deny_reason(paths: list[str], project_dir: str) -> str:
         "frequency + embedding-NN over historical sessions.\n"
         "  2. Call Read directly on the paths the predictor surfaces; for "
         "anything already in tool_cache.sqlite the call is a free cache hit.\n"
-        "  3. If you genuinely need open-ended exploration that the predictor "
-        "can't cover, set WIZARD_EXPLORE_INTERCEPT_MODE=off in the spawning "
-        "env and retry."
+        "  3. For genuinely broad/open-ended exploration the predictor can't "
+        "cover, use Repomix (~6.8× cheaper than an Explore subagent on this "
+        "codebase per the 2026-05-04 benchmark): "
+        "`mcp__repomix__pack_codebase(directory=<repo>, compress=True)` once, "
+        "then `mcp__repomix__grep_repomix_output` / `read_repomix_output` "
+        "against the pack. Schemas are deferred — load via "
+        "`ToolSearch(query=\"select:mcp__repomix__pack_codebase,mcp__repomix__grep_repomix_output,mcp__repomix__read_repomix_output\")` first.\n"
+        "  4. Last-resort escape hatch: set WIZARD_EXPLORE_INTERCEPT_MODE=off "
+        "in the spawning env and retry."
     )
     if paths:
         body = "\n".join(f"  - {p}" for p in paths[:MAX_CACHED_PATHS_LISTED])

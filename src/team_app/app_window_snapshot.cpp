@@ -545,16 +545,26 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
                    : (!statuses.empty() && statuses.begin().value().is_string()
                           ? statuses.begin().key()
                           : std::string{}));
+    const unsigned long long now =
+        static_cast<unsigned long long>(GetTickCount64());
+    const std::string automation_console_selection =
+        now <= automation_terminal_selection_lock_until_tick_
+            ? trimCopy(automation_terminal_selection_lock_)
+            : std::string{};
     const std::string effective_selected_agent =
-        !trimCopy(selected_agent_id_).empty()
+        !automation_console_selection.empty()
+            ? automation_console_selection
+            : (!trimCopy(selected_agent_id_).empty()
             ? selected_agent_id_
-            : first_terminal_candidate;
+            : first_terminal_candidate);
     const std::string effective_selected_terminal =
-        !trimCopy(selected_terminal_agent_id_).empty()
+        !automation_console_selection.empty()
+            ? automation_console_selection
+            : (!trimCopy(selected_terminal_agent_id_).empty()
             ? selected_terminal_agent_id_
             : (!effective_selected_agent.empty()
                    ? effective_selected_agent
-                   : first_terminal_candidate);
+                   : first_terminal_candidate));
     snapshot["selected_agent"] = effective_selected_agent;
     snapshot["selected_terminal_id"] = effective_selected_terminal;
     snapshot["terminal_tab_count"] = number_or(
@@ -899,10 +909,18 @@ std::string AppWindow::buildLightweightSnapshotJson() {
                        : (!remote_statuses.empty() && remote_statuses.begin().value().is_string()
                               ? remote_statuses.begin().key()
                               : std::string{}));
+        const unsigned long long now =
+            static_cast<unsigned long long>(GetTickCount64());
+        const std::string automation_console_selection =
+            now <= automation_terminal_selection_lock_until_tick_
+                ? trimCopy(automation_terminal_selection_lock_)
+                : std::string{};
         const std::string manual_console_selection =
-            (terminal_selection_source_ == TerminalSelectionSource::Manual ||
-             (!trimCopy(console_last_selected_agent_id_).empty() &&
-              trimCopy(console_last_selected_agent_id_) != trimCopy(selected_terminal_agent_id_)))
+            !automation_console_selection.empty()
+                ? automation_console_selection
+                : (terminal_selection_source_ == TerminalSelectionSource::Manual ||
+                   (!trimCopy(console_last_selected_agent_id_).empty() &&
+                    trimCopy(console_last_selected_agent_id_) != trimCopy(selected_terminal_agent_id_)))
                 ? trimCopy(console_last_selected_agent_id_)
                 : std::string{};
         const std::string effective_selected_agent =
@@ -990,8 +1008,20 @@ std::string AppWindow::buildLightweightSnapshotJson() {
         snapshot["task_state"] = std::move(task_state);
         snapshot["pending_resumes"] = wf_->pending_agent_resumes.size();
         snapshot["background_launch_mode"] = background_launch_mode_;
+        snapshot["chat_lines"] = wf_->chat_lines.size();
+        snapshot["sidebar_art_enabled"] = sidebar_art_ != nullptr;
+        snapshot["sidebar_art_frame"] = sidebar_art_frame_;
+        snapshot["terminal_show_low_signal"] = terminal_show_low_signal_;
         snapshot["default_profile"] = launchProfileToJson(default_profile_);
         snapshot["default_provider"] = providerNameForAgent("erasmus", default_profile_);
+        nlohmann::json active_providers = jsonObjectValueOr(snapshot, "active_provider_by_agent");
+        for (const auto& agent_id : agent_ids) {
+            active_providers[agent_id] = providerNameForAgent(agent_id, profileForAgent(agent_id));
+        }
+        if (!active_providers.contains("erasmus")) {
+            active_providers["erasmus"] = providerNameForAgent("erasmus", default_profile_);
+        }
+        snapshot["active_provider_by_agent"] = std::move(active_providers);
         snapshot["fenrus_launcher_selection"] =
             fenrus_launcher_override_
                 ? launchPresetName(*fenrus_launcher_override_)

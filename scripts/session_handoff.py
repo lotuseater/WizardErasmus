@@ -894,12 +894,54 @@ def powershell_control(
         if op == "read":
             return client.read(max_lines=max_lines)
         if op == "write":
+            key_payload = _wizard_pwsh_key_payload(text, explicit_only=True)
+            if key_payload is not None:
+                return _wizard_pwsh_send_keys(client, text)
             return client.write(text, submit=True)
+        if op == "keys":
+            return _wizard_pwsh_send_keys(client, text)
     except WizardPwshError as exc:
         return {"status": "error", "error": "transport", "message": str(exc)}
     except Exception as exc:
         return {"status": "error", "error": "client_failure", "message": str(exc)}
     return {"status": "error", "error": "unknown_op", "op": op}
+
+
+def _wizard_pwsh_key_payload(keys: str, *, explicit_only: bool = False) -> tuple[str, bool] | None:
+    """Map common loop/DAB key tokens to wizard-pwsh write payloads.
+
+    The control pipe's ``write`` verb writes literal characters plus optional
+    submit. Passing ``"{ENTER}"`` as text therefore types those seven
+    characters into TUIs. Keep the CLI helper aligned with the loop key sender
+    so manual resume/selection checks exercise the same path.
+    """
+    normalized = (keys or "").strip().lower()
+    if normalized == "{enter}" or (not explicit_only and normalized == "enter"):
+        return "", True
+    if normalized == "{ctrl+u}" or (not explicit_only and normalized in {"ctrl+u", "^u"}):
+        return "\x15", False
+    if normalized == "{ctrl+c}" or (not explicit_only and normalized in {"ctrl+c", "^c"}):
+        return "\x03", False
+    if normalized == "{down}" or (not explicit_only and normalized == "down"):
+        return "\x1b[B", False
+    if normalized == "{up}" or (not explicit_only and normalized == "up"):
+        return "\x1b[A", False
+    if normalized in {"shift+{tab}", "+{tab}"} or (not explicit_only and normalized == "shift+tab"):
+        return "\x1b[Z", False
+    return None
+
+
+def _wizard_pwsh_send_keys(client: Any, keys: str) -> dict[str, Any]:
+    mapped = _wizard_pwsh_key_payload(keys)
+    if mapped is None:
+        return {"status": "error", "error": "unsupported_keys", "keys": keys}
+    send_keys = getattr(client, "send_keys", None)
+    if callable(send_keys):
+        resp = send_keys(keys)
+        if isinstance(resp, dict) and resp.get("status") in (None, "ok", "success"):
+            return resp
+    payload, submit = mapped
+    return client.write(payload, submit=submit)
 
 
 def _discover_windows() -> list[SessionCandidate]:
@@ -1433,7 +1475,7 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "pwsh-control":
             p.add_argument("--pipe", default="")
             p.add_argument("--pid", type=int)
-            p.add_argument("--op", choices=("status", "read", "write"), default="status")
+            p.add_argument("--op", choices=("status", "read", "write", "keys"), default="status")
             p.add_argument("--text", default="")
             p.add_argument("--max-lines", type=int, default=120)
     return parser

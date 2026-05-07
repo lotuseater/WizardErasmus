@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <codecvt>
+#include <cctype>
 #include <cstdlib>
 #include <ctime>
 #include <locale>
@@ -309,7 +310,17 @@ std::filesystem::path teamAppConsoleBinaryPathPortable() {
         return normalizePathPortable(std::filesystem::u8path(resolved));
     }
 
-    return current;
+    if (!current.empty()) {
+        std::string filename = wideToUtf8Portable(current.filename().wstring());
+        std::transform(filename.begin(), filename.end(), filename.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (filename.find("wizard_team_app_console") != std::string::npos) {
+            return current;
+        }
+    }
+
+    return {};
 }
 
 std::filesystem::path homeDirectoryPortable() {

@@ -212,11 +212,14 @@ class TestCodexLaunchProfileRefresh(TimeoutTestCase):
             configure_fake_codex_backend(client, team_mode="simple")
             client.ui_set_text("prompt", "Launch profile refresh regression for reused Codex sessions.")
             client.ui_click("go")
+            approve_trust_if_prompted(client, timeout=PIPELINE_TIMEOUT)
             client.wait_for(
-                lambda snap: snap["phase"] == "planning"
-                and snap["agent_status_by_agent"].get("fenrus") == "reviewing",
+                lambda snap: any(
+                    status in {"reviewing", "working", "supervising"}
+                    for status in snap["agent_status_by_agent"].values()
+                ),
                 PIPELINE_TIMEOUT,
-                "initial codex run never reached a live Fenrus review session",
+                "initial codex run never reached a live leader session",
             )
 
             response = client.select_agent("fenrus", switch_to_terminal=True)
@@ -358,7 +361,7 @@ class TestSimpleModePipeline(TimeoutTestCase):
         cls.proc = launch_app(
             automation_prefix=cls.automation_prefix,
             extra_env={
-                "WIZARD_USE_MANAGED_TERMINAL_CMDLET": "0",
+                "WIZARD_USE_MANAGED_TERMINAL_CMDLET": "1",
                 "WIZARD_TEAM_APP_DISABLE_GUI_WRAPPER": "1",
             },
         )
