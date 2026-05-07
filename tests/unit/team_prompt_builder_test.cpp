@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "team_app/team_prompt_builder.h"
+#include "team_app/team_types.h"
 
 namespace {
 
@@ -27,6 +28,9 @@ TEST(TeamPromptBuilderTest, InitialPlanningPromptIncludesProjectAndEnvironmentCo
     EXPECT_NE(prompt.find("build-mac"), std::string::npos);
     EXPECT_NE(prompt.find("Do not infer a hidden prior task"), std::string::npos);
     EXPECT_NE(prompt.find("Full mode always requires at least one worker lane"), std::string::npos);
+    EXPECT_NE(prompt.find("CONTEXT_AREA:"), std::string::npos);
+    EXPECT_NE(prompt.find("FIRST_READS:"), std::string::npos);
+    EXPECT_NE(prompt.find("TOKEN_TIP:"), std::string::npos);
     EXPECT_NE(prompt.find("Worker 1"), std::string::npos);
     EXPECT_NE(prompt.find("Fenrus remains the blocking reviewer"), std::string::npos);
     EXPECT_EQ(prompt.find("TEAM_COMPOSITION: SOLO"), std::string::npos);
@@ -91,6 +95,8 @@ TEST(TeamPromptBuilderTest, FullModePlanPromptsPreserveExplicitSerialMultiVoiceU
               std::string::npos);
     EXPECT_NE(initial_prompt.find("Worker 2 depends on Worker 1"),
               std::string::npos);
+    EXPECT_NE(initial_prompt.find("Every `Worker N` section must include an Erasmus context contract"),
+              std::string::npos);
     EXPECT_NE(initial_prompt.find("for example `Worker-1` or `Worker 1`"),
               std::string::npos);
     EXPECT_NE(review_prompt.find("Do not collapse that kind of user-requested staging"),
@@ -101,8 +107,33 @@ TEST(TeamPromptBuilderTest, FullModePlanPromptsPreserveExplicitSerialMultiVoiceU
               std::string::npos);
     EXPECT_NE(review_prompt.find("accept either `Worker-1` or `Worker 1` notation"),
               std::string::npos);
+    EXPECT_NE(review_prompt.find("Reject plans whose worker sections lack the required Erasmus context contract lines"),
+              std::string::npos);
     EXPECT_NE(revision_prompt.find("keep that intentional structure unless it is plainly redundant"),
               std::string::npos);
+}
+
+TEST(TeamPromptBuilderTest, AgentContextContractParsesAndRejectsBroadScope) {
+    const std::string section =
+        "Worker 1: own the prompt builder lane.\n"
+        "CONTEXT_AREA: src/team_app/team_prompt_builder.cpp and tests/unit/team_prompt_builder_test.cpp\n"
+        "DO_NOT_INSPECT: build artifacts and data/runtime.\n"
+        "FIRST_READS: rg for buildInitialPlanningPrompt, then the local test file.\n"
+        "TOOL_HINTS: rg plus wizard_tests TeamPromptBuilderTest filter.\n"
+        "TOKEN_TIP: read only the matched functions before editing.\n"
+        "VERIFICATION: run TeamPromptBuilderTest.\n"
+        "TOOL_IDEA: add a helper only if the same contract text repeats.\n";
+
+    const auto contract = team_app::parseAgentContextContract(section);
+    EXPECT_EQ(contract.context_area,
+              "src/team_app/team_prompt_builder.cpp and tests/unit/team_prompt_builder_test.cpp");
+    EXPECT_EQ(contract.tool_idea, "add a helper only if the same contract text repeats.");
+    EXPECT_TRUE(team_app::agentContextContractIssues(contract, "worker-1").empty());
+
+    auto broad = contract;
+    broad.context_area = "whole repo";
+    EXPECT_FALSE(team_app::agentContextContractIssues(broad, "worker-1").empty());
+    EXPECT_TRUE(team_app::agentContextContractIssues(broad, "worker-1", true).empty());
 }
 
 TEST(TeamPromptBuilderTest, WorkerSubplanReviewPromptCarriesEnvironmentAndExecutionBias) {
@@ -121,6 +152,18 @@ TEST(TeamPromptBuilderTest, WorkerSubplanReviewPromptCarriesEnvironmentAndExecut
     wf.worker_subplan_states["worker-2"].lane_state.owned_scope = "Runtime split plus initial gate repair.";
     wf.worker_subplan_states["worker-2"].lane_state.dependencies = {"worker-1"};
     wf.worker_subplan_states["worker-2"].lane_state.verification_target = "Run the runtime split test and verify the gate repin.";
+    wf.worker_subplan_states["worker-2"].lane_state.context_contract.context_area =
+        "src/team_app runtime split and gate files";
+    wf.worker_subplan_states["worker-2"].lane_state.context_contract.do_not_inspect =
+        "unrelated platform UI files";
+    wf.worker_subplan_states["worker-2"].lane_state.context_contract.first_reads =
+        "runtime split source and focused gate test";
+    wf.worker_subplan_states["worker-2"].lane_state.context_contract.tool_hints =
+        "rg and focused wizard_tests filter";
+    wf.worker_subplan_states["worker-2"].lane_state.context_contract.token_tip =
+        "avoid rereading all workflow files";
+    wf.worker_subplan_states["worker-2"].lane_state.context_contract.verification =
+        "runtime split test and gate repin check";
     wf.worker_subplan_states["worker-2"].lane_state.current_round = 2;
     wf.worker_subplan_states["worker-2"].lane_state.round_objective = "Close the highest-risk review gap.";
     wf.worker_subplan_states["worker-2"].lane_state.convergence_status = "needs_rework";
@@ -134,6 +177,8 @@ TEST(TeamPromptBuilderTest, WorkerSubplanReviewPromptCarriesEnvironmentAndExecut
 
     EXPECT_NE(erasmus_prompt.find("Local environment note"), std::string::npos);
     EXPECT_NE(erasmus_prompt.find("Persistent lane state"), std::string::npos);
+    EXPECT_NE(erasmus_prompt.find("Context Contract From Erasmus"), std::string::npos);
+    EXPECT_NE(erasmus_prompt.find("CONTEXT_AREA: src/team_app runtime split and gate files"), std::string::npos);
     EXPECT_NE(erasmus_prompt.find("Current round: 2"), std::string::npos);
     EXPECT_NE(erasmus_prompt.find("Dependencies: worker-1"), std::string::npos);
     EXPECT_NE(erasmus_prompt.find("advisory review only"), std::string::npos);

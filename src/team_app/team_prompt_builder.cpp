@@ -77,6 +77,8 @@ std::string laneStateBlock(const team_app::WorkerSubplanState::LaneStateSnapshot
         return deps.str();
     };
 
+    const std::string context_contract =
+        team_app::buildAgentContextContractBlock(lane_state->context_contract);
     std::ostringstream out;
     out << "\n\nPersistent lane state:\n"
         << "- Goal: "
@@ -106,8 +108,11 @@ std::string laneStateBlock(const team_app::WorkerSubplanState::LaneStateSnapshot
         << (team_app::trimCopy(lane_state->convergence_status).empty()
                 ? "needs_rework"
                 : lane_state->convergence_status)
-        << "\n"
-        << "Re-use this lane state in your next step instead of rediscovering scope from scratch.";
+        << "\n";
+    if (!context_contract.empty()) {
+        out << "\n" << context_contract << "\n";
+    }
+    out << "Re-use this lane state and context contract in your next step instead of rediscovering scope from scratch.";
     return out.str();
 }
 
@@ -140,6 +145,23 @@ std::string taskInterpretationGuidance() {
         "Treat the Task block below as the complete user-visible request for this turn. "
         "Do not infer a hidden prior task, hidden Team App session, or hidden running instance unless the provided context explicitly says so. "
         "If the task is only a short greeting or conversational opener, keep the response minimal and do not inspect repository, session, beacon, or restore-state files first.";
+}
+
+std::string workerContextContractPlanningRules(bool exact_command_task) {
+    std::string exact_note = exact_command_task
+        ? " For exact-command lanes with no repo exploration, `FIRST_READS: none - execute the assigned command` is acceptable, but `CONTEXT_AREA` must still name the owned command, output file, or working directory."
+        : " For code/repo work, `FIRST_READS` must name the first files, tests, docs, or narrow searches the worker should use instead of saying to inspect everything.";
+    return
+        "\n\nEvery `Worker N` section must include an Erasmus context contract with these exact parseable lines:\n"
+        "CONTEXT_AREA: <specific files, modules, commands, output paths, or UI/runtime area this worker should look at first>\n"
+        "DO_NOT_INSPECT: <directories, logs, generated files, unrelated modules, or `none` if no extra exclusions>\n"
+        "FIRST_READS: <ordered first files/searches/tools, or none only for exact no-repo command lanes>\n"
+        "TOOL_HINTS: <concrete tools or commands likely to save tokens, e.g. rg, focused test, app harness, DAB, run_with_digest>\n"
+        "TOKEN_TIP: <one short instruction for limiting context and avoiding broad rediscovery>\n"
+        "VERIFICATION: <focused check the worker should run or observable artifact it must produce>\n"
+        "TOOL_IDEA: <optional helper/tool improvement if one would materially reduce repeated work>\n"
+        "Reject broad placeholders like `whole repo`, `project root`, `TBD`, or `TODO` in these fields."
+        + exact_note + " Subworkers inherit the parent worker's contract unless their subworker section gives a narrower one.";
 }
 
 } // anonymous namespace
@@ -209,6 +231,7 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
         "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
         "Do not keep exploring once you can name the execution shape; push deeper investigation into the later execution step. "
         + operational_guidance
+        + workerContextContractPlanningRules(isExactCommandOperationalTask(wf)) + "\n\n"
         + taskInterpretationGuidance() + " "
         "Do not ask for permission; proceed directly. "
         "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
@@ -239,6 +262,8 @@ std::string buildPlanRevisionPrompt(const TeamWorkflowState& wf) {
         "But if the user explicitly requested different workers, perspectives, voices, or turn-taking contributions, keep that intentional structure unless it is plainly redundant. "
         "If the Local environment note names a fixable repo or runtime blocker, fold that fix into one worker's owned execution scope and verification instead of returning another discovery-only plan.\n\n"
         + operational_guidance +
+        workerContextContractPlanningRules(isExactCommandOperationalTask(wf)) +
+        "\n\n"
         "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
         "Fenrus review:\n" + wf.fenrus_history + "\n\nCurrent plan:\n" + wf.erasmus_plan +
         buildProjectAndEnvironmentContext(wf);
@@ -314,6 +339,7 @@ std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
         "For such ordered creative writing tasks, do not request DECISION: REVISE solely because later worker sections lack `Dependencies:` labels when the requested order, file target, and one-contribution-per-worker ownership are otherwise clear. "
         "For software, runtime, repository, or other coordination work, verify that worker dependencies are explicitly named with a `Dependencies:` line if one lane depends on another; accept either `Worker-1` or `Worker 1` notation when the referenced lane is unambiguous. "
         "If the plan already gives clear ownership for a fixable repo or runtime defect, prefer DECISION: EXECUTE and let execution fix it. Request DECISION: REVISE only when ownership or verification for that blocker is still missing. "
+        "Reject plans whose worker sections lack the required Erasmus context contract lines (`CONTEXT_AREA`, `DO_NOT_INSPECT`, `FIRST_READS`, `TOOL_HINTS`, `TOKEN_TIP`, `VERIFICATION`) or use broad placeholders like `whole repo`, except exact-command/no-repo lanes that name concrete commands or output files. "
         "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
         + operational_guidance
         + readOnlyReviewRules() + " "
@@ -341,7 +367,8 @@ std::string buildPlanRecoveryPrompt(const TeamWorkflowState& wf) {
         "Fenrus reviewed your plan and requested revisions. "
         "Previous revision rounds did not resolve the concerns, so rewrite the team plan from scratch instead of patching the last draft. "
         "Keep an explicit `WORKER_COUNT: <1-7>` line, start with a short 'Highest-risk seams' section naming the boundaries or dependencies that were underdefined, "
-        "then give a full replacement split that resolves them concretely.\n\n"
+        "then give a full replacement split that resolves them concretely."
+        + workerContextContractPlanningRules(isExactCommandOperationalTask(wf)) + "\n\n"
         "Return the replacement plan in this response; do not continue broad repo exploration here.\n\n"
         "Fenrus review history:\n" + wf.fenrus_history + "\n\nCurrent plan:\n" + wf.erasmus_plan +
         buildProjectAndEnvironmentContext(wf) +
@@ -711,6 +738,22 @@ bool isPlanStructurallyValid(const std::string& plan) {
     };
     if (!(containsCaseInsensitive(plan, "Worker 1:") || containsCaseInsensitive(plan, "Worker-1:"))) {
         return false;
+    }
+
+    const int declared_worker_count = parsePlannedWorkerCount(plan);
+    if (declared_worker_count <= 0) {
+        return false;
+    }
+    for (int index = 1; index <= declared_worker_count; ++index) {
+        const std::string worker_id = "worker-" + std::to_string(index);
+        const std::string section = extractWorkerSection(plan, index);
+        if (trimCopy(section).empty()) {
+            return false;
+        }
+        const AgentContextContract contract = parseAgentContextContract(section);
+        if (!agentContextContractIssues(contract, worker_id, false).empty()) {
+            return false;
+        }
     }
 
     return true;

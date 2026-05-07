@@ -50,8 +50,9 @@ bool isFenrusBypassEnabled();
 // the Fenrus DECISION: EXECUTE/REVISE round-trip can be safely skipped:
 //   - contains a single ``WORKER_COUNT: <N>`` line with 1 <= N <= 7
 //   - contains at least ``Worker 1:`` (case-insensitive)
+//   - each declared worker section carries a complete Erasmus context contract
 //   - does NOT contain unresolved ``TODO:`` or ``FIXME:`` markers in the body
-// All three must hold; any failure means the existing Claude round-trip runs.
+// All checks must hold; any failure means the existing reviewer round-trip runs.
 bool isPlanStructurallyValid(const std::string& plan);
 
 } // namespace team_app

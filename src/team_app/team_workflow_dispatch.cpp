@@ -181,6 +181,7 @@ void TeamWorkflowController::launchWorkerPlanning(const std::string& worker_id) 
         "If Erasmus already gave you an exact command, output path, or numbered operational checklist, preserve that contract exactly and prefer direct execution over helper-task fan-out. "
         "If the work is narrow or mostly sequential, start with `EXECUTION_MODE: DIRECT` and include `Goal:`, `Dependencies:`, `Steps:`, and `Verification:` lines. "
         "If the work has real internal parallelism, start with `SUBWORKER_COUNT: <1-3>` and then provide that many concrete helper-task sections with headings `Subworker 1`, `Subworker 2`, and `Subworker 3` only as needed. "
+        "Any helper tasks you define inherit Erasmus's context contract and may only narrow it unless a concrete blocker requires broadening. "
         "Use helper tasks only when the work is independently parallelizable; otherwise keep ownership and execute directly. "
         "If part of your assignment depends on another lane, name that explicitly with a `Dependencies:` line instead of pretending it can run in parallel. "
         "Timebox reconnaissance aggressively: inspect only the minimum needed to produce the first executable contract in this response. "
@@ -241,6 +242,7 @@ void TeamWorkflowController::finishWorkerSubplanReview(const std::string& worker
                 "You may either:\n"
                 "- use `EXECUTION_MODE: DIRECT` and provide a bounded execution contract when the work is narrow or sequential, or\n"
                 "- use `SUBWORKER_COUNT: <1-3>` and provide that many concrete helper-task sections when the work is independently parallelizable.\n\n"
+                "Any helper subworker sections inherit Erasmus's context contract from your lane and may only narrow it unless a concrete blocker requires broadening.\n\n"
                 "If the review calls out a concrete repo or runtime defect that belongs in execution, give it explicit ownership and verification instead of restating it as a blocker.\n\n"
                 "Return only the revised execution contract.\n\n"
                 + buildOriginalTaskBlock(s_) + "\n\n"
@@ -349,6 +351,12 @@ void TeamWorkflowController::launchWorkerExecution(const std::string& worker_id)
     if (serial_shared_file_lane && delegate_) {
         delegate_->setAgentReasoningEffortOverride(worker_id, "low");
     }
+    const std::string context_contract =
+        buildAgentContextContractBlock(it->second.lane_state.context_contract);
+    const std::string context_guidance = context_contract.empty()
+        ? std::string{}
+        : context_contract +
+              "\nStay inside this context contract first. Broaden only when a concrete blocker requires it, and say why.\n\n";
     const std::string operational_guidance = isExactCommandOperationalTask(s_)
         ? "This is an exact-command operational lane. Run the assigned command yourself before you answer. "
           "Do not restate the numbered plan, do not return `WORKER_COUNT`, and do not tell Erasmus or Fenrus what they should do next. "
@@ -376,6 +384,7 @@ void TeamWorkflowController::launchWorkerExecution(const std::string& worker_id)
         prompt =
             "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App.\n"
             "Work only in: " + project_path + "\n\n"
+            + context_guidance +
             "This is a serial shared-file micro-lane. Do only your assigned create/append step now.\n"
             "Do not plan, do not summarize the team task, do not coordinate other workers, and do not return `WORKER_COUNT`.\n"
             "The assigned line text is authoritative. Write exactly that line, then verify the shared file state.\n"
@@ -391,6 +400,7 @@ void TeamWorkflowController::launchWorkerExecution(const std::string& worker_id)
             "Execute your assignment directly in the target project instead of spawning subworkers. "
             "Finish the work end-to-end yourself, run the targeted verification needed to defend the result, and report only concrete completed outcomes. "
             "When Erasmus already gave you exact commands, output paths, or expected file contents, follow that contract directly instead of broadening the task into exploratory repo work. "
+            "Stay inside the Erasmus context contract first; broaden only when a concrete blocker requires it and state why. "
             + dependency_guidance
             + operational_guidance
             + serial_shared_file_guidance + "\n\n"
@@ -471,6 +481,15 @@ void TeamWorkflowController::launchSubworkersFor(const std::string& worker_id) {
         }
     }
 
+    const std::string parent_context_contract =
+        buildAgentContextContractBlock(
+            it->second.lane_state.context_contract,
+            "Inherited Context Contract From Erasmus");
+    const std::string parent_context_guidance = parent_context_contract.empty()
+        ? std::string{}
+        : parent_context_contract +
+              "\nThis inherited contract bounds all helper child work. A subworker may narrow it in its own section but must not broaden it without a concrete blocker.\n\n";
+
     for (int index = 1; index <= it->second.planned_subworker_count; ++index) {
         std::string child_id = subworkerIdFor(worker_id, index);
         std::string section = extractSubworkerSection(it->second.plan, index);
@@ -499,8 +518,10 @@ void TeamWorkflowController::launchSubworkersFor(const std::string& worker_id) {
             "You are " + promptIdentityForAgent(child_id) + " inside Wizard Team App. "
             "Execute your subtask directly in the target project. "
             "Do the work, verify the result with a direct check, then summarize the concrete changes you made. "
-            "Only claim exact properties if you explicitly verified them.\n\n"
+            "Only claim exact properties if you explicitly verified them. "
+            "Stay inside the inherited context contract first; broaden only when a concrete blocker requires it and state why.\n\n"
             + buildOriginalTaskBlock(s_) + "\n\n"
+            + parent_context_guidance +
             "Your parent worker assignment:\n" + it->second.assignment + "\n\n"
             "Approved worker sub-plan:\n" + it->second.plan + "\n\n"
             "Your subworker section:\n" + section +

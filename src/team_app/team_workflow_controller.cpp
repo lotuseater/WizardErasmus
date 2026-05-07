@@ -576,7 +576,8 @@ struct PlanStructureDiagnostics {
     std::vector<std::string> issues;
 };
 
-PlanStructureDiagnostics analyzePlanStructure(const std::string& plan) {
+PlanStructureDiagnostics analyzePlanStructure(const TeamWorkflowState& state,
+                                              const std::string& plan) {
     PlanStructureDiagnostics diagnostics;
     diagnostics.declared_worker_count = parsePlannedWorkerCount(plan);
     if (diagnostics.declared_worker_count <= 0) {
@@ -587,6 +588,7 @@ PlanStructureDiagnostics analyzePlanStructure(const std::string& plan) {
 
     const std::vector<std::string> allowed_workers =
         workerIdsForCount(diagnostics.declared_worker_count);
+    const bool allow_broad_context = isExactCommandOperationalTask(state);
     std::map<std::string, std::vector<std::string>> dependency_graph;
     std::set<std::string> present_workers;
 
@@ -604,6 +606,11 @@ PlanStructureDiagnostics analyzePlanStructure(const std::string& plan) {
         present_workers.insert(worker_id);
         auto& deps = dependency_graph[worker_id];
         deps = parseDependencyTargets(section, allowed_workers);
+        const AgentContextContract contract = parseAgentContextContract(section);
+        for (const auto& issue :
+             agentContextContractIssues(contract, worker_id, allow_broad_context)) {
+            diagnostics.issues.push_back(issue);
+        }
 
         for (const auto& dep : deps) {
             if (dep == worker_id) {
@@ -691,6 +698,9 @@ std::string buildStructuralPlanRepairPrompt(const TeamWorkflowState& state,
         << "\nReturn a corrected team plan with:\n"
         << "- exactly one line `WORKER_COUNT: <1-7>`\n"
         << "- that many extractable `Worker N` sections\n"
+        << "- every worker section containing exact context contract lines: `CONTEXT_AREA:`, `DO_NOT_INSPECT:`, `FIRST_READS:`, `TOOL_HINTS:`, `TOKEN_TIP:`, and `VERIFICATION:`\n"
+        << "- `CONTEXT_AREA:` narrowed to concrete files, modules, commands, output paths, or UI/runtime areas instead of `whole repo`, unless this is a no-repo exact-command lane with a concrete owned command/output\n"
+        << "- `FIRST_READS:` naming the first files/searches/tools to use, or `none - execute the assigned command` only for exact command lanes\n"
         << "- `Dependencies:` only when a lane truly waits on another lane; reference the upstream lane as `Worker-1` or `Worker 1`\n"
         << "- no self-dependencies and no dependency cycles\n\n"
         << "Do not continue broad repo exploration here. Rewrite the structure so Team App can launch it directly.\n\n"
@@ -1206,7 +1216,7 @@ void TeamWorkflowController::markRelevantSupervisorsDirty(const std::string& age
 // ── Phase transition methods ────────────────────────────────────
 
 void TeamWorkflowController::spawnWorkers(const std::string& erasmus_plan) {
-    const PlanStructureDiagnostics diagnostics = analyzePlanStructure(erasmus_plan);
+    const PlanStructureDiagnostics diagnostics = analyzePlanStructure(s_, erasmus_plan);
     if (!diagnostics.issues.empty()) {
         s_.workers_launched = false;
         s_.plan_review_pending = false;
@@ -1426,7 +1436,7 @@ void TeamWorkflowController::handleCompletedPrompt(
                 }
             }
         }
-        const PlanStructureDiagnostics diagnostics = analyzePlanStructure(response);
+        const PlanStructureDiagnostics diagnostics = analyzePlanStructure(s_, response);
         if (!diagnostics.issues.empty() && s_.run_mode == TeamRunMode::Full) {
             std::ostringstream detail;
             for (const auto& issue : diagnostics.issues) {
@@ -1620,7 +1630,7 @@ void TeamWorkflowController::handleCompletedPrompt(
         if (wants_revision &&
             isExactCommandOperationalTask(s_) &&
             isBarePlanReviewRevise(response)) {
-            const PlanStructureDiagnostics diagnostics = analyzePlanStructure(s_.erasmus_plan);
+            const PlanStructureDiagnostics diagnostics = analyzePlanStructure(s_, s_.erasmus_plan);
             if (diagnostics.issues.empty()) {
                 wants_revision = false;
                 delegate_->onChatLine(

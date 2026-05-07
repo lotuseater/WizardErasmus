@@ -686,11 +686,78 @@ TreeAgent treeAgentFromJson(const json& payload) {
     return agent;
 }
 
+json agentContextContractToJson(const AgentContextContract& contract) {
+    return json{
+        {"context_area", sanitizeUtf8(contract.context_area)},
+        {"do_not_inspect", sanitizeUtf8(contract.do_not_inspect)},
+        {"first_reads", sanitizeUtf8(contract.first_reads)},
+        {"tool_hints", sanitizeUtf8(contract.tool_hints)},
+        {"token_tip", sanitizeUtf8(contract.token_tip)},
+        {"verification", sanitizeUtf8(contract.verification)},
+        {"tool_idea", sanitizeUtf8(contract.tool_idea)},
+    };
+}
+
+AgentContextContract agentContextContractFromJson(const json& payload) {
+    AgentContextContract contract;
+    contract.context_area = payload.value("context_area", std::string{});
+    contract.do_not_inspect = payload.value("do_not_inspect", std::string{});
+    contract.first_reads = payload.value("first_reads", std::string{});
+    contract.tool_hints = payload.value("tool_hints", std::string{});
+    contract.token_tip = payload.value("token_tip", std::string{});
+    contract.verification = payload.value("verification", std::string{});
+    contract.tool_idea = payload.value("tool_idea", std::string{});
+    return contract;
+}
+
+json laneStateSnapshotToJson(const WorkerSubplanState::LaneStateSnapshot& lane_state) {
+    json dependencies = json::array();
+    for (const auto& dependency : lane_state.dependencies) {
+        dependencies.push_back(sanitizeUtf8(dependency));
+    }
+    return json{
+        {"goal", sanitizeUtf8(lane_state.goal)},
+        {"owned_scope", sanitizeUtf8(lane_state.owned_scope)},
+        {"dependencies", std::move(dependencies)},
+        {"verification_target", sanitizeUtf8(lane_state.verification_target)},
+        {"strongest_evidence", sanitizeUtf8(lane_state.strongest_evidence)},
+        {"open_blocker", sanitizeUtf8(lane_state.open_blocker)},
+        {"current_round", lane_state.current_round},
+        {"round_objective", sanitizeUtf8(lane_state.round_objective)},
+        {"convergence_status", sanitizeUtf8(lane_state.convergence_status)},
+        {"context_contract", agentContextContractToJson(lane_state.context_contract)},
+    };
+}
+
+WorkerSubplanState::LaneStateSnapshot laneStateSnapshotFromJson(const json& payload) {
+    WorkerSubplanState::LaneStateSnapshot lane_state;
+    lane_state.goal = payload.value("goal", std::string{});
+    lane_state.owned_scope = payload.value("owned_scope", std::string{});
+    if (payload.contains("dependencies") && payload["dependencies"].is_array()) {
+        for (const auto& item : payload["dependencies"]) {
+            if (item.is_string()) {
+                lane_state.dependencies.push_back(item.get<std::string>());
+            }
+        }
+    }
+    lane_state.verification_target = payload.value("verification_target", std::string{});
+    lane_state.strongest_evidence = payload.value("strongest_evidence", std::string{});
+    lane_state.open_blocker = payload.value("open_blocker", std::string{});
+    lane_state.current_round = payload.value("current_round", 1);
+    lane_state.round_objective = payload.value("round_objective", std::string{});
+    lane_state.convergence_status = payload.value("convergence_status", std::string{"needs_rework"});
+    if (payload.contains("context_contract") && payload["context_contract"].is_object()) {
+        lane_state.context_contract = agentContextContractFromJson(payload["context_contract"]);
+    }
+    return lane_state;
+}
+
 json workerSubplanStateToJson(const WorkerSubplanState& state) {
     return json{{"assignment", sanitizeUtf8(state.assignment)},
                 {"plan", sanitizeUtf8(state.plan)},
                 {"erasmus_review", sanitizeUtf8(state.erasmus_review)},
                 {"fenrus_review", sanitizeUtf8(state.fenrus_review)},
+                {"lane_state", laneStateSnapshotToJson(state.lane_state)},
                 {"review_round", state.review_round},
                 {"active_review_round", state.active_review_round},
                 {"planned_subworker_count", state.planned_subworker_count},
@@ -709,6 +776,9 @@ WorkerSubplanState workerSubplanStateFromJson(const json& payload) {
     state.plan = payload.value("plan", std::string{});
     state.erasmus_review = payload.value("erasmus_review", std::string{});
     state.fenrus_review = payload.value("fenrus_review", std::string{});
+    if (payload.contains("lane_state") && payload["lane_state"].is_object()) {
+        state.lane_state = laneStateSnapshotFromJson(payload["lane_state"]);
+    }
     state.review_round = payload.value("review_round", 0);
     state.active_review_round = payload.value("active_review_round", 0);
     state.planned_subworker_count = payload.value("planned_subworker_count", kWorkerCount);
@@ -835,6 +905,7 @@ json workstreamToJson(const Workstream& workstream) {
         {"agent_id", sanitizeUtf8(workstream.agent_id)},
         {"assignment", sanitizeUtf8(workstream.assignment)},
         {"execution_contract", sanitizeUtf8(workstream.execution_contract)},
+        {"lane_state", laneStateSnapshotToJson(workstream.lane_state)},
         {"task_node_ids", workstream.task_node_ids},
         {"review_gate_id", sanitizeUtf8(workstream.review_gate_id)},
         {"ready_to_schedule", workstream.ready_to_schedule},
@@ -852,6 +923,9 @@ Workstream workstreamFromJson(const json& payload) {
     workstream.agent_id = payload.value("agent_id", std::string{});
     workstream.assignment = payload.value("assignment", std::string{});
     workstream.execution_contract = payload.value("execution_contract", std::string{});
+    if (payload.contains("lane_state") && payload["lane_state"].is_object()) {
+        workstream.lane_state = laneStateSnapshotFromJson(payload["lane_state"]);
+    }
     if (payload.contains("task_node_ids") && payload["task_node_ids"].is_array()) {
         for (const auto& item : payload["task_node_ids"]) {
             if (item.is_string()) {

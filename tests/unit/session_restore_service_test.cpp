@@ -1186,7 +1186,30 @@ TEST(SessionRestoreServiceTest, PersistAndRestoreStructuredWorkflowState) {
     workstream.ready_to_schedule = true;
     workstream.meta.owner = "worker-1";
     workstream.meta.status = "ready";
+    workstream.lane_state.goal = "Ship the implementation lane.";
+    workstream.lane_state.owned_scope = "src/team_app/session_restore_service.cpp";
+    workstream.lane_state.dependencies = {"worker-0"};
+    workstream.lane_state.verification_target = "Run SessionRestoreServiceTest.";
+    workstream.lane_state.context_contract.context_area =
+        "src/team_app/session_restore_service.cpp and tests/unit/session_restore_service_test.cpp";
+    workstream.lane_state.context_contract.do_not_inspect =
+        "runtime logs and unrelated UI files";
+    workstream.lane_state.context_contract.first_reads =
+        "session_restore_service.cpp serializer helpers and this test";
+    workstream.lane_state.context_contract.tool_hints =
+        "rg and focused wizard_tests SessionRestoreServiceTest filter";
+    workstream.lane_state.context_contract.token_tip =
+        "read only restore JSON helper slices";
+    workstream.lane_state.context_contract.verification =
+        "restore round-trip preserves lane state and context contract";
     wf.workstreams[workstream.id] = workstream;
+
+    team_app::WorkerSubplanState subplan;
+    subplan.assignment = workstream.assignment;
+    subplan.plan = workstream.execution_contract;
+    subplan.execute_directly = true;
+    subplan.lane_state = workstream.lane_state;
+    wf.worker_subplan_states["worker-1"] = subplan;
 
     team_app::TaskNode task;
     task.id = "task-1";
@@ -1292,6 +1315,14 @@ TEST(SessionRestoreServiceTest, PersistAndRestoreStructuredWorkflowState) {
     EXPECT_EQ(restored->wf.active_plan_draft->id, "plan-1");
     ASSERT_TRUE(restored->wf.workstreams.contains("workstream-1"));
     EXPECT_EQ(restored->wf.workstreams.at("workstream-1").agent_id, "worker-1");
+    EXPECT_EQ(restored->wf.workstreams.at("workstream-1").lane_state.context_contract.context_area,
+              "src/team_app/session_restore_service.cpp and tests/unit/session_restore_service_test.cpp");
+    ASSERT_TRUE(restored->wf.worker_subplan_states.contains("worker-1"));
+    EXPECT_EQ(restored->wf.worker_subplan_states.at("worker-1").lane_state.context_contract.verification,
+              "restore round-trip preserves lane state and context contract");
+    ASSERT_EQ(restored->wf.worker_subplan_states.at("worker-1").lane_state.dependencies.size(), 1u);
+    EXPECT_EQ(restored->wf.worker_subplan_states.at("worker-1").lane_state.dependencies.front(),
+              "worker-0");
     ASSERT_TRUE(restored->wf.task_nodes.contains("task-1"));
     EXPECT_EQ(restored->wf.task_nodes.at("task-1").execution_mode, "direct");
     ASSERT_TRUE(restored->wf.review_gates.contains("review-gate-1"));

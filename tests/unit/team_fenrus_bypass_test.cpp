@@ -24,6 +24,16 @@ protected:
     void TearDown() override { set_env("WIZARD_TEAM_APP_FENRUS_BYPASS", ""); }
 };
 
+std::string contextContract(const std::string& area = "src/team_app") {
+    return
+        "CONTEXT_AREA: " + area + "\n"
+        "DO_NOT_INSPECT: build artifacts and unrelated generated files.\n"
+        "FIRST_READS: rg for the owned symbol, then the smallest matching file slice.\n"
+        "TOOL_HINTS: rg and the focused unit test named by the worker.\n"
+        "TOKEN_TIP: read only matched symbol neighborhoods before editing.\n"
+        "VERIFICATION: run the focused test or artifact check for this lane.\n";
+}
+
 TEST_F(FenrusBypassEnvTest, EnabledOnlyWhenEnvIsExactlyOne) {
     set_env("WIZARD_TEAM_APP_FENRUS_BYPASS", "");
     EXPECT_FALSE(team_app::isFenrusBypassEnabled());
@@ -50,24 +60,44 @@ TEST(FenrusBypassPredicate, ValidSingleWorkerPlanAccepted) {
     const std::string plan =
         "Plan summary: tighten the build script.\n"
         "WORKER_COUNT: 1\n"
-        "Worker 1: edit the cmake guard, run smart_build.\n";
+        "Worker 1: edit the cmake guard, run smart_build.\n" +
+        contextContract("scripts/safe_cmake_build.py and tests/python/safe_cmake_build_test.py");
     EXPECT_TRUE(team_app::isPlanStructurallyValid(plan));
 }
 
 TEST(FenrusBypassPredicate, ValidThreeWorkerPlanAccepted) {
     const std::string plan =
         "WORKER_COUNT: 3\n"
-        "Worker 1: do A\n"
-        "Worker 2: do B\n"
-        "Worker 3: do C\n";
+        "Worker 1: do A\n" +
+        contextContract("src/a.cpp") +
+        "Worker 2: do B\n" +
+        contextContract("src/b.cpp") +
+        "Worker 3: do C\n" +
+        contextContract("tests/test_c.cpp");
     EXPECT_TRUE(team_app::isPlanStructurallyValid(plan));
 }
 
 TEST(FenrusBypassPredicate, AlternateWorkerDashOneNotation) {
     const std::string plan =
         "WORKER_COUNT: 1\n"
-        "Worker-1: do A\n";
+        "Worker-1: do A\n" +
+        contextContract("src/a.cpp");
     EXPECT_TRUE(team_app::isPlanStructurallyValid(plan));
+}
+
+TEST(FenrusBypassPredicate, MissingContextContractRejected) {
+    const std::string plan =
+        "WORKER_COUNT: 1\n"
+        "Worker 1: edit the cmake guard, run smart_build.\n";
+    EXPECT_FALSE(team_app::isPlanStructurallyValid(plan));
+}
+
+TEST(FenrusBypassPredicate, BroadContextContractRejected) {
+    const std::string plan =
+        "WORKER_COUNT: 1\n"
+        "Worker 1: edit the cmake guard.\n" +
+        contextContract("whole repo");
+    EXPECT_FALSE(team_app::isPlanStructurallyValid(plan));
 }
 
 TEST(FenrusBypassPredicate, MissingWorkerCountRejected) {

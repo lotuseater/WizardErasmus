@@ -7,6 +7,30 @@ namespace {
 
 using namespace team_workflow_controller_test_support;
 
+std::string contextContractFor(int worker_index,
+                               const std::string& area = "src/team_app") {
+    return
+        "CONTEXT_AREA: " + area + " lane " + std::to_string(worker_index) + "\n"
+        "DO_NOT_INSPECT: build artifacts, data/runtime, and unrelated generated files.\n"
+        "FIRST_READS: rg for the owned symbols, then the smallest matching source/test slice.\n"
+        "TOOL_HINTS: use rg and the focused wizard_tests filter for this lane.\n"
+        "TOKEN_TIP: avoid broad rediscovery; keep reads inside the named context area.\n"
+        "VERIFICATION: run the focused test or artifact check promised by this lane.\n";
+}
+
+team_app::AgentContextContract contextContractObject(
+    int worker_index,
+    const std::string& area = "src/team_app") {
+    team_app::AgentContextContract contract;
+    contract.context_area = area + " lane " + std::to_string(worker_index);
+    contract.do_not_inspect = "build artifacts, data/runtime, and unrelated generated files.";
+    contract.first_reads = "rg for the owned symbols, then the smallest matching source/test slice.";
+    contract.tool_hints = "use rg and the focused wizard_tests filter for this lane.";
+    contract.token_tip = "avoid broad rediscovery; keep reads inside the named context area.";
+    contract.verification = "run the focused test or artifact check promised by this lane.";
+    return contract;
+}
+
 TEST(TeamWorkflowControllerTest, SpawnWorkersDispatchesPlanningTurnsAndTransitionsToExecution) {
     TeamWorkflowState wf;
     wf.phase = Phase::Planning;
@@ -25,9 +49,12 @@ TEST(TeamWorkflowControllerTest, SpawnWorkersDispatchesPlanningTurnsAndTransitio
     controller.setDelegate(&delegate);
 
     controller.spawnWorkers(
-        "Worker 1: build the shared runtime host.\n"
-        "Worker 2: extract environment and restore services.\n"
-        "Worker 3: add parity tests for the workflow controller.");
+        "Worker 1: build the shared runtime host.\n" +
+        contextContractFor(1, "src/team_app/runtime") +
+        "Worker 2: extract environment and restore services.\n" +
+        contextContractFor(2, "src/team_app/session_restore_service.cpp") +
+        "Worker 3: add parity tests for the workflow controller.\n" +
+        contextContractFor(3, "tests/unit/team_workflow_controller_test.cpp"));
 
     EXPECT_EQ(wf.phase, Phase::Execution);
     EXPECT_TRUE(wf.workers_launched);
@@ -43,12 +70,13 @@ TEST(TeamWorkflowControllerTest, SpawnWorkersDispatchesPlanningTurnsAndTransitio
     EXPECT_EQ(delegate.dispatches[0].cwd, "C:/repo/team");
     EXPECT_EQ(delegate.dispatches[0].role, "worker");
     EXPECT_FALSE(delegate.dispatches[0].fresh_context);
-    EXPECT_EQ(wf.worker_subplan_states.at("worker-1").assignment,
-              "Worker 1: build the shared runtime host.");
-    EXPECT_EQ(wf.worker_subplan_states.at("worker-2").assignment,
-              "Worker 2: extract environment and restore services.");
-    EXPECT_EQ(wf.worker_subplan_states.at("worker-3").assignment,
-              "Worker 3: add parity tests for the workflow controller.");
+    EXPECT_NE(wf.worker_subplan_states.at("worker-1").assignment.find(
+                  "Worker 1: build the shared runtime host."),
+              std::string::npos);
+    EXPECT_EQ(wf.worker_subplan_states.at("worker-1").lane_state.context_contract.context_area,
+              "src/team_app/runtime lane 1");
+    EXPECT_NE(delegate.dispatches[0].prompt.find("Context Contract From Erasmus"),
+              std::string::npos);
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "working");
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "supervising");
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "supervising");
@@ -74,8 +102,10 @@ TEST(TeamWorkflowControllerTest, SpawnWorkersHonorsExplicitWorkerCount) {
 
     controller.spawnWorkers(
         "WORKER_COUNT: 2\n\n"
-        "Worker 1: Repair the runtime restore path.\n"
-        "Worker 2: Add the focused verification.");
+        "Worker 1: Repair the runtime restore path.\n" +
+        contextContractFor(1, "src/team_app/session_restore_service.cpp") +
+        "Worker 2: Add the focused verification.\n" +
+        contextContractFor(2, "tests/unit/session_restore_service_test.cpp"));
 
     EXPECT_EQ(wf.active_worker_count, 2);
     ASSERT_EQ(delegate.dispatches.size(), 2u);
@@ -108,10 +138,12 @@ TEST(TeamWorkflowControllerTest, SpawnWorkersAcceptsMarkdownBoldWorkerHeadings) 
     controller.spawnWorkers(
         "WORKER_COUNT: 2\n\n"
         "**Worker 1**\n"
-        "Create the first line.\n\n"
+        "Create the first line.\n" +
+        contextContractFor(1, "story_dialog.txt") + "\n"
         "**Worker 2**\n"
         "Dependencies: Worker 1\n"
-        "Create the second line.\n");
+        "Create the second line.\n" +
+        contextContractFor(2, "story_dialog.txt"));
 
     EXPECT_EQ(wf.active_worker_count, 2);
     ASSERT_EQ(wf.workstreams.size(), 2u);
@@ -146,10 +178,12 @@ TEST(TeamWorkflowControllerTest, SpawnWorkersAcceptsBacktickQuotedDependencies) 
     controller.spawnWorkers(
         "WORKER_COUNT: 2\n\n"
         "Worker 1\n"
-        "- Create the first line.\n\n"
+        "- Create the first line.\n" +
+        contextContractFor(1, "story_dialog.txt") + "\n"
         "Worker 2\n"
         "- Dependencies: `Worker 1`\n"
-        "- Create the second line.\n");
+        "- Create the second line.\n" +
+        contextContractFor(2, "story_dialog.txt"));
 
     EXPECT_EQ(wf.active_worker_count, 2);
     ASSERT_EQ(delegate.dispatches.size(), 1u);
@@ -523,7 +557,8 @@ TEST(TeamWorkflowControllerTest, FullPlanningShrinksVisibleWorkerTreeToPlannedCo
         "Goal: own the bounded change.\n"
         "Plan:\n"
         "1. Inspect the mode boundary.\n"
-        "2. Propose the smallest fix.\n");
+        "2. Propose the smallest fix.\n" +
+        contextContractFor(1, "src/team_app mode boundary"));
 
     const TreeAgent* refreshed = team_app::findTreeAgent(wf.tree_agents, "erasmus");
     ASSERT_NE(refreshed, nullptr);
@@ -790,6 +825,50 @@ TEST(TeamWorkflowControllerTest, FinishWorkerSubplanReviewCanLaunchDirectWorkerE
     EXPECT_TRUE(wf.worker_subplan_states["worker-1"].execute_directly);
     ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-1"), nullptr);
     EXPECT_TRUE(team_app::findTreeAgent(wf.tree_agents, "worker-1")->children.empty());
+}
+
+TEST(TeamWorkflowControllerTest, SubworkerPromptsInheritParentContextContract) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.current_task_utf8 = "Repair restore flow and verify it.";
+    wf.target_project_path = "C:/repo/team";
+    wf.active_worker_count = 1;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising", {
+            makeAgent("worker-1", "Worker 1", "worker", "planning"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+    };
+    wf.worker_subplan_states["worker-1"].assignment = "Own the restore lane.";
+    wf.worker_subplan_states["worker-1"].plan =
+        "SUBWORKER_COUNT: 2\n\n"
+        "Subworker 1\n"
+        "- Repair the restore writer.\n\n"
+        "Subworker 2\n"
+        "- Add focused restore verification.";
+    wf.worker_subplan_states["worker-1"].lane_state.context_contract =
+        contextContractObject(1, "src/team_app/session_restore_service.cpp");
+    wf.worker_subplan_states["worker-1"].erasmus_review = "DECISION: APPROVE";
+    wf.worker_subplan_states["worker-1"].fenrus_review = "DECISION: APPROVE";
+    wf.worker_subplan_states["worker-1"].erasmus_review_complete = true;
+    wf.worker_subplan_states["worker-1"].fenrus_review_complete = true;
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.finishWorkerSubplanReview("worker-1");
+
+    ASSERT_EQ(delegate.dispatches.size(), 2u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1-subworker-1");
+    EXPECT_EQ(delegate.dispatches[1].agent_id, "worker-1-subworker-2");
+    EXPECT_NE(delegate.dispatches[0].prompt.find("Inherited Context Contract From Erasmus"),
+              std::string::npos);
+    EXPECT_NE(delegate.dispatches[0].prompt.find(
+                  "CONTEXT_AREA: src/team_app/session_restore_service.cpp lane 1"),
+              std::string::npos);
+    EXPECT_NE(delegate.dispatches[0].prompt.find("must not broaden it"),
+              std::string::npos);
 }
 
 TEST(TeamWorkflowControllerTest,
@@ -1789,6 +1868,8 @@ TEST(TeamWorkflowControllerTest,
     wf.worker_subplan_states["worker-1"].plan =
         "EXECUTION_MODE: DIRECT\nAppend only the assigned line.";
     wf.worker_subplan_states["worker-1"].execute_directly = true;
+    wf.worker_subplan_states["worker-1"].lane_state.context_contract =
+        contextContractObject(1, "story_dialog.txt");
 
     MockWorkflowDelegate delegate;
     TeamWorkflowController controller(wf);
@@ -1799,6 +1880,8 @@ TEST(TeamWorkflowControllerTest,
     ASSERT_EQ(delegate.dispatches.size(), 1u);
     const std::string& prompt = delegate.dispatches[0].prompt;
     EXPECT_NE(prompt.find("serial shared-file micro-lane"), std::string::npos);
+    EXPECT_NE(prompt.find("Context Contract From Erasmus"), std::string::npos);
+    EXPECT_NE(prompt.find("CONTEXT_AREA: story_dialog.txt lane 1"), std::string::npos);
     EXPECT_NE(prompt.find("The assigned line text is authoritative."), std::string::npos);
     EXPECT_NE(prompt.find("Return exactly this format and nothing else"), std::string::npos);
     EXPECT_NE(prompt.find("FILE: story_dialog.txt"), std::string::npos);
@@ -1827,9 +1910,11 @@ TEST(TeamWorkflowControllerTest, SchedulerWaitsForDependencyBeforeLaunchingSecon
 
     controller.spawnWorkers(
         "WORKER_COUNT: 2\n\n"
-        "Worker 1: Repair the restore lane.\n"
+        "Worker 1: Repair the restore lane.\n" +
+        contextContractFor(1, "src/team_app/session_restore_service.cpp") +
         "Worker 2: Add focused validation.\n"
-        "- Dependencies: Worker 1\n");
+        "- Dependencies: Worker 1\n" +
+        contextContractFor(2, "tests/unit/session_restore_service_test.cpp"));
 
     ASSERT_EQ(delegate.dispatches.size(), 1u);
     EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
@@ -1878,15 +1963,20 @@ TEST(TeamWorkflowControllerTest,
     controller.spawnWorkers(
         "WORKER_COUNT: 5\n\n"
         "Worker 1\n"
-        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 1 --line \"Explorer: The bridge has vanished.\"\n\n"
+        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 1 --line \"Explorer: The bridge has vanished.\"\n" +
+        contextContractFor(1, "story_dialog.txt") + "\n"
         "Worker 2\n"
-        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 2 --line \"Skeptic: Bridges do not vanish; people hide them.\"\n\n"
+        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 2 --line \"Skeptic: Bridges do not vanish; people hide them.\"\n" +
+        contextContractFor(2, "story_dialog.txt") + "\n"
         "Worker 3\n"
-        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 3 --line \"Builder: Then I will build us a louder one.\"\n\n"
+        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 3 --line \"Builder: Then I will build us a louder one.\"\n" +
+        contextContractFor(3, "story_dialog.txt") + "\n"
         "Worker 4\n"
-        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 4 --line \"Witness: Quiet, the river is carrying lanterns.\"\n\n"
+        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 4 --line \"Witness: Quiet, the river is carrying lanterns.\"\n" +
+        contextContractFor(4, "story_dialog.txt") + "\n"
         "Worker 5\n"
-        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 5 --line \"Mediator: Follow the lights, and argue after breakfast.\"\n");
+        "- Command: python append_dialog_line.py --file story_dialog.txt --line-number 5 --line \"Mediator: Follow the lights, and argue after breakfast.\"\n" +
+        contextContractFor(5, "story_dialog.txt"));
 
     ASSERT_EQ(delegate.dispatches.size(), 1u);
     EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
@@ -3523,11 +3613,14 @@ TEST(TeamWorkflowControllerTest, FullPlanReviewAutoAcceptsBeyondReviewLimit) {
     wf.erasmus_plan =
         "WORKER_COUNT: 3\n\n"
         "Worker 1\n"
-        "- Inspect the current boundary.\n\n"
+        "- Inspect the current boundary.\n" +
+        contextContractFor(1, "src/team_app planning boundary") + "\n"
         "Worker 2\n"
-        "- Implement the first safe change.\n\n"
+        "- Implement the first safe change.\n" +
+        contextContractFor(2, "src/team_app implementation lane") + "\n"
         "Worker 3\n"
-        "- Verify integration risk.\n";
+        "- Verify integration risk.\n" +
+        contextContractFor(3, "tests/unit/team_workflow_controller_test.cpp");
     wf.tree_agents = {
         makeAgent("erasmus", "Erasmus", "leader", "planning", {
             makeAgent("worker-1", "Worker 1", "worker", "waiting"),
@@ -3577,11 +3670,13 @@ TEST(TeamWorkflowControllerTest, BareFenrusReviseOnExactCommandPlanLaunchesWorke
         "Worker 1:\n"
         "- Owned output: worker_1_output.txt\n"
         "- Dependencies: none\n"
-        "- Command: python timed_writer.py --worker-id 1 --output worker_1_output.txt --iterations 3 --interval-seconds 3\n\n"
+        "- Command: python timed_writer.py --worker-id 1 --output worker_1_output.txt --iterations 3 --interval-seconds 3\n" +
+        contextContractFor(1, "worker_1_output.txt and timed_writer.py command") + "\n"
         "Worker 2:\n"
         "- Owned output: worker_2_output.txt\n"
         "- Dependencies: none\n"
-        "- Command: python timed_writer.py --worker-id 2 --output worker_2_output.txt --iterations 3 --interval-seconds 3\n";
+        "- Command: python timed_writer.py --worker-id 2 --output worker_2_output.txt --iterations 3 --interval-seconds 3\n" +
+        contextContractFor(2, "worker_2_output.txt and timed_writer.py command");
     wf.tree_agents = {
         makeAgent("erasmus", "Erasmus", "leader", "planning", {
             makeAgent("worker-1", "Worker 1", "worker", "waiting"),
@@ -3634,11 +3729,14 @@ TEST(TeamWorkflowControllerTest,
     wf.erasmus_plan =
         "WORKER_COUNT: 3\n\n"
         "Worker 1\n"
-        "- Inspect the current boundary.\n\n"
+        "- Inspect the current boundary.\n" +
+        contextContractFor(1, "src/team_app planning boundary") + "\n"
         "Worker 2\n"
-        "- Implement the first safe change.\n\n"
+        "- Implement the first safe change.\n" +
+        contextContractFor(2, "src/team_app implementation lane") + "\n"
         "Worker 3\n"
-        "- Verify integration risk.\n";
+        "- Verify integration risk.\n" +
+        contextContractFor(3, "tests/unit/team_workflow_controller_test.cpp");
     wf.fenrus_history = "The plan still misses a blocking detail.\nDECISION: REVISE";
     wf.tree_agents = {
         makeAgent("erasmus", "Erasmus", "leader", "planning", {

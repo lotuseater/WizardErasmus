@@ -579,6 +579,133 @@ inline std::string parseTaggedDirectiveValue(std::string_view text,
     return {};
 }
 
+inline AgentContextContract parseAgentContextContract(std::string_view text) {
+    AgentContextContract contract;
+    contract.context_area = parseTaggedDirectiveValue(text, "context_area");
+    contract.do_not_inspect = parseTaggedDirectiveValue(text, "do_not_inspect");
+    contract.first_reads = parseTaggedDirectiveValue(text, "first_reads");
+    contract.tool_hints = parseTaggedDirectiveValue(text, "tool_hints");
+    contract.token_tip = parseTaggedDirectiveValue(text, "token_tip");
+    contract.verification = parseTaggedDirectiveValue(text, "verification");
+    contract.tool_idea = parseTaggedDirectiveValue(text, "tool_idea");
+    return contract;
+}
+
+inline bool agentContextContractHasAnyValue(const AgentContextContract& contract) {
+    return !trimCopy(contract.context_area).empty() ||
+           !trimCopy(contract.do_not_inspect).empty() ||
+           !trimCopy(contract.first_reads).empty() ||
+           !trimCopy(contract.tool_hints).empty() ||
+           !trimCopy(contract.token_tip).empty() ||
+           !trimCopy(contract.verification).empty() ||
+           !trimCopy(contract.tool_idea).empty();
+}
+
+inline bool isPlaceholderContextValue(std::string value) {
+    value = toLowerCopy(trimCopy(std::move(value)));
+    if (value.empty()) {
+        return true;
+    }
+    if (value == "tbd" || value == "todo" || value == "fixme" ||
+        value == "?" || value == "unknown" || value == "figure out later") {
+        return true;
+    }
+    return value.find("<") != std::string::npos ||
+           value.find(">") != std::string::npos;
+}
+
+inline bool isBroadContextArea(std::string value) {
+    value = toLowerCopy(trimCopy(std::move(value)));
+    if (value.empty()) {
+        return false;
+    }
+    const std::vector<std::string> exact_broad = {
+        "repo",
+        "repository",
+        "codebase",
+        "project",
+        "project root",
+        "repo root",
+        "repository root",
+        "whole repo",
+        "whole repository",
+        "entire repo",
+        "entire repository",
+        "entire codebase",
+        "whole codebase",
+        "all files",
+    };
+    for (const auto& broad : exact_broad) {
+        if (value == broad) {
+            return true;
+        }
+    }
+    const std::vector<std::string> broad_prefixes = {
+        "whole repo",
+        "whole repository",
+        "entire repo",
+        "entire repository",
+        "entire codebase",
+        "whole codebase",
+        "all files",
+        "everything in the repo",
+        "everything in repository",
+    };
+    for (const auto& broad : broad_prefixes) {
+        if (startsWith(value, broad)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline std::vector<std::string> agentContextContractIssues(
+    const AgentContextContract& contract,
+    const std::string& agent_id,
+    bool allow_broad_context = false) {
+    std::vector<std::string> issues;
+    const auto require_value = [&](const std::string& value,
+                                   const std::string& field_name) {
+        if (isPlaceholderContextValue(value)) {
+            issues.push_back(agent_id + " missing " + field_name +
+                             " in Erasmus context contract");
+        }
+    };
+
+    require_value(contract.context_area, "CONTEXT_AREA");
+    require_value(contract.do_not_inspect, "DO_NOT_INSPECT");
+    require_value(contract.first_reads, "FIRST_READS");
+    require_value(contract.tool_hints, "TOOL_HINTS");
+    require_value(contract.token_tip, "TOKEN_TIP");
+    require_value(contract.verification, "VERIFICATION");
+
+    if (!allow_broad_context && isBroadContextArea(contract.context_area)) {
+        issues.push_back(agent_id +
+                         " context contract uses a broad CONTEXT_AREA; narrow it to concrete files, modules, commands, or output paths");
+    }
+    return issues;
+}
+
+inline std::string buildAgentContextContractBlock(
+    const AgentContextContract& contract,
+    std::string_view heading = "Context Contract From Erasmus") {
+    if (!agentContextContractHasAnyValue(contract)) {
+        return {};
+    }
+    std::ostringstream out;
+    out << heading << ":\n"
+        << "- CONTEXT_AREA: " << trimCopy(contract.context_area) << "\n"
+        << "- DO_NOT_INSPECT: " << trimCopy(contract.do_not_inspect) << "\n"
+        << "- FIRST_READS: " << trimCopy(contract.first_reads) << "\n"
+        << "- TOOL_HINTS: " << trimCopy(contract.tool_hints) << "\n"
+        << "- TOKEN_TIP: " << trimCopy(contract.token_tip) << "\n"
+        << "- VERIFICATION: " << trimCopy(contract.verification);
+    if (!trimCopy(contract.tool_idea).empty()) {
+        out << "\n- TOOL_IDEA: " << trimCopy(contract.tool_idea);
+    }
+    return out.str();
+}
+
 inline int inferIndexedSectionCount(const std::string& plan,
                                     const std::string& noun,
                                     int max_index) {

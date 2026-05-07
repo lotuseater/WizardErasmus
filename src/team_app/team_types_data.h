@@ -60,6 +60,16 @@ struct TreeAgent {
     std::vector<TreeAgent> children;
 };
 
+struct AgentContextContract {
+    std::string context_area;
+    std::string do_not_inspect;
+    std::string first_reads;
+    std::string tool_hints;
+    std::string token_tip;
+    std::string verification;
+    std::string tool_idea;
+};
+
 struct WorkerSubplanState {
     std::string assignment;
     std::string plan;
@@ -75,6 +85,7 @@ struct WorkerSubplanState {
         int current_round = 1;
         std::string round_objective;
         std::string convergence_status = "needs_rework";
+        AgentContextContract context_contract;
     } lane_state;
     int review_round = 0;
     int active_review_round = 0;

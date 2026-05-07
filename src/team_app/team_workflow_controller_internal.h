@@ -26,11 +26,16 @@ inline WorkerSubplanState::LaneStateSnapshot makeLaneStateSnapshot(
     const std::string& section,
     const std::vector<std::string>& dependencies) {
     WorkerSubplanState::LaneStateSnapshot snapshot;
+    snapshot.context_contract = parseAgentContextContract(section);
     snapshot.goal = "Deliver " + worker_id + "'s assigned lane without broad re-discovery.";
-    snapshot.owned_scope = trimCopy(section);
+    snapshot.owned_scope = trimCopy(snapshot.context_contract.context_area).empty()
+        ? trimCopy(section)
+        : trimCopy(snapshot.context_contract.context_area);
     snapshot.dependencies = dependencies;
     snapshot.verification_target =
-        "Produce one concrete artifact for this lane and run the focused verification named in the contract.";
+        trimCopy(snapshot.context_contract.verification).empty()
+            ? "Produce one concrete artifact for this lane and run the focused verification named in the contract."
+            : trimCopy(snapshot.context_contract.verification);
     snapshot.strongest_evidence = "Erasmus assigned this scope in the approved team plan.";
     snapshot.open_blocker =
         dependencies.empty() ? std::string{} : "Wait for dependencies only if they block the owned lane.";
