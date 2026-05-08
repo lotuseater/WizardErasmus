@@ -36,12 +36,19 @@ MAX_TOTAL_RUNTIME_SECONDS = 1.5
 
 _GENERATED_DIR_NAMES = frozenset(
     {
+        ".codex-test-temp",
         ".git",
+        ".hg",
+        ".svn",
         ".cache",
         ".gsd",
         ".gradle",
         ".idea",
+        ".mypy_cache",
         ".next",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
         ".turbo",
         ".venv",
         "__pycache__",
@@ -53,10 +60,15 @@ _GENERATED_DIR_NAMES = frozenset(
         "build_clangd",
         "build_dbg",
         "build_standalone",
+        "coverage",
         "dist",
+        "graphify-out",
+        "htmlcov",
         "logs",
         "node_modules",
         "out",
+        "pytest-tempfiles",
+        "repomix-output",
         "target",
         "venv",
     }
@@ -196,6 +208,8 @@ def _has_existing_pack(prompt: str) -> bool:
 def _is_low_value_path(rel: str, prompt_lower: str) -> bool:
     lower = rel.lower()
     if lower.startswith("docs/_generated") or "/_generated_" in lower:
+        return True
+    if "/pytest-tempfiles/" in lower or "/.codex-test-temp/" in lower:
         return True
     if lower.startswith("reports/") or lower == "reports":
         # Codex parity: keep if the user explicitly named the path.

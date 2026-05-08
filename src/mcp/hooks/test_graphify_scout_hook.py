@@ -127,6 +127,73 @@ def test_content_score_lifts_term_match_over_path_match(tmp_path: Path) -> None:
     assert "src/utils/helper.py" in out
 
 
+def test_prunes_pytest_tempfiles_and_codex_test_temp(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/auth/login.py": "login flow",
+            ".codex-test-temp/pytest-tempfiles/abc123/proj/CLAUDE.md": "login flow",
+            ".codex-test-temp/pytest-tempfiles/def456/other_repo/README.md": "login flow",
+        },
+    )
+    out, rc = _run({"prompt": "find the login flow code", "cwd": str(repo)})
+    assert rc == 0
+    assert "src/auth/login.py" in out
+    # Check the SCOUT_EVIDENCE lines specifically, not the CWD echo (which
+    # may itself sit inside a pytest temp dir when this test runs).
+    evidence = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert all(".codex-test-temp" not in path for path in evidence), evidence
+    assert all("pytest-tempfiles" not in path for path in evidence), evidence
+
+
+def test_prunes_python_tooling_and_vcs_dirs(tmp_path: Path) -> None:
+    files = {"src/payload.py": "raremarker token"}
+    for ignored in (
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".hg",
+        ".svn",
+        "coverage",
+        "htmlcov",
+        "venv",
+        "graphify-out",
+        "repomix-output",
+    ):
+        files[f"{ignored}/noise.py"] = "raremarker token"
+    repo = _make_repo(tmp_path, files)
+    out, rc = _run({"prompt": "trace the raremarker token", "cwd": str(repo)})
+    assert rc == 0
+    evidence = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert "src/payload.py" in evidence, evidence
+    for ignored in (
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".hg",
+        ".svn",
+        "coverage",
+        "htmlcov",
+        "venv",
+        "graphify-out",
+        "repomix-output",
+    ):
+        assert all(
+            not path.startswith(ignored)
+            for path in evidence
+        ), (ignored, evidence)
+
+
 def test_explicit_repo_routing_prompt(tmp_path: Path) -> None:
     repo = _make_repo(
         tmp_path,
