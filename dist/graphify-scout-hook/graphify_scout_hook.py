@@ -2,19 +2,32 @@
 """UserPromptSubmit hook — Graphify-style path shortlist.
 
 Port of the Graphify scout pack from
-`open_ai/codex/codex-rs/context-pack/src/lib.rs` (which itself was promoted
-from `context-reducer-lab/src/context_pack.rs::render_graphify_scout_pack`).
+``open_ai/codex/codex-rs/context-pack/src/lib.rs`` (which itself was
+promoted from ``context-reducer-lab/src/context_pack.rs::render_graphify_scout_pack``).
 
-The pattern: on a fresh task-shaped prompt, walk the project root, score every
-candidate file against the prompt's alphanumeric terms (path-name match plus
-bounded content scan of the top-N candidates), and emit a `<context_pack>`
-block listing the top paths. Claude Code surfaces stdout from
-UserPromptSubmit hooks as additional turn context, so the listed paths land
-in the model's prompt before it starts exploring.
+The pattern: on a fresh task-shaped prompt, walk the project root, score
+every candidate file against the prompt's alphanumeric terms (path-name
+match plus bounded content scan of the top-N candidates), and emit a
+``<context_pack>`` block listing the top paths. Claude Code surfaces
+stdout from UserPromptSubmit hooks as additional turn context, so the
+listed paths land in the model's prompt before it starts exploring.
 
 Failure modes: fail-open (any exception exits 0 with no output).
 
-Disabled by setting WIZARD_GRAPHIFY_SCOUT=0.
+Configuration (all optional):
+  * ``WIZARD_GRAPHIFY_SCOUT=0`` — disable the hook entirely.
+  * ``WIZARD_GRAPHIFY_SCOUT_BUDGET=N`` — override path-budget (default 16,
+    clamped to [4, 64]).
+  * ``WIZARD_GRAPHIFY_SCOUT_BOOSTS=/abs/path/boosts.json`` — repo-local
+    operational boosts. Fallbacks: ``./.graphify-scout.json`` in the
+    target repo, then ``~/.claude/graphify_scout_boosts.json``. The file
+    is JSON in the form::
+
+        {
+          "boosts": [
+            {"prompt": ["context pack"], "path": ["context_pack"], "score": 400}
+          ]
+        }
 """
 
 from __future__ import annotations
@@ -27,8 +40,9 @@ import time
 from pathlib import Path
 from typing import Iterable
 
-# Treat empty/no input as "skip silently".
 DEFAULT_PATH_BUDGET = 16
+MIN_PATH_BUDGET = 4
+MAX_PATH_BUDGET = 64
 MAX_CONTENT_SCORE_FILES = 256
 MAX_READ_BYTES = 32_000
 MAX_FILES_WALKED = 12_000
@@ -100,36 +114,24 @@ _CANDIDATE_SUFFIXES = frozenset(
     }
 )
 
-_TASK_TRIGGERS = (
-    # Original codex set
+# Single-word verbs — matched on word boundaries to avoid false positives
+# like ``test`` matching ``contest`` or ``add`` matching ``addition``.
+_VERB_TRIGGERS: tuple[str, ...] = (
+    # Edit / authoring
     "implement",
     "fix",
     "review",
     "debug",
     "test",
-    "identify",
-    "find",
-    "inspect",
-    "where",
-    "which files",
-    "what files",
-    "map",
-    "explore",
-    "codebase",
-    "repo",
-    "project",
-    "integrate",
-    "bootstrap",
-    "installer",
-    "spawn_agent",
-    "fresh turn",
-    "context pack",
-    # Edit-style verbs
+    "tests",
+    "verify",
+    "validate",
+    "ensure",
+    "confirm",
     "convert",
     "refactor",
     "remove",
     "delete",
-    "add",
     "wire",
     "trace",
     "audit",
@@ -148,15 +150,20 @@ _TASK_TRIGGERS = (
     "purge",
     "sync",
     "align",
-    "match ",
     "mirror",
     "build",
     "compile",
     "rebuild",
-    # Inquiry / discovery / explanation verbs
+    "integrate",
+    "bootstrap",
+    "installer",
+    # Inquiry / explanation
+    "identify",
+    "find",
+    "inspect",
+    "explore",
     "show",
     "list",
-    "look ",
     "check",
     "tell",
     "explain",
@@ -164,45 +171,14 @@ _TASK_TRIGGERS = (
     "summarize",
     "summarise",
     "outline",
-    "walk",
     "compare",
-    "diff",
     "scan",
     "study",
-    "open",
-    "read",
-    "search",
-    "grep",
     "analyze",
     "analyse",
     "diagnose",
     "investigate",
-    "report on",
-    "report about",
-    # Question shapes — but only with a verb-like word that suggests code work
-    "how does",
-    "how do ",
-    "how is ",
-    "how are ",
-    "what does",
-    "what do ",
-    "what is the",
-    "where does",
-    "where do ",
-    "where is the",
-    "why does",
-    "why do ",
-    "why is",
-    "when does",
-    "when do ",
-    # Verification verbs
-    "verify",
-    "validate",
-    "ensure",
-    "guarantee",
-    "confirm",
-    # Tooling / workflow nouns
-    "hook",
+    # Tooling / workflow nouns that strongly imply repo work
     "facade",
     "kernel",
     "pipeline",
@@ -212,27 +188,63 @@ _TASK_TRIGGERS = (
     "class",
     "method",
     "symbol",
-    "test case",
-    "tests",
+    "hook",
+    "codebase",
+    "repo",
+    "project",
 )
 
-_OPERATIONAL_BOOSTS = (
-    # (prompt-needle tuple, path-substring tuple, boost)
+# Multi-word phrases — substring-matched (case-insensitive). Spaces
+# inside the phrase already prevent most false positives.
+_PHRASE_TRIGGERS: tuple[str, ...] = (
+    "where is",
+    "where should",
+    "where does",
+    "where do ",
+    "what is the",
+    "what does",
+    "what do ",
+    "which files",
+    "what files",
+    "how does",
+    "how do ",
+    "how is ",
+    "how are ",
+    "why does",
+    "why do ",
+    "why is",
+    "when does",
+    "when do ",
+    "spawn_agent",
+    "fresh turn",
+    "context pack",
+    "context-pack",
+    "report on",
+    "report about",
+    "look at",
+    "walk through",
+)
+
+_VERB_TRIGGER_RE = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, _VERB_TRIGGERS)) + r")\b",
+    re.IGNORECASE,
+)
+
+# Built-in fallback operational boosts kept conservative for portability.
+# Repo-specific boosts go in the optional JSON config (see module docstring).
+_DEFAULT_OPERATIONAL_BOOSTS: tuple[tuple[tuple[str, ...], tuple[str, ...], int], ...] = (
     (("context pack", "context-pack"), ("context_pack",), 400),
     (("first moves", "first_moves"), ("first_moves",), 250),
-    (
-        ("install", "installer", "bootstrap", "setup"),
-        ("install", "bootstrap", "setup", "requirements", ".bat", ".cmd"),
-        450,
-    ),
-    (("hook",), ("/hooks/", "_hook.py", "hooks/"), 350),
-    (("mcp",), ("/mcp/", "mcp_"), 300),
-    (("verify_mar08", "march 8", "march8", "mar08"), ("verify_mar08",), 400),
-    (("c_core", "c-core"), ("c_core",), 250),
-    (("standalone", "ranging_analyzer"), ("standalone",), 300),
+    (("hook",), ("/hooks/", "_hook.py", "_hook.ps1"), 350),
 )
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]{3,}")
+_PATH_EXT_RE = re.compile(
+    r"\.(?:py|cpp|cc|cxx|c|h|hpp|hxx|hh|rs|ts|tsx|js|jsx|go|java|"
+    r"kt|swift|rb|php|cs|fs|ml|mli|ex|exs|md|toml|yaml|yml|json|xml|"
+    r"sh|bat|cmd|ps1|psm1|psd1|sql)\b"
+)
+_PATH_SEP_RE = re.compile(r"[\\/][A-Za-z0-9_.\-]+[\\/][A-Za-z0-9_.\-]+")
 
 
 def _read_input() -> dict:
@@ -250,8 +262,10 @@ def _prompt_terms(prompt: str) -> set[str]:
 
 
 def _is_taskish(prompt: str) -> bool:
+    if _VERB_TRIGGER_RE.search(prompt) is not None:
+        return True
     lower = prompt.lower()
-    return any(needle in lower for needle in _TASK_TRIGGERS)
+    return any(needle in lower for needle in _PHRASE_TRIGGERS)
 
 
 def _is_explicit_repo_routing(prompt: str) -> bool:
@@ -274,14 +288,6 @@ def _is_explicit_repo_routing(prompt: str) -> bool:
     return any(needle in lower for needle in routing)
 
 
-_PATH_EXT_RE = re.compile(
-    r"\.(?:py|cpp|cc|cxx|c|h|hpp|hxx|hh|rs|ts|tsx|js|jsx|go|java|"
-    r"kt|swift|rb|php|cs|fs|ml|mli|ex|exs|md|toml|yaml|yml|json|xml|"
-    r"sh|bat|cmd|ps1|psm1|psd1|sql)\b"
-)
-_PATH_SEP_RE = re.compile(r"[\\/][A-Za-z0-9_.\-]+[\\/][A-Za-z0-9_.\-]+")
-
-
 def _has_path_extension(prompt: str) -> bool:
     return bool(_PATH_EXT_RE.search(prompt))
 
@@ -298,10 +304,10 @@ def _should_render(prompt: str) -> bool:
     if _is_taskish(prompt) or _is_explicit_repo_routing(prompt):
         return True
     # Conservative widening: only widen for prompts that explicitly name a
-    # file extension or a directory-style path. A bare snake_case/camelCase
-    # identifier is too narrow — the canary on Serial_to_Google_Doc_topdown
-    # showed it tripled tool_uses and +29% cost vs no hook because the
-    # 16-path list invited unnecessary reads for a one-symbol question.
+    # file extension or a directory-style path. A bare snake_case identifier
+    # alone is too narrow — the canary on Serial_to_Google_Doc_topdown showed
+    # it tripled tool_uses and +29% cost vs no hook because the 16-path list
+    # invited unnecessary reads for a one-symbol question.
     return _has_path_extension(prompt) or _has_directory_path(prompt)
 
 
@@ -326,7 +332,9 @@ def _is_low_value_path(rel: str, prompt_lower: str) -> bool:
 
 def _walk_project(root: Path, prompt_lower: str, deadline: float) -> Iterable[str]:
     walked = 0
-    for current_root, dirs, files in os.walk(root):
+    root_str = str(root)
+    root_len = len(root_str)
+    for current_root, dirs, files in os.walk(root, followlinks=False):
         if time.monotonic() > deadline:
             break
         # Prune in place so os.walk skips generated subtrees.
@@ -335,15 +343,20 @@ def _walk_project(root: Path, prompt_lower: str, deadline: float) -> Iterable[st
             for d in dirs
             if d not in _GENERATED_DIR_NAMES and not d.startswith("cmake-build")
         ]
-        rel_root = Path(current_root).relative_to(root)
+        # Compute relative root manually for speed (avoid Path.relative_to).
+        rel_root = current_root[root_len:].lstrip(os.sep).replace(os.sep, "/")
         for name in files:
             if walked >= MAX_FILES_WALKED:
                 return
             walked += 1
-            suffix = Path(name).suffix.lower()
+            # Guard against names without an extension before lower().
+            dot = name.rfind(".")
+            if dot < 0:
+                continue
+            suffix = name[dot:].lower()
             if suffix not in _CANDIDATE_SUFFIXES:
                 continue
-            rel = (rel_root / name).as_posix() if rel_root.parts else name
+            rel = f"{rel_root}/{name}" if rel_root else name
             if _is_low_value_path(rel, prompt_lower):
                 continue
             yield rel
@@ -357,10 +370,14 @@ def _path_prompt_score(path: str, terms: set[str]) -> int:
     return min(hits, 24) * 25
 
 
-def _operational_boost(prompt_lower: str, path: str) -> int:
+def _operational_boost(
+    prompt_lower: str,
+    path: str,
+    boosts: tuple[tuple[tuple[str, ...], tuple[str, ...], int], ...],
+) -> int:
     path_lower = path.lower()
     boost = 0
-    for prompt_needles, path_needles, value in _OPERATIONAL_BOOSTS:
+    for prompt_needles, path_needles, value in boosts:
         if any(n in prompt_lower for n in prompt_needles) and any(
             n in path_lower for n in path_needles
         ):
@@ -381,7 +398,13 @@ def _content_score(full_path: Path, terms: set[str]) -> int:
     return min(hits, 24) * 18
 
 
-def _select_paths(root: Path, prompt: str, budget: int, deadline: float) -> list[str]:
+def _select_paths(
+    root: Path,
+    prompt: str,
+    budget: int,
+    deadline: float,
+    boosts: tuple[tuple[tuple[str, ...], tuple[str, ...], int], ...],
+) -> list[str]:
     terms = _prompt_terms(prompt)
     if not terms:
         return []
@@ -389,7 +412,9 @@ def _select_paths(root: Path, prompt: str, budget: int, deadline: float) -> list
     # Collect every candidate at path-only score (matches codex repo_inventory).
     scored: list[tuple[int, str]] = []
     for rel in _walk_project(root, prompt_lower, deadline):
-        score = _path_prompt_score(rel, terms) + _operational_boost(prompt_lower, rel)
+        score = _path_prompt_score(rel, terms) + _operational_boost(
+            prompt_lower, rel, boosts
+        )
         scored.append((score, rel))
     if not scored:
         return []
@@ -431,6 +456,71 @@ def _render_pack(paths: list[str], cwd: str) -> str:
     return "\n".join(lines)
 
 
+def _resolve_path_budget() -> int:
+    raw = os.environ.get("WIZARD_GRAPHIFY_SCOUT_BUDGET")
+    if not raw:
+        return DEFAULT_PATH_BUDGET
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_PATH_BUDGET
+    if value < MIN_PATH_BUDGET:
+        return MIN_PATH_BUDGET
+    if value > MAX_PATH_BUDGET:
+        return MAX_PATH_BUDGET
+    return value
+
+
+def _load_extra_boosts(
+    cwd: Path,
+) -> tuple[tuple[tuple[str, ...], tuple[str, ...], int], ...]:
+    """Load optional repo-local or user-level operational boosts.
+
+    Search order:
+      1. ``$WIZARD_GRAPHIFY_SCOUT_BOOSTS`` (absolute path).
+      2. ``<cwd>/.graphify-scout.json`` (per-repo override).
+      3. ``~/.claude/graphify_scout_boosts.json`` (per-user default).
+    The first file that loads cleanly wins; the rest are ignored.
+    """
+    candidates = []
+    env_path = os.environ.get("WIZARD_GRAPHIFY_SCOUT_BOOSTS")
+    if env_path:
+        candidates.append(Path(env_path))
+    candidates.append(cwd / ".graphify-scout.json")
+    candidates.append(Path.home() / ".claude" / "graphify_scout_boosts.json")
+    for path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        boosts = payload.get("boosts") if isinstance(payload, dict) else None
+        if not isinstance(boosts, list):
+            continue
+        parsed: list[tuple[tuple[str, ...], tuple[str, ...], int]] = []
+        for entry in boosts:
+            if not isinstance(entry, dict):
+                continue
+            prompt_needles = tuple(
+                str(x).lower() for x in entry.get("prompt", []) if isinstance(x, str)
+            )
+            path_needles = tuple(
+                str(x).lower() for x in entry.get("path", []) if isinstance(x, str)
+            )
+            try:
+                score = int(entry.get("score", 0))
+            except (TypeError, ValueError):
+                continue
+            if prompt_needles and path_needles and score > 0:
+                parsed.append((prompt_needles, path_needles, score))
+        if parsed:
+            return tuple(parsed)
+    return ()
+
+
 def main() -> int:
     if os.environ.get("WIZARD_GRAPHIFY_SCOUT") == "0":
         return 0
@@ -443,7 +533,9 @@ def main() -> int:
     if not root.is_dir():
         return 0
     deadline = time.monotonic() + MAX_TOTAL_RUNTIME_SECONDS
-    paths = _select_paths(root, prompt, DEFAULT_PATH_BUDGET, deadline)
+    boosts = _DEFAULT_OPERATIONAL_BOOSTS + _load_extra_boosts(root)
+    budget = _resolve_path_budget()
+    paths = _select_paths(root, prompt, budget, deadline, boosts)
     if not paths:
         return 0
     sys.stdout.write(_render_pack(paths, cwd))

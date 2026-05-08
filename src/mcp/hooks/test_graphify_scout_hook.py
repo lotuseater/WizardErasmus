@@ -243,6 +243,108 @@ def test_does_not_fire_on_pure_chitchat_after_widening(tmp_path: Path) -> None:
         assert out == "", (prompt, out)
 
 
+def test_verb_trigger_uses_word_boundaries(tmp_path: Path) -> None:
+    # Substring-style matching used to fire on "contest" because of "test".
+    repo = _make_repo(
+        tmp_path,
+        {"src/login_flow.py": "def login(): pass"},
+    )
+    # No verb-trigger here: "contest" must not count as "test".
+    out_false_positive, rc1 = _run(
+        {"prompt": "the contest result was inconclusive", "cwd": str(repo)}
+    )
+    assert rc1 == 0
+    assert out_false_positive == "", out_false_positive
+    # Still fires when the verb is whole-word.
+    out, rc2 = _run({"prompt": "test the login flow now", "cwd": str(repo)})
+    assert rc2 == 0
+    assert "<context_pack" in out
+
+
+def test_path_budget_env_var_caps_output(tmp_path: Path) -> None:
+    files = {"src/keep.py": "ranger"}
+    for i in range(20):
+        files[f"src/lib/mod{i:02d}.py"] = "ranger ranger ranger"
+    repo = _make_repo(tmp_path, files)
+    out, rc = _run(
+        {"prompt": "find the ranger code in the repo", "cwd": str(repo)},
+        env_extra={"WIZARD_GRAPHIFY_SCOUT_BUDGET": "5"},
+    )
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert 1 <= len(listed) <= 5, listed
+
+
+def test_path_budget_env_var_clamps_to_max(tmp_path: Path) -> None:
+    files = {f"src/m{i:03d}.py": "ranger" for i in range(80)}
+    repo = _make_repo(tmp_path, files)
+    out, rc = _run(
+        {"prompt": "find the ranger code in the repo", "cwd": str(repo)},
+        env_extra={"WIZARD_GRAPHIFY_SCOUT_BUDGET": "9999"},
+    )
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    # Hook clamps budget to [4, 64], so output stays bounded.
+    assert len(listed) <= 64, listed
+
+
+def test_repo_local_boosts_config(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/foo/bar.py": "x",
+            "secret_helpers/helper.py": "x",
+        },
+    )
+    config = {
+        "boosts": [
+            {
+                "prompt": ["secret"],
+                "path": ["secret_helpers/"],
+                "score": 9999,
+            }
+        ]
+    }
+    (repo / ".graphify-scout.json").write_text(
+        json.dumps(config), encoding="utf-8"
+    )
+    out, rc = _run(
+        {"prompt": "show the secret helper module", "cwd": str(repo)}
+    )
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    # Boost should rank the secret_helpers path above the unrelated foo/bar.
+    assert listed and listed[0] == "secret_helpers/helper.py", listed
+
+
+def test_skips_files_without_extension(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {"src/no_ext_file": "ranger", "src/has_ext.py": "ranger"},
+    )
+    out, rc = _run({"prompt": "find the ranger payload", "cwd": str(repo)})
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert "src/has_ext.py" in listed
+    assert all("no_ext_file" not in path for path in listed), listed
+
+
 def test_explicit_repo_routing_prompt(tmp_path: Path) -> None:
     repo = _make_repo(
         tmp_path,

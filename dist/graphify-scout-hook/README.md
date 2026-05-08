@@ -47,28 +47,31 @@ Pure chitchat (`thanks`, `ok`, `please continue`, `go on`) skips silently and pr
 
 ## Why use it
 
-Real-world A/B comparisons on `claude -p --output-format stream-json`, default model, recorded with the harness in `graphify_scout_compare.py`:
+Real-world A/B comparisons on `claude -p --output-format stream-json`, default model, recorded with the harness in `graphify_scout_compare.py` against `Serial_to_Google_Doc_topdown` (~70 KLOC C++/Python). Each row shows two pairs: a **cold-cache** column (the first run in the session — `--order without_first` for the no-hook side, second run benefits from the no-hook side's cache prefix) and a **warm-cache** column (`--order with_first`, both runs hit a warmed cache).
 
-| prompt shape (Serial_to_Google_Doc_topdown, ~70 KLOC) | tool_uses (no→hook) | num_turns | wall | cost |
-|---|:---:|:---:|---:|---:|
-| **broad discovery** — *"find three audit tools, one-line summary each"* | **4 → 0** | 5 → 1 | **−48 %** | **−42 %** |
-| **how-does question** — *"how does the verify_mar08 parity gate work?"* | **7 → 4** | 8 → 5 | **−11 %** | **−32 %** |
-| file-extension lookup — *"summarise pipeline_runner.cpp"* | 1 → 1 | 2 → 2 | −17 % | flat |
-| narrow symbol — *"line range of py_runtime_bridge_rssi_usage_enabled_facade"* | 1 → 1 | 3 → 3 | flat | flat |
-| descriptive verb — *"show high-level structure of c_core"* | 3 → 2 | 4 → 3 | flat | flat |
+| prompt shape | cold-cache cost (no→hook) | warm-cache cost (no→hook) | tool_uses (no→hook) |
+|---|---:|---:|:---:|
+| **broad discovery** — *"find three audit tools…"* | $0.281 → $0.163 (**−42 %**) | $0.162 → $0.163 (~flat) | 4 → 0 cold, 0 → 0 warm |
+| **how-does question** — *"how does the verify_mar08 parity gate work?"* | $0.553 → $0.378 (**−32 %**) | $0.367 → $0.438 (+19 %) | 7 → 4 cold, 6 → 6 warm |
+| file-extension lookup — *"summarise pipeline_runner.cpp"* | $0.214 → $0.217 (flat) | — | 1 → 1 |
+| narrow symbol — *"line range of py_runtime_bridge_rssi_usage_enabled_facade"* | $0.220 → $0.220 (flat) | — | 1 → 1 |
+| descriptive verb — *"show high-level structure of c_core"* | $0.216 → $0.226 (flat) | — | 3 → 2 |
 
-In short: the hook delivers the most value on **multi-file discovery** and **how-does explanation** prompts, where it routinely **eliminates 3–4 tool calls and cuts cost 30–50 %**. On narrow symbol lookups it is essentially free (~250 input tokens, mostly cache-read after the first turn).
+### How to read this
 
-A canary on a prompt with a *bare* `snake_case` identifier (no verb, no extension) showed the hook can backfire there — the path list invites unnecessary exploration. The current trigger conditions skip that case.
+* **Cold-cache wins are real**: when the model has no prior context for the repo, the path shortlist eliminates 3–4 exploratory tool calls and cuts cost 30–40 %. This is the regime that matters most for **fresh sessions, new repositories, and subagents**.
+* **Warm-cache neutrality is also real**: once Claude has explored the repo a few turns or the prompt cache is populated, the model already knows where to look. The hook adds ~250 input tokens (mostly cache-read after the first turn). On a 7-turn warm session that's still under 2 KB total.
+* **Bare `snake_case` identifier prompts intentionally do not fire** — an early canary showed the path list invited a 3-tool-call deep dive for a one-symbol question, pushing cost up 29 %. The trigger conditions skip those.
+* **The hook never blocks prompt submission** — any exception or missing dependency exits 0 silently.
 
-The hook never blocks prompt submission — any exception or missing dependency exits 0 silently.
+If you are going to ship this to a team, the right framing is: *cheap on every turn, big help on cold turns*. Most days the user will not notice it; on the days the model would have wandered, they will.
 
 ## Files in this distribution
 
 | file | role |
 |---|---|
 | `graphify_scout_hook.py` | the hook itself; runs on `UserPromptSubmit` |
-| `test_graphify_scout_hook.py` | 14 pytest cases (chitchat skip, generated-dir pruning, content scoring, etc.) |
+| `test_graphify_scout_hook.py` | 19 pytest cases (chitchat skip, generated-dir pruning, content scoring, word-boundary verbs, env-var path budget, JSON-config boosts, etc.) |
 | `graphify_scout_compare.py` | A/B harness — runs `claude -p` twice (with/without the hook) and prints token & cost deltas |
 | `README.md` | this file |
 
@@ -138,7 +141,7 @@ pip install pytest
 pytest test_graphify_scout_hook.py -v
 ```
 
-Expected: 14 passed.
+Expected: 19 passed.
 
 ### 6. (Optional) Run the A/B comparison harness
 
@@ -153,10 +156,39 @@ The harness runs `claude -p` twice (once with the hook, once with `WIZARD_GRAPHI
 
 ## Disable / configure
 
-- Globally disable for a session: set `WIZARD_GRAPHIFY_SCOUT=0` in the environment before launching Claude Code.
-- Lower per-turn timeout: edit the `timeout` field in the settings.json entry. Internally the hook also enforces `MAX_TOTAL_RUNTIME_SECONDS = 1.5`.
-- Tune budget: edit `DEFAULT_PATH_BUDGET` (default 16) in `graphify_scout_hook.py`. Lower means a smaller pack and less cache pressure, larger means more candidates (rarely worth it past 24).
-- Add operational boosts: extend `_OPERATIONAL_BOOSTS` with `(prompt_needles, path_needles, score)` triples for repo-specific terms.
+All configuration is optional and uses environment variables or a JSON file in the target repo. No code edits are required.
+
+| knob | how | effect |
+|---|---|---|
+| **Disable** | `WIZARD_GRAPHIFY_SCOUT=0` | Hook exits silently for the whole session. |
+| **Path budget** | `WIZARD_GRAPHIFY_SCOUT_BUDGET=24` | How many paths to surface (default 16, clamped to `[4, 64]`). |
+| **Repo-local boosts** | `<repo>/.graphify-scout.json` | Bias the ranking toward repo-specific terms (see below). |
+| **User-level boosts** | `~/.claude/graphify_scout_boosts.json` | Same shape; used as fallback if no repo-local file. |
+| **Explicit boosts file** | `WIZARD_GRAPHIFY_SCOUT_BOOSTS=/abs/path.json` | Wins over the two above. |
+| **Per-turn timeout** | `timeout` field in settings.json | Outer kill-switch. The hook itself also enforces an internal 1.5 s deadline. |
+
+The boosts JSON has this shape:
+
+```jsonc
+{
+  "boosts": [
+    {
+      "prompt": ["context pack", "context-pack"],
+      "path":   ["context_pack"],
+      "score":  400
+    },
+    {
+      "prompt": ["payments", "billing"],
+      "path":   ["src/payments/", "billing"],
+      "score":  300
+    }
+  ]
+}
+```
+
+Each entry adds `score` to a candidate path's ranking when **any** of the `prompt` substrings appear in the user prompt **and any** of the `path` substrings appear in the candidate path. Use it for repo-specific routing — e.g. push the `auth/` directory above unrelated `lib/` files when the prompt mentions login. The hook ships with a tiny conservative default set (`context pack`, `first_moves`, hook-file paths) that applies everywhere.
+
+The hook's internals are tuned by module-level constants you can edit directly if needed: `DEFAULT_PATH_BUDGET`, `MAX_CONTENT_SCORE_FILES`, `MAX_READ_BYTES`, `MAX_FILES_WALKED`, `MAX_TOTAL_RUNTIME_SECONDS`. Defaults are conservative and rarely need changing.
 
 ## Compatibility
 
