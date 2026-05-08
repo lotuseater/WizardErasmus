@@ -1,0 +1,34 @@
+{
+  "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown",
+  "prompt": "Summarise pipeline_runner.cpp in two sentences.",
+  "without": {
+    "metrics": {
+      "rc": 0,
+      "wall_seconds": 52.68,
+      "input_tokens": 8,
+      "output_tokens": 504,
+      "cache_read": 113810,
+      "cache_creation": 27196,
+      "cost_usd": 0.23952,
+      "num_turns": 3,
+      "tool_uses": 2,
+      "result_chars": 639
+    },
+    "raw_first_500": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"4f627506-bb68-4345-9074-4a7fe16ef3b7\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"0c001997-aae9-4e10-b616-28989110538e\",\"session_id\":\"3aeb5464-7716-4c90-afed-7476d202186c\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"4f627506-bb68-4345-9074-4a7fe16ef3b7\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{\\\"hookSpecificOutput\\\": {\\\"hookEventName\\\": \\\"SessionStart\\\", \\\"additionalContext"
+  },
+  "with": {
+    "metrics": {
+      "rc": 0,
+      "wall_seconds": 42.96,
+      "input_tokens": 7,
+      "output_tokens": 500,
+      "cache_read": 67766,
+      "cache_creation": 36443,
+      "cost_usd": 0.27418675000000003,
+      "num_turns": 2,
+      "tool_uses": 1,
+      "result_chars": 800
+    },
+    "raw_first_500": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"da018020-dbad-46b9-9a25-7d9ea6d40628\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"59d9c5f2-7897-4f2a-a4c8-a85dcda5a88b\",\"session_id\":\"0c56ac63-fd35-4838-86b1-c66344f47ddb\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"da018020-dbad-46b9-9a25-7d9ea6d40628\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{\\\"hookSpecificOutput\\\": {\\\"hookEventName\\\": \\\"SessionStart\\\", \\\"additionalContext"
+  }
+}

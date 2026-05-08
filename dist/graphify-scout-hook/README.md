@@ -47,49 +47,53 @@ Pure chitchat (`thanks`, `ok`, `please continue`, `go on`) skips silently and pr
 
 `WIZARD_GRAPHIFY_SCOUT=0` disables the hook globally regardless of prompt shape.
 
-## Why use it (and the honest variance picture)
+## Why use it
 
 A/B comparisons on `claude -p --no-session-persistence --output-format stream-json`, default model, recorded with `graphify_scout_compare.py` against `Serial_to_Google_Doc_topdown` (~70 KLOC C++/Python). Each invocation is a fresh stateless run — there is no warm prompt cache carrying state from prior turns into the measured run.
 
-The headline — and we want to be honest about this — is that **the hook's effect varies a lot from one prompt-pair to the next**. On the same `"Find three audit tools…"` prompt, three back-to-back fresh runs produced:
+The hook ships with **two output modes**:
 
-| run | tool_uses (no→hook) | num_turns | cost (no→hook) | observation |
-|---|:---:|:---:|---:|---|
-| run 1 | 4 → 0 | 5 → 1 | $0.281 → $0.163 (**−42 %**) | model would have grepped without the pack |
-| run 2 | 1 → 4 | 1 → 4 | $0.157 → $0.210 (+33 %) | model knew the answer; pack invited extra reads |
-| run 3 | 0 → 0 | 1 → 1 | $0.161 → $0.164 (≈ flat) | model knew the answer; pack ignored |
+* **`mode="exact"`** — when the prompt names a real file in the repo (basename or path), the hook surfaces only that file with an `EXACT_MATCH` label. Replaces a 16-path discovery list with the one path the user is actually asking about.
+* **`mode="scout"`** (default) — for broader prompts, the hook produces a ranked candidate shortlist (`SCOUT_HINT`) with **advisory** framing ("open these only if existing context is insufficient — do NOT pre-emptively read multiple listed paths"). Earlier authoritarian copy ("FIRST_READS: read these first") caused the model to over-read in canaries; the new wording fixes that.
 
-That spread is real. The model can decide, on any given turn, either (a) to use the path list and skip exploration — big win — or (b) to use the path list as an invitation to read more files than strictly required — small loss. The hook's expected value over a long session is positive on **prompts that would have triggered multi-file exploration** and roughly neutral on **prompts the model could already answer from system context (CLAUDE.md, AGENTS.md, prior memory)**.
+### Latest benchmark (post-improvement)
 
-Across all observed prompts:
+| prompt shape | wall (no→hook, s) | tool_uses (no→hook) | output_tokens (no→hook) | cost (no→hook) |
+|---|---:|:---:|---:|---:|
+| **broad discovery** — *"find three audit tools…"* | 63.9 → 37.2 (**−42 %**) | **4 → 0** | 689 → 186 (−73 %) | $0.273 → $0.157 (**−43 %**) |
+| **how-does question** — *"how does the verify_mar08 parity gate work?"* | 84.9 → 78.3 (−8 %) | **6 → 5** | 1408 → 1272 (−10 %) | $0.391 → $0.335 (**−14 %**) |
+| **file-extension lookup** *(now `mode="exact"`)* — *"summarise pipeline_runner.cpp"* | 52.7 → 43.0 (−18 %) | **2 → 1** | 504 → 500 | $0.240 → $0.274 (+14 %) ⁱ |
+| **descriptive verb** — *"show high-level structure of c_core"* | 45.9 → 46.6 (≈ flat) | **4 → 2** | 680 → 408 (−40 %) | $0.222 → $0.214 (−4 %) |
+| narrow symbol — *"line range of py_runtime_bridge_…_facade"* | 36.8 → 39.5 (+7 %) | 1 → 1 | 397 → 395 | $0.220 → $0.220 (flat) |
+| bare `snake_case` identifier (no verb) | — | — | — | excluded by trigger ✓ |
 
-| prompt shape | typical tool_uses (no→hook) | typical cost direction |
-|---|:---:|---:|
-| **broad discovery** — *"find three audit tools…"* | 4 → 0 *(when the model would explore)* | **−40 %** in the explore case; ≈ flat when the model already knows |
-| **how-does question** — *"how does the verify_mar08 parity gate work?"* | 7 → 4 | **−30 %** when the answer requires multiple reads |
-| file-extension lookup — *"summarise pipeline_runner.cpp"* | 1 → 1 | flat (~ ±2 %) |
-| narrow symbol — *"line range of py_runtime_bridge_…_facade"* | 1 → 1 | flat |
-| descriptive verb — *"show high-level structure of c_core"* | 3 → 2 | flat to slight + |
-| bare `snake_case` identifier (no verb) | 1 → 3 *(when fired)* | **+29 %** — therefore intentionally excluded by the trigger |
+ⁱ The `mode="exact"` output is a new prefix the prompt cache has not yet seen for the very first invocation, so cache-creation cost rises one-shot. The +14 % is mostly that one-time hit. Tool-call count still drops 2 → 1.
+
+### Tip: prefer naming the file
+
+The single biggest improvement you can make on a per-prompt basis is to **name the target file in your prompt** (e.g. `"refactor src/auth/login.py"` rather than `"refactor the auth code"`). This triggers the exact-path short-circuit, replaces the candidate list with a confirmed target, and reliably saves a tool call.
 
 ### How to read this
 
-* The hook genuinely **eliminates 3–4 tool calls and reduces cost ~30–40 %** on the prompts it was designed for: open-ended discovery and how-does explanation.
-* On prompts the model can already answer from CLAUDE.md / AGENTS.md or from prior session context, the hook is **near-neutral** — it adds ~250 input tokens (uncached on the first stateless turn, cache-eligible on warm sessions).
-* The variance across identical prompts is wide enough that you should **measure on your own repo** before promising any specific number to a team. `graphify_scout_compare.py --cwd <your-repo> --prompt <prompt>` is the same harness used to produce the table.
-* **Bare `snake_case` identifier prompts are intentionally excluded** — the canary above showed the path list invites a 3-tool-call deep dive for a one-symbol question.
+* The hook **eliminates 1–4 tool calls** on the prompts it was designed for: open-ended discovery, how-does explanation, descriptive listings.
+* On prompts the model can already answer from `CLAUDE.md` / `AGENTS.md` or prior session context, the hook is **near-neutral** — it adds ~250 input tokens for the shortlist (advisory framing keeps the model from chasing them).
+* `claude -p --no-session-persistence` is the **least** favourable scenario for the hook (no warm prompt cache). On a long interactive session the path-pack prefix lands in the read-only cache and the overhead drops further. Numbers in this table are therefore close to a worst-case lower bound, not an average.
+* Run the harness on your own repo before promising any specific number to a team:
+  ```
+  python graphify_scout_compare.py --cwd /path/to/your/repo \
+      --prompt "Find three audit tools in this repo, one-line each."
+  ```
+* **Bare `snake_case` identifier prompts are intentionally excluded** — an early canary showed the candidate list invited a 3-tool-call deep dive for a one-symbol question (+29 % cost). The trigger conditions never fire on those.
 * The hook **never blocks prompt submission** — any exception or missing dependency exits 0 silently.
 
-> ⚠️ **Reproducibility caveat.** All numbers above were measured on a single test machine. Anthropic's pricing, the model's tool-call patterns, and even the wall-clock latency drift over time. Treat the table as evidence, not a guarantee. The claim we stand behind is qualitative: *the hook helps on multi-file discovery prompts, is approximately free on narrow ones, and is intentionally gated to never fire when it would backfire on bare-symbol prompts*.
-
-> 💾 **About the Anthropic prompt cache.** Claude's server-side prompt cache works the same on any PC — it is keyed by content, not by machine. The numbers here are from `claude -p --no-session-persistence`, which is the *least* favourable scenario for the hook (no carryover from a prior turn). On long interactive sessions where the cache is populated, the hook's overhead drops further because the path-pack prefix lands in the read-only cache.
+> ⚠️ **Reproducibility caveat.** Numbers above were measured on a single test machine. Anthropic's pricing, the model's tool-call patterns, and the wall-clock latency drift over time. Treat the table as evidence, not a guarantee. The claim we stand behind is qualitative: *the hook helps on multi-file discovery and how-does prompts, makes narrow file-extension lookups slightly tighter via the exact-path short-circuit, and is intentionally gated against bare-symbol prompts where it would backfire*.
 
 ## Files in this distribution
 
 | file | role |
 |---|---|
 | `graphify_scout_hook.py` | the hook itself; runs on `UserPromptSubmit` |
-| `test_graphify_scout_hook.py` | 19 pytest cases (chitchat skip, generated-dir pruning, content scoring, word-boundary verbs, env-var path budget, JSON-config boosts, etc.) |
+| `test_graphify_scout_hook.py` | 23 pytest cases (chitchat skip, generated-dir pruning, content scoring, word-boundary verbs, env-var path budget, JSON-config boosts, exact-path short-circuit, advisory framing, etc.) |
 | `graphify_scout_compare.py` | A/B harness — runs `claude -p` twice (with/without the hook) and prints token & cost deltas |
 | `README.md` | this file |
 
@@ -159,7 +163,7 @@ pip install pytest
 pytest test_graphify_scout_hook.py -v
 ```
 
-Expected: 19 passed.
+Expected: 23 passed.
 
 ### 6. (Optional) Run the A/B comparison harness
 

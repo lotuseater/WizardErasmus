@@ -51,8 +51,8 @@ def test_emits_pack_for_task_prompt(tmp_path: Path) -> None:
     assert rc == 0
     assert '<context_pack variant="graphify_scout_pack"' in out
     assert "src/auth/login.py" in out
-    # Ranking: login-related path should appear before unrelated billing.
-    assert out.index("src/auth/login.py") < out.index("FIRST_READS")
+    # Ranking: login-related path should appear before the closing usage line.
+    assert out.index("src/auth/login.py") < out.index("</context_pack>")
     assert "src/billing/charges.py" not in out  # zero-score paths are pruned
 
 
@@ -343,6 +343,84 @@ def test_skips_files_without_extension(tmp_path: Path) -> None:
     ]
     assert "src/has_ext.py" in listed
     assert all("no_ext_file" not in path for path in listed), listed
+
+
+def test_exact_path_short_circuit_basename(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/runner/pipeline_runner.cpp": "// runner",
+            "src/utils/helper.cpp": "// helper",
+            "src/utils/extra.cpp": "// extra",
+        },
+    )
+    out, rc = _run(
+        {"prompt": "summarise pipeline_runner.cpp", "cwd": str(repo)}
+    )
+    assert rc == 0
+    assert 'mode="exact"' in out, out
+    assert "EXACT_MATCH" in out, out
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert listed == ["src/runner/pipeline_runner.cpp"], listed
+    # Exact-path output must NOT include other unrelated files.
+    assert "helper.cpp" not in out
+    assert "extra.cpp" not in out
+
+
+def test_exact_path_short_circuit_with_directory(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/auth/login.py": "x",
+            "tests/auth/test_login.py": "x",
+        },
+    )
+    out, rc = _run(
+        {"prompt": "what does src/auth/login.py do?", "cwd": str(repo)}
+    )
+    assert rc == 0
+    assert 'mode="exact"' in out
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert listed == ["src/auth/login.py"], listed
+
+
+def test_exact_path_skips_when_file_missing(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {"src/login.py": "login flow"},
+    )
+    # Prompt names a non-existent file but is still task-shape ("fix"):
+    # falls back to the discovery shortlist.
+    out, rc = _run(
+        {"prompt": "fix imaginary_module.py to handle login flow", "cwd": str(repo)}
+    )
+    assert rc == 0
+    assert 'mode="exact"' not in out
+    assert "SCOUT_HINT" in out
+    assert "src/login.py" in out
+
+
+def test_pack_uses_advisory_framing(tmp_path: Path) -> None:
+    # The shortlist branch must use the weaker advisory wording, not the
+    # earlier authoritarian "FIRST_READS: read these first" copy that
+    # caused the model to pre-emptively read multiple paths in canaries.
+    repo = _make_repo(
+        tmp_path,
+        {"src/auth/login.py": "login"},
+    )
+    out, rc = _run({"prompt": "find the login code in this repo", "cwd": str(repo)})
+    assert rc == 0
+    assert "SCOUT_HINT" in out
+    assert "USAGE:" in out
+    assert "FIRST_READS" not in out
 
 
 def test_explicit_repo_routing_prompt(tmp_path: Path) -> None:

@@ -1,0 +1,34 @@
+{
+  "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown",
+  "prompt": "Show the high-level structure of c_core. Two sentences.",
+  "without": {
+    "metrics": {
+      "rc": 0,
+      "wall_seconds": 45.92,
+      "input_tokens": 110,
+      "output_tokens": 680,
+      "cache_read": 113880,
+      "cache_creation": 23663,
+      "cost_usd": 0.22238375,
+      "num_turns": 5,
+      "tool_uses": 4,
+      "result_chars": 663
+    },
+    "raw_first_500": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"01d38cf3-1011-4936-ba86-aeb3ee85002f\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"50fe7e56-b3a9-44be-b5a6-ee60fe4c0a51\",\"session_id\":\"967b1d76-bd0b-460a-b76f-58b35a3884fb\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"01d38cf3-1011-4936-ba86-aeb3ee85002f\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{\\\"hookSpecificOutput\\\": {\\\"hookEventName\\\": \\\"SessionStart\\\", \\\"additionalContext"
+  },
+  "with": {
+    "metrics": {
+      "rc": 0,
+      "wall_seconds": 46.59,
+      "input_tokens": 8,
+      "output_tokens": 408,
+      "cache_read": 107098,
+      "cache_creation": 24003,
+      "cost_usd": 0.21380774999999996,
+      "num_turns": 3,
+      "tool_uses": 2,
+      "result_chars": 399
+    },
+    "raw_first_500": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"881aafff-8d3b-4887-87c3-211aef1bb07b\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"abfb5515-f78a-4649-bff9-096eb4b90e59\",\"session_id\":\"ebabf791-85ab-4b40-8298-dc8ebb239f6a\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"881aafff-8d3b-4887-87c3-211aef1bb07b\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{\\\"hookSpecificOutput\\\": {\\\"hookEventName\\\": \\\"SessionStart\\\", \\\"additionalContext"
+  }
+}
