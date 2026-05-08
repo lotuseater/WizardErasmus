@@ -1,0 +1,34 @@
+{
+  "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown",
+  "prompt": "Find three audit tools in this repo. Output `relative_path: one-line summary` per line, three lines total, no preamble.",
+  "without": {
+    "metrics": {
+      "rc": 0,
+      "wall_seconds": 22.54,
+      "input_tokens": 6,
+      "output_tokens": 219,
+      "cache_read": 22626,
+      "cache_creation": 23121,
+      "cost_usd": 0.16132425,
+      "num_turns": 1,
+      "tool_uses": 0,
+      "result_chars": 264
+    },
+    "raw_first_500": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"9bb43c22-fe05-4a98-98dd-befd076dc838\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"ec2ef983-55bc-4ba0-93fa-627137c1ce52\",\"session_id\":\"b1a656dc-e050-4bb7-afe5-9d7eacf1caaa\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"9bb43c22-fe05-4a98-98dd-befd076dc838\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{\\\"hookSpecificOutput\\\": {\\\"hookEventName\\\": \\\"SessionStart\\\", \\\"additionalContext"
+  },
+  "with": {
+    "metrics": {
+      "rc": 0,
+      "wall_seconds": 23.2,
+      "input_tokens": 6,
+      "output_tokens": 200,
+      "cache_read": 22626,
+      "cache_creation": 23605,
+      "cost_usd": 0.16387425,
+      "num_turns": 1,
+      "tool_uses": 0,
+      "result_chars": 299
+    },
+    "raw_first_500": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"8757a5d5-3df2-48fa-9779-c543e49f1e86\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"abc0792e-528e-4895-8e42-4a1032188b04\",\"session_id\":\"10616f4b-0326-4375-b6a6-aef91cae3a3b\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"8757a5d5-3df2-48fa-9779-c543e49f1e86\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{\\\"hookSpecificOutput\\\": {\\\"hookEventName\\\": \\\"SessionStart\\\", \\\"additionalContext"
+  }
+}

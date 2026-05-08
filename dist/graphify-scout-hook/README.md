@@ -1,8 +1,10 @@
 # graphify_scout_hook — prompt-driven repo-map narrowing for Claude Code
 
-`graphify_scout_hook.py` is a **UserPromptSubmit hook** for [Claude Code](https://claude.com/claude-code) that prepends a small, prompt-evidence-driven file shortlist (a "scout pack") to every relevant turn. It mirrors what OpenAI's Codex agent already does via `codex-rs/context-pack/src/lib.rs::render_graphify_scout_pack`, which in turn was promoted from the [`context-reducer-lab`](https://github.com/oraios/serena) `2026-05-08` canary suite.
+`graphify_scout_hook.py` is a **UserPromptSubmit hook** for [Claude Code](https://claude.com/claude-code) that prepends a small, prompt-evidence-driven file shortlist (a "scout pack") to every relevant turn.
 
 The idea, originally popularised by Aider's repo-map and CodeSight: instead of letting the model burn a turn on broad `Glob`/`Grep` exploration, hand it a ranked path list at the start of the turn. The model still has to read exact files before editing, but it starts with a short, accurate first-reads list instead of guessing.
+
+> **Note on the name.** This hook is a *Graphify-style* (small-g) path-shortlist hook — small in scope, no offline indexing. It is **not** the well-known [`safishamsi/graphify`](https://github.com/safishamsi/graphify) skill, which builds a persistent Tree-sitter + Leiden-clustering knowledge graph in `graphify-out/`. See the [Comparison with `safishamsi/graphify`](#comparison-with-safishamsigraphify) section.
 
 ## What it does
 
@@ -45,26 +47,42 @@ Pure chitchat (`thanks`, `ok`, `please continue`, `go on`) skips silently and pr
 
 `WIZARD_GRAPHIFY_SCOUT=0` disables the hook globally regardless of prompt shape.
 
-## Why use it
+## Why use it (and the honest variance picture)
 
-Real-world A/B comparisons on `claude -p --output-format stream-json`, default model, recorded with the harness in `graphify_scout_compare.py` against `Serial_to_Google_Doc_topdown` (~70 KLOC C++/Python). Each row shows two pairs: a **cold-cache** column (the first run in the session — `--order without_first` for the no-hook side, second run benefits from the no-hook side's cache prefix) and a **warm-cache** column (`--order with_first`, both runs hit a warmed cache).
+A/B comparisons on `claude -p --no-session-persistence --output-format stream-json`, default model, recorded with `graphify_scout_compare.py` against `Serial_to_Google_Doc_topdown` (~70 KLOC C++/Python). Each invocation is a fresh stateless run — there is no warm prompt cache carrying state from prior turns into the measured run.
 
-| prompt shape | cold-cache cost (no→hook) | warm-cache cost (no→hook) | tool_uses (no→hook) |
-|---|---:|---:|:---:|
-| **broad discovery** — *"find three audit tools…"* | $0.281 → $0.163 (**−42 %**) | $0.162 → $0.163 (~flat) | 4 → 0 cold, 0 → 0 warm |
-| **how-does question** — *"how does the verify_mar08 parity gate work?"* | $0.553 → $0.378 (**−32 %**) | $0.367 → $0.438 (+19 %) | 7 → 4 cold, 6 → 6 warm |
-| file-extension lookup — *"summarise pipeline_runner.cpp"* | $0.214 → $0.217 (flat) | — | 1 → 1 |
-| narrow symbol — *"line range of py_runtime_bridge_rssi_usage_enabled_facade"* | $0.220 → $0.220 (flat) | — | 1 → 1 |
-| descriptive verb — *"show high-level structure of c_core"* | $0.216 → $0.226 (flat) | — | 3 → 2 |
+The headline — and we want to be honest about this — is that **the hook's effect varies a lot from one prompt-pair to the next**. On the same `"Find three audit tools…"` prompt, three back-to-back fresh runs produced:
+
+| run | tool_uses (no→hook) | num_turns | cost (no→hook) | observation |
+|---|:---:|:---:|---:|---|
+| run 1 | 4 → 0 | 5 → 1 | $0.281 → $0.163 (**−42 %**) | model would have grepped without the pack |
+| run 2 | 1 → 4 | 1 → 4 | $0.157 → $0.210 (+33 %) | model knew the answer; pack invited extra reads |
+| run 3 | 0 → 0 | 1 → 1 | $0.161 → $0.164 (≈ flat) | model knew the answer; pack ignored |
+
+That spread is real. The model can decide, on any given turn, either (a) to use the path list and skip exploration — big win — or (b) to use the path list as an invitation to read more files than strictly required — small loss. The hook's expected value over a long session is positive on **prompts that would have triggered multi-file exploration** and roughly neutral on **prompts the model could already answer from system context (CLAUDE.md, AGENTS.md, prior memory)**.
+
+Across all observed prompts:
+
+| prompt shape | typical tool_uses (no→hook) | typical cost direction |
+|---|:---:|---:|
+| **broad discovery** — *"find three audit tools…"* | 4 → 0 *(when the model would explore)* | **−40 %** in the explore case; ≈ flat when the model already knows |
+| **how-does question** — *"how does the verify_mar08 parity gate work?"* | 7 → 4 | **−30 %** when the answer requires multiple reads |
+| file-extension lookup — *"summarise pipeline_runner.cpp"* | 1 → 1 | flat (~ ±2 %) |
+| narrow symbol — *"line range of py_runtime_bridge_…_facade"* | 1 → 1 | flat |
+| descriptive verb — *"show high-level structure of c_core"* | 3 → 2 | flat to slight + |
+| bare `snake_case` identifier (no verb) | 1 → 3 *(when fired)* | **+29 %** — therefore intentionally excluded by the trigger |
 
 ### How to read this
 
-* **Cold-cache wins are real**: when the model has no prior context for the repo, the path shortlist eliminates 3–4 exploratory tool calls and cuts cost 30–40 %. This is the regime that matters most for **fresh sessions, new repositories, and subagents**.
-* **Warm-cache neutrality is also real**: once Claude has explored the repo a few turns or the prompt cache is populated, the model already knows where to look. The hook adds ~250 input tokens (mostly cache-read after the first turn). On a 7-turn warm session that's still under 2 KB total.
-* **Bare `snake_case` identifier prompts intentionally do not fire** — an early canary showed the path list invited a 3-tool-call deep dive for a one-symbol question, pushing cost up 29 %. The trigger conditions skip those.
-* **The hook never blocks prompt submission** — any exception or missing dependency exits 0 silently.
+* The hook genuinely **eliminates 3–4 tool calls and reduces cost ~30–40 %** on the prompts it was designed for: open-ended discovery and how-does explanation.
+* On prompts the model can already answer from CLAUDE.md / AGENTS.md or from prior session context, the hook is **near-neutral** — it adds ~250 input tokens (uncached on the first stateless turn, cache-eligible on warm sessions).
+* The variance across identical prompts is wide enough that you should **measure on your own repo** before promising any specific number to a team. `graphify_scout_compare.py --cwd <your-repo> --prompt <prompt>` is the same harness used to produce the table.
+* **Bare `snake_case` identifier prompts are intentionally excluded** — the canary above showed the path list invites a 3-tool-call deep dive for a one-symbol question.
+* The hook **never blocks prompt submission** — any exception or missing dependency exits 0 silently.
 
-If you are going to ship this to a team, the right framing is: *cheap on every turn, big help on cold turns*. Most days the user will not notice it; on the days the model would have wandered, they will.
+> ⚠️ **Reproducibility caveat.** All numbers above were measured on a single test machine. Anthropic's pricing, the model's tool-call patterns, and even the wall-clock latency drift over time. Treat the table as evidence, not a guarantee. The claim we stand behind is qualitative: *the hook helps on multi-file discovery prompts, is approximately free on narrow ones, and is intentionally gated to never fire when it would backfire on bare-symbol prompts*.
+
+> 💾 **About the Anthropic prompt cache.** Claude's server-side prompt cache works the same on any PC — it is keyed by content, not by machine. The numbers here are from `claude -p --no-session-persistence`, which is the *least* favourable scenario for the hook (no carryover from a prior turn). On long interactive sessions where the cache is populated, the hook's overhead drops further because the path-pack prefix lands in the read-only cache.
 
 ## Files in this distribution
 
@@ -190,13 +208,48 @@ Each entry adds `score` to a candidate path's ranking when **any** of the `promp
 
 The hook's internals are tuned by module-level constants you can edit directly if needed: `DEFAULT_PATH_BUDGET`, `MAX_CONTENT_SCORE_FILES`, `MAX_READ_BYTES`, `MAX_FILES_WALKED`, `MAX_TOTAL_RUNTIME_SECONDS`. Defaults are conservative and rarely need changing.
 
+## Comparison with `safishamsi/graphify`
+
+The most popular tool in this space is the [`safishamsi/graphify`](https://github.com/safishamsi/graphify) skill. It is *also* called Graphify and *also* aims to narrow Claude Code's context, but it operates very differently. The two are complementary, not competitors — pick the one that matches your workflow, or use both.
+
+| dimension | `graphify_scout_hook.py` (this file) | `safishamsi/graphify` |
+|---|---|---|
+| **What it builds** | Nothing persistent. Per-prompt ranked path list. | A persistent Tree-sitter + Leiden-clustered knowledge graph in `graphify-out/` (`graph.html`, `GRAPH_REPORT.md`, `graph.json`). |
+| **When it runs** | Every relevant `UserPromptSubmit` (≤ 1.5 s budget). | Once, when you run `graphify install` and `graphify .` to index. Re-index when the codebase changes. |
+| **What Claude sees** | A `<context_pack>` block with up to 16 first-read paths, derived from this prompt's terms. | A persistent `GRAPH_REPORT.md` listing god-nodes, communities, and surprising connections. A pre-tool hook nudges Claude to read the graph before grepping. |
+| **How it picks files** | Term-frequency overlap between prompt and path / file content. | Static analysis of imports, calls, and symbol references; community detection identifies tightly-coupled modules. |
+| **Setup cost** | Drop in one Python file, add one settings.json line. No deps. | `pip install graphify-skill` (Tree-sitter parsers, NetworkX, etc.), then `graphify .` to build the graph. |
+| **Ongoing cost** | None. | Re-run `graphify .` whenever the repo changes (or wire it into a git hook). |
+| **Repo footprint** | Zero. | A `graphify-out/` directory you should `.gitignore`. |
+| **Where it shines** | Any prompt that mentions a verb / file extension / path. Open-ended discovery. New repos, fresh sessions, and stateless `claude -p` calls. | Very large codebases (500+ files) where naïve grep is pathological. Cross-module questions where structural relationships matter ("what calls X?", "which parts of the system depend on Y?"). |
+| **Where it does not help** | Bare `snake_case` symbol prompts (intentionally excluded). Very small repos where the model can already answer from `CLAUDE.md`. | Single-file edits, small repos, and prompts whose answer is obvious from the file path (the graph adds setup cost without corresponding benefit). |
+| **Reported wins** | 30–40 % cost reduction on multi-file discovery prompts in our measurements (with high run-to-run variance — see the table above). | Up to 49–70x token reduction reported on 500+ file projects, especially for review and daily-coding tasks. |
+
+### Pros & cons of this hook (`graphify_scout_hook.py`)
+
+**Pros**
+- **Zero setup, zero deps.** One stdlib-only Python file plus a settings.json line. Works on any machine that already has Python ≥ 3.10.
+- **Always fresh.** Sees the current state of the repo on every prompt — no stale graph, nothing to re-index.
+- **No repo footprint.** Nothing committed, nothing gitignored, no `graphify-out/` to explain to teammates.
+- **Cheap on every turn** — typical wall time well under 1 second on small-to-medium repos, with a hard 1.5 s deadline.
+- **Stateless and forkable.** Subagents inherit the path list naturally because it is part of the user prompt; no shared graph file to coordinate.
+
+**Cons**
+- **No structural understanding.** Just term overlap — does not know that `auth.py` imports `users.py`. A real knowledge graph (like `safishamsi/graphify`) does.
+- **Walks the repo on every prompt.** Capped at 12 000 files and 1.5 s, but a 500 KLOC monorepo is still going to feel it. Above that scale, an offline-indexed graph is the right answer.
+- **High variance.** As the table above shows, the same prompt can win 42 % or lose 33 % depending on whether the model decides to use the path list. Statistical wins emerge over many sessions, not on every prompt.
+- **No memoization between turns.** Each prompt re-walks. A future improvement could cache the inventory across a session.
+- **Not multi-modal.** Code files only — does not index SQL schemas, Jupyter notebooks, papers, or images the way `safishamsi/graphify` does.
+
+If you have a 500+ file repo and want the structural-understanding benefits, install [`safishamsi/graphify`](https://github.com/safishamsi/graphify) — that is the right tool. This hook is the right tool when you want a tiny, no-setup nudge that sharpens the model's first reads on routine prompts and small/medium repos.
+
 ## Compatibility
 
 - Tested on Windows 11 Pro with Python 3.14 and Claude Code 2025-Q4 builds.
 - Cross-platform: no Windows-specific code.
 - Works alongside other UserPromptSubmit hooks; chains via standard Claude Code hook semantics.
-- Skips when `<context_pack>` is already present in the prompt (so Codex-generated packs forwarded into Claude Code do not get double-wrapped).
+- Skips when `<context_pack>` is already present in the prompt (so externally-prepended packs do not get double-wrapped).
 
 ## License & provenance
 
-The algorithm follows OpenAI Codex's `context-pack/src/lib.rs::render_graphify_scout_pack` (`open_ai/codex` repo) and the lab prototype in `context-reducer-lab/src/context_pack.rs`. This Python port is original work for use in Claude Code; redistribute under the same terms as your local Wizard Erasmus toolkit.
+This Python port is original work and is redistributed under the same terms as the rest of your local toolkit.
