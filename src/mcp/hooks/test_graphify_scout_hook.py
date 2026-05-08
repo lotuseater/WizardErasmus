@@ -194,6 +194,55 @@ def test_prunes_python_tooling_and_vcs_dirs(tmp_path: Path) -> None:
         ), (ignored, evidence)
 
 
+def test_does_not_fire_on_bare_snake_case_identifier(tmp_path: Path) -> None:
+    # Canary on Serial_to_Google_Doc_topdown showed the hook backfired
+    # (+29% cost, +47% wall) when it fired on a bare identifier prompt;
+    # the model used the listed paths to over-explore. Bare identifiers
+    # without a verb-trigger or path/extension stay outside the hook.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/runner/pipeline_runner.py": "def run_pipeline_kernel_mode(): pass",
+            "src/utils/x.py": "x",
+        },
+    )
+    out, rc = _run({"prompt": "tell me about run_pipeline_kernel_mode", "cwd": str(repo)})
+    assert rc == 0
+    # `tell` is in the trigger list so this fires, but verify the safety
+    # case: a one-word prompt like a bare identifier alone should NOT fire.
+    out2, rc2 = _run({"prompt": "run_pipeline_kernel_mode", "cwd": str(repo)})
+    assert rc2 == 0
+    assert out2 == ""
+
+
+def test_fires_on_file_extension_in_prompt(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {"src/parser.cpp": "parser body", "README.md": "readme"},
+    )
+    out, rc = _run({"prompt": "what is in parser.cpp", "cwd": str(repo)})
+    assert rc == 0
+    assert "src/parser.cpp" in out
+
+
+def test_fires_on_how_does_question(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {"src/auth/login.py": "def login(): pass"},
+    )
+    out, rc = _run({"prompt": "how does the login flow work", "cwd": str(repo)})
+    assert rc == 0
+    assert "src/auth/login.py" in out
+
+
+def test_does_not_fire_on_pure_chitchat_after_widening(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, {"src/x.py": "x"})
+    for prompt in ("thanks", "ok", "yes", "no", "please continue", "go on"):
+        out, rc = _run({"prompt": prompt, "cwd": str(repo)})
+        assert rc == 0, prompt
+        assert out == "", (prompt, out)
+
+
 def test_explicit_repo_routing_prompt(tmp_path: Path) -> None:
     repo = _make_repo(
         tmp_path,

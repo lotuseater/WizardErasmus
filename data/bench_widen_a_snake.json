@@ -1,0 +1,34 @@
+{
+  "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown",
+  "prompt": "Tell me about run_pipeline_kernel_mode in two lines.",
+  "without": {
+    "metrics": {
+      "rc": 0,
+      "wall_seconds": 32.72,
+      "input_tokens": 7,
+      "output_tokens": 361,
+      "cache_read": 68150,
+      "cache_creation": 26769,
+      "cost_usd": 0.21044125,
+      "num_turns": 2,
+      "tool_uses": 1,
+      "result_chars": 386
+    },
+    "raw_first_500": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"ac6e8bfb-f1c4-4187-930f-5b9928536e5f\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"a101e979-3a61-48fd-938d-1509ef4d22e4\",\"session_id\":\"79384364-f544-4a82-9ecf-1771c249ecb9\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"ac6e8bfb-f1c4-4187-930f-5b9928536e5f\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{\\\"hookSpecificOutput\\\": {\\\"hookEventName\\\": \\\"SessionStart\\\", \\\"additionalContext"
+  },
+  "with": {
+    "metrics": {
+      "rc": 0,
+      "wall_seconds": 47.97,
+      "input_tokens": 9,
+      "output_tokens": 751,
+      "cache_read": 164997,
+      "cache_creation": 27103,
+      "cost_usd": 0.27071225000000004,
+      "num_turns": 4,
+      "tool_uses": 3,
+      "result_chars": 586
+    },
+    "raw_first_500": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"1f5a4ff0-916f-4aa4-8952-08d269e0af17\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"089413d4-a195-4bd8-a04f-8c858e21148b\",\"session_id\":\"49f08836-98eb-4256-894d-938a1d3792bd\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"1f5a4ff0-916f-4aa4-8952-08d269e0af17\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{\\\"hookSpecificOutput\\\": {\\\"hookEventName\\\": \\\"SessionStart\\\", \\\"additionalContext"
+  }
+}

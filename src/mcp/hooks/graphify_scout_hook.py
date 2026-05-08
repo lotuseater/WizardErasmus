@@ -101,6 +101,7 @@ _CANDIDATE_SUFFIXES = frozenset(
 )
 
 _TASK_TRIGGERS = (
+    # Original codex set
     "implement",
     "fix",
     "review",
@@ -123,6 +124,7 @@ _TASK_TRIGGERS = (
     "spawn_agent",
     "fresh turn",
     "context pack",
+    # Edit-style verbs
     "convert",
     "refactor",
     "remove",
@@ -132,6 +134,86 @@ _TASK_TRIGGERS = (
     "trace",
     "audit",
     "port",
+    "rewrite",
+    "rename",
+    "move",
+    "split",
+    "merge",
+    "fold",
+    "extract",
+    "introduce",
+    "drop",
+    "clean",
+    "prune",
+    "purge",
+    "sync",
+    "align",
+    "match ",
+    "mirror",
+    "build",
+    "compile",
+    "rebuild",
+    # Inquiry / discovery / explanation verbs
+    "show",
+    "list",
+    "look ",
+    "check",
+    "tell",
+    "explain",
+    "describe",
+    "summarize",
+    "summarise",
+    "outline",
+    "walk",
+    "compare",
+    "diff",
+    "scan",
+    "study",
+    "open",
+    "read",
+    "search",
+    "grep",
+    "analyze",
+    "analyse",
+    "diagnose",
+    "investigate",
+    "report on",
+    "report about",
+    # Question shapes — but only with a verb-like word that suggests code work
+    "how does",
+    "how do ",
+    "how is ",
+    "how are ",
+    "what does",
+    "what do ",
+    "what is the",
+    "where does",
+    "where do ",
+    "where is the",
+    "why does",
+    "why do ",
+    "why is",
+    "when does",
+    "when do ",
+    # Verification verbs
+    "verify",
+    "validate",
+    "ensure",
+    "guarantee",
+    "confirm",
+    # Tooling / workflow nouns
+    "hook",
+    "facade",
+    "kernel",
+    "pipeline",
+    "workflow",
+    "module",
+    "function",
+    "class",
+    "method",
+    "symbol",
+    "test case",
+    "tests",
 )
 
 _OPERATIONAL_BOOSTS = (
@@ -192,12 +274,35 @@ def _is_explicit_repo_routing(prompt: str) -> bool:
     return any(needle in lower for needle in routing)
 
 
+_PATH_EXT_RE = re.compile(
+    r"\.(?:py|cpp|cc|cxx|c|h|hpp|hxx|hh|rs|ts|tsx|js|jsx|go|java|"
+    r"kt|swift|rb|php|cs|fs|ml|mli|ex|exs|md|toml|yaml|yml|json|xml|"
+    r"sh|bat|cmd|ps1|psm1|psd1|sql)\b"
+)
+_PATH_SEP_RE = re.compile(r"[\\/][A-Za-z0-9_.\-]+[\\/][A-Za-z0-9_.\-]+")
+
+
+def _has_path_extension(prompt: str) -> bool:
+    return bool(_PATH_EXT_RE.search(prompt))
+
+
+def _has_directory_path(prompt: str) -> bool:
+    return bool(_PATH_SEP_RE.search(prompt))
+
+
 def _should_render(prompt: str) -> bool:
     if not prompt or not prompt.strip():
         return False
     if len(_prompt_terms(prompt)) < 2:
         return False
-    return _is_taskish(prompt) or _is_explicit_repo_routing(prompt)
+    if _is_taskish(prompt) or _is_explicit_repo_routing(prompt):
+        return True
+    # Conservative widening: only widen for prompts that explicitly name a
+    # file extension or a directory-style path. A bare snake_case/camelCase
+    # identifier is too narrow — the canary on Serial_to_Google_Doc_topdown
+    # showed it tripled tool_uses and +29% cost vs no hook because the
+    # 16-path list invited unnecessary reads for a one-symbol question.
+    return _has_path_extension(prompt) or _has_directory_path(prompt)
 
 
 def _has_existing_pack(prompt: str) -> bool:

@@ -1,0 +1,34 @@
+{
+  "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown",
+  "prompt": "How does the verify_mar08 parity gate verify the C++ pipeline output? Answer in two sentences.",
+  "without": {
+    "metrics": {
+      "rc": 0,
+      "wall_seconds": 76.74,
+      "input_tokens": 13,
+      "output_tokens": 1382,
+      "cache_read": 394529,
+      "cache_creation": 51381,
+      "cost_usd": 0.55301075,
+      "num_turns": 8,
+      "tool_uses": 7,
+      "result_chars": 481
+    },
+    "raw_first_500": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"b79890ac-0f08-4633-9334-ae3d682b3ead\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"eb05dc0d-9940-4397-b012-7b77240c1af0\",\"session_id\":\"70691e9e-f88e-4273-a231-fdccf8b762d5\"}\n{\"type\":\"system\",\"subtype\":\"hook_progress\",\"hook_id\":\"b79890ac-0f08-4633-9334-ae3d682b3ead\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"stdout\":\"{\\\"hookSpecificOutput\\\": {\\\"hookEventName\\\": \\\"SessionStart\\\", \\\"additionalContext"
+  },
+  "with": {
+    "metrics": {
+      "rc": 0,
+      "wall_seconds": 68.52,
+      "input_tokens": 10,
+      "output_tokens": 1413,
+      "cache_read": 208262,
+      "cache_creation": 38179,
+      "cost_usd": 0.37812474999999995,
+      "num_turns": 5,
+      "tool_uses": 4,
+      "result_chars": 749
+    },
+    "raw_first_500": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"62ae6b7b-55ca-4322-89a5-d87d518d93f5\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"47dbcff6-33e3-49a8-a901-433e2ba44fac\",\"session_id\":\"8dd3925d-88cd-4ce8-aa03-fcf556201732\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"62ae6b7b-55ca-4322-89a5-d87d518d93f5\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{\\\"hookSpecificOutput\\\": {\\\"hookEventName\\\": \\\"SessionStart\\\", \\\"additionalContext"
+  }
+}
