@@ -423,6 +423,48 @@ def test_pack_uses_advisory_framing(tmp_path: Path) -> None:
     assert "FIRST_READS" not in out
 
 
+def test_inventory_cache_persists_across_runs(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/auth/login.py": "login flow",
+            "src/billing/charges.py": "charges",
+        },
+    )
+    # First run: writes cache.
+    out1, rc1 = _run({"prompt": "find the login flow", "cwd": str(repo)})
+    assert rc1 == 0 and "src/auth/login.py" in out1
+    # Cache file should exist under ~/.claude/cache/graphify_scout/
+    cache_dir = Path.home() / ".claude" / "cache" / "graphify_scout"
+    assert cache_dir.is_dir(), cache_dir
+    # The cached file is keyed on root path hash; presence is enough.
+    cached_files = list(cache_dir.glob("*.json"))
+    assert any(
+        json.loads(p.read_text(encoding="utf-8")).get("root") == str(repo.resolve())
+        for p in cached_files
+    ), cached_files
+
+    # Second run with cache disabled produces same result.
+    out2, rc2 = _run(
+        {"prompt": "find the login flow", "cwd": str(repo)},
+        env_extra={"WIZARD_GRAPHIFY_SCOUT_DISABLE_CACHE": "1"},
+    )
+    assert rc2 == 0 and "src/auth/login.py" in out2
+
+
+def test_inventory_cache_invalidates_on_top_level_change(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, {"src/login.py": "login flow"})
+    out1, _ = _run({"prompt": "find the login flow", "cwd": str(repo)})
+    assert "src/login.py" in out1
+    # Add a new top-level dir with a matching file. The cache signature
+    # includes top-level dir mtimes / sizes, so it should rebuild and
+    # surface the new file too.
+    (repo / "extra").mkdir(parents=True, exist_ok=True)
+    (repo / "extra" / "more_login.py").write_text("more login flow", encoding="utf-8")
+    out2, _ = _run({"prompt": "find the login flow", "cwd": str(repo)})
+    assert "extra/more_login.py" in out2 or "extra\\more_login.py" in out2
+
+
 def test_explicit_repo_routing_prompt(tmp_path: Path) -> None:
     repo = _make_repo(
         tmp_path,

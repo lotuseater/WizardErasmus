@@ -32,6 +32,7 @@ Configuration (all optional):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -47,6 +48,7 @@ MAX_CONTENT_SCORE_FILES = 256
 MAX_READ_BYTES = 32_000
 MAX_FILES_WALKED = 12_000
 MAX_TOTAL_RUNTIME_SECONDS = 1.5
+INVENTORY_CACHE_TTL_SECONDS = 300  # 5 minutes
 
 _GENERATED_DIR_NAMES = frozenset(
     {
@@ -370,24 +372,32 @@ def _has_existing_pack(prompt: str) -> bool:
     return "<context_pack" in lower or "scout_evidence:" in lower
 
 
-def _is_low_value_path(rel: str, prompt_lower: str) -> bool:
+def _is_low_value_path_static(rel: str) -> bool:
+    """Prompt-independent low-value filters. Runs at walk time so the
+    cached inventory stays prompt-agnostic and reusable across turns."""
     lower = rel.lower()
     if lower.startswith("docs/_generated") or "/_generated_" in lower:
         return True
     if "/pytest-tempfiles/" in lower or "/.codex-test-temp/" in lower:
         return True
-    if lower.startswith("reports/") or lower == "reports":
-        # Codex parity: keep if the user explicitly named the path.
-        return rel.lower() not in prompt_lower
     if "/current_scout_cache/" in lower or "/op-compare-" in lower:
         return True
     return False
 
 
-def _walk_project(root: Path, prompt_lower: str, deadline: float) -> Iterable[str]:
+def _is_low_value_path_for_prompt(rel: str, prompt_lower: str) -> bool:
+    """Prompt-dependent filter — only the `reports/` rule. Applied at
+    use-time so the cached inventory does not need re-keying per prompt."""
+    lower = rel.lower()
+    if lower.startswith("reports/") or lower == "reports":
+        return rel.lower() not in prompt_lower
+    return False
+
+
+def _walk_inventory_uncached(root: Path, deadline: float) -> list[str]:
     walked = 0
-    root_str = str(root)
-    root_len = len(root_str)
+    root_len = len(str(root))
+    out: list[str] = []
     for current_root, dirs, files in os.walk(root, followlinks=False):
         if time.monotonic() > deadline:
             break
@@ -401,9 +411,8 @@ def _walk_project(root: Path, prompt_lower: str, deadline: float) -> Iterable[st
         rel_root = current_root[root_len:].lstrip(os.sep).replace(os.sep, "/")
         for name in files:
             if walked >= MAX_FILES_WALKED:
-                return
+                return out
             walked += 1
-            # Guard against names without an extension before lower().
             dot = name.rfind(".")
             if dot < 0:
                 continue
@@ -411,9 +420,99 @@ def _walk_project(root: Path, prompt_lower: str, deadline: float) -> Iterable[st
             if suffix not in _CANDIDATE_SUFFIXES:
                 continue
             rel = f"{rel_root}/{name}" if rel_root else name
-            if _is_low_value_path(rel, prompt_lower):
+            if _is_low_value_path_static(rel):
                 continue
-            yield rel
+            out.append(rel)
+    return out
+
+
+def _inventory_cache_path(root: Path) -> Path:
+    digest = hashlib.sha1(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path.home() / ".claude" / "cache" / "graphify_scout" / f"{digest}.json"
+
+
+def _inventory_signature(root: Path) -> str:
+    """Cheap fingerprint for invalidation — top-level dir mtimes plus a
+    handful of canonical project-root files. If a new top-level dir
+    appears or a key file is touched, the cache is rejected; the TTL
+    covers deeper edits."""
+    parts: list[str] = []
+    try:
+        for entry in sorted(root.iterdir()):
+            if entry.name in _GENERATED_DIR_NAMES:
+                continue
+            if entry.name.startswith("cmake-build"):
+                continue
+            try:
+                stat = entry.stat()
+            except OSError:
+                continue
+            parts.append(f"{entry.name}:{int(stat.st_mtime)}:{int(stat.st_size)}")
+    except OSError:
+        return ""
+    return "|".join(parts)
+
+
+def _inventory_cache_load(root: Path, signature: str) -> list[str] | None:
+    if os.environ.get("WIZARD_GRAPHIFY_SCOUT_DISABLE_CACHE") == "1":
+        return None
+    path = _inventory_cache_path(root)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("root") != str(root.resolve()):
+        return None
+    if payload.get("signature") != signature:
+        return None
+    written = payload.get("written_at")
+    if not isinstance(written, (int, float)):
+        return None
+    if time.time() - written > INVENTORY_CACHE_TTL_SECONDS:
+        return None
+    inv = payload.get("inventory")
+    if not isinstance(inv, list):
+        return None
+    return [p for p in inv if isinstance(p, str)]
+
+
+def _inventory_cache_store(root: Path, signature: str, inventory: list[str]) -> None:
+    if os.environ.get("WIZARD_GRAPHIFY_SCOUT_DISABLE_CACHE") == "1":
+        return
+    path = _inventory_cache_path(root)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    payload = {
+        "root": str(root.resolve()),
+        "signature": signature,
+        "written_at": time.time(),
+        "inventory": inventory,
+    }
+    try:
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _project_inventory(root: Path, deadline: float) -> list[str]:
+    """Return the prompt-agnostic candidate-file inventory, using the
+    on-disk cache when available."""
+    signature = _inventory_signature(root)
+    cached = _inventory_cache_load(root, signature)
+    if cached is not None:
+        return cached
+    inventory = _walk_inventory_uncached(root, deadline)
+    if inventory:
+        _inventory_cache_store(root, signature, inventory)
+    return inventory
 
 
 def _path_prompt_score(path: str, terms: set[str]) -> int:
@@ -463,9 +562,15 @@ def _select_paths(
     if not terms:
         return []
     prompt_lower = prompt.lower()
-    # Collect every candidate at path-only score (matches codex repo_inventory).
+    # Cached, prompt-agnostic inventory. Apply prompt-dependent filter (the
+    # `reports/` rule) at use time so the cache is reusable across turns.
+    inventory = _project_inventory(root, deadline)
+    if not inventory:
+        return []
     scored: list[tuple[int, str]] = []
-    for rel in _walk_project(root, prompt_lower, deadline):
+    for rel in inventory:
+        if _is_low_value_path_for_prompt(rel, prompt_lower):
+            continue
         score = _path_prompt_score(rel, terms) + _operational_boost(
             prompt_lower, rel, boosts
         )

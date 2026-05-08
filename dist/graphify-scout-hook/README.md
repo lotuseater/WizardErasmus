@@ -93,7 +93,7 @@ The single biggest improvement you can make on a per-prompt basis is to **name t
 | file | role |
 |---|---|
 | `graphify_scout_hook.py` | the hook itself; runs on `UserPromptSubmit` |
-| `test_graphify_scout_hook.py` | 23 pytest cases (chitchat skip, generated-dir pruning, content scoring, word-boundary verbs, env-var path budget, JSON-config boosts, exact-path short-circuit, advisory framing, etc.) |
+| `test_graphify_scout_hook.py` | 25 pytest cases (chitchat skip, generated-dir pruning, content scoring, word-boundary verbs, env-var path budget, JSON-config boosts, exact-path short-circuit, advisory framing, inventory cache persistence + invalidation, etc.) |
 | `graphify_scout_compare.py` | A/B harness — runs `claude -p` twice (with/without the hook) and prints token & cost deltas |
 | `README.md` | this file |
 
@@ -163,7 +163,7 @@ pip install pytest
 pytest test_graphify_scout_hook.py -v
 ```
 
-Expected: 23 passed.
+Expected: 25 passed.
 
 ### 6. (Optional) Run the A/B comparison harness
 
@@ -184,6 +184,7 @@ All configuration is optional and uses environment variables or a JSON file in t
 |---|---|---|
 | **Disable** | `WIZARD_GRAPHIFY_SCOUT=0` | Hook exits silently for the whole session. |
 | **Path budget** | `WIZARD_GRAPHIFY_SCOUT_BUDGET=24` | How many paths to surface (default 16, clamped to `[4, 64]`). |
+| **Disable inventory cache** | `WIZARD_GRAPHIFY_SCOUT_DISABLE_CACHE=1` | Forces a fresh repo walk on every prompt instead of reading the on-disk cache (see below). |
 | **Repo-local boosts** | `<repo>/.graphify-scout.json` | Bias the ranking toward repo-specific terms (see below). |
 | **User-level boosts** | `~/.claude/graphify_scout_boosts.json` | Same shape; used as fallback if no repo-local file. |
 | **Explicit boosts file** | `WIZARD_GRAPHIFY_SCOUT_BOOSTS=/abs/path.json` | Wins over the two above. |
@@ -240,9 +241,8 @@ The most popular tool in this space is the [`safishamsi/graphify`](https://githu
 
 **Cons**
 - **No structural understanding.** Just term overlap — does not know that `auth.py` imports `users.py`. A real knowledge graph (like `safishamsi/graphify`) does.
-- **Walks the repo on every prompt.** Capped at 12 000 files and 1.5 s, but a 500 KLOC monorepo is still going to feel it. Above that scale, an offline-indexed graph is the right answer.
-- **High variance.** As the table above shows, the same prompt can win 42 % or lose 33 % depending on whether the model decides to use the path list. Statistical wins emerge over many sessions, not on every prompt.
-- **No memoization between turns.** Each prompt re-walks. A future improvement could cache the inventory across a session.
+- **Walks the repo on first prompt of a session.** Capped at 12 000 files and 1.5 s. The walk result is cached on disk under `~/.claude/cache/graphify_scout/<repo-hash>.json` with a 5-minute TTL, so subsequent prompts in the same session skip the walk. A 500 KLOC monorepo is still slow on the very first turn — above that scale, an offline-indexed graph is the right answer.
+- **High variance per prompt.** The same prompt can win or be neutral depending on whether the model decides to use the path list (e.g. it may ignore the list when it can already answer from `CLAUDE.md`). Statistical wins emerge over a session, not on every single prompt.
 - **Not multi-modal.** Code files only — does not index SQL schemas, Jupyter notebooks, papers, or images the way `safishamsi/graphify` does.
 
 If you have a 500+ file repo and want the structural-understanding benefits, install [`safishamsi/graphify`](https://github.com/safishamsi/graphify) — that is the right tool. This hook is the right tool when you want a tiny, no-setup nudge that sharpens the model's first reads on routine prompts and small/medium repos.
