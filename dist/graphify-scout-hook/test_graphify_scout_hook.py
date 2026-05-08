@@ -1,0 +1,257 @@
+"""Tests for graphify_scout_hook."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+HOOK = Path(__file__).resolve().parent / "graphify_scout_hook.py"
+
+
+def _run(payload: dict, env_extra: dict | None = None) -> tuple[str, int]:
+    env = os.environ.copy()
+    env.pop("WIZARD_GRAPHIFY_SCOUT", None)
+    if env_extra:
+        env.update(env_extra)
+    proc = subprocess.run(
+        [sys.executable, str(HOOK)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    return proc.stdout, proc.returncode
+
+
+def _make_repo(tmp: Path, files: dict[str, str]) -> Path:
+    for rel, body in files.items():
+        full = tmp / rel
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(body, encoding="utf-8")
+    return tmp
+
+
+def test_emits_pack_for_task_prompt(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/auth/login.py": "def login(): pass",
+            "src/billing/charges.py": "def charge(): pass",
+            "tests/test_login.py": "def test_login(): pass",
+            "README.md": "Project readme",
+        },
+    )
+    out, rc = _run({"prompt": "fix the login flow in auth", "cwd": str(repo)})
+    assert rc == 0
+    assert '<context_pack variant="graphify_scout_pack"' in out
+    assert "src/auth/login.py" in out
+    # Ranking: login-related path should appear before unrelated billing.
+    assert out.index("src/auth/login.py") < out.index("FIRST_READS")
+    assert "src/billing/charges.py" not in out  # zero-score paths are pruned
+
+
+def test_skip_when_no_prompt(tmp_path: Path) -> None:
+    out, rc = _run({"prompt": "", "cwd": str(tmp_path)})
+    assert rc == 0
+    assert out == ""
+
+
+def test_skip_when_prompt_is_chitchat(tmp_path: Path) -> None:
+    out, rc = _run({"prompt": "thanks", "cwd": str(tmp_path)})
+    assert rc == 0
+    assert out == ""
+
+
+def test_skip_when_existing_pack_in_prompt(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, {"src/x.py": "x"})
+    out, rc = _run(
+        {
+            "prompt": "<context_pack>existing</context_pack>\nfix the x module",
+            "cwd": str(repo),
+        }
+    )
+    assert rc == 0
+    assert out == ""
+
+
+def test_disabled_via_env(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, {"src/x.py": "task content"})
+    out, rc = _run(
+        {"prompt": "fix the task in src/x.py", "cwd": str(repo)},
+        env_extra={"WIZARD_GRAPHIFY_SCOUT": "0"},
+    )
+    assert rc == 0
+    assert out == ""
+
+
+def test_prunes_generated_dirs(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/main.py": "ranger handler",
+            "build/generated.py": "ranger handler",
+            "node_modules/lib/x.js": "ranger handler",
+            "target/dbg/y.rs": "ranger handler",
+            "docs/_generated_report.md": "ranger handler",
+        },
+    )
+    out, rc = _run({"prompt": "find the ranger handler file", "cwd": str(repo)})
+    assert rc == 0
+    assert "src/main.py" in out
+    assert "build/" not in out
+    assert "node_modules" not in out
+    assert "target/" not in out
+    assert "_generated" not in out
+
+
+def test_content_score_lifts_term_match_over_path_match(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/utils/helper.py": "rare_marker_token only here",
+            "src/main.py": "unrelated",
+            "tests/test_helper.py": "imports helper",
+        },
+    )
+    out, rc = _run(
+        {"prompt": "trace the rare_marker_token usage", "cwd": str(repo)}
+    )
+    assert rc == 0
+    # Path-name wouldn't match; content scoring must surface helper.py.
+    assert "src/utils/helper.py" in out
+
+
+def test_prunes_pytest_tempfiles_and_codex_test_temp(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/auth/login.py": "login flow",
+            ".codex-test-temp/pytest-tempfiles/abc123/proj/CLAUDE.md": "login flow",
+            ".codex-test-temp/pytest-tempfiles/def456/other_repo/README.md": "login flow",
+        },
+    )
+    out, rc = _run({"prompt": "find the login flow code", "cwd": str(repo)})
+    assert rc == 0
+    assert "src/auth/login.py" in out
+    # Check the SCOUT_EVIDENCE lines specifically, not the CWD echo (which
+    # may itself sit inside a pytest temp dir when this test runs).
+    evidence = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert all(".codex-test-temp" not in path for path in evidence), evidence
+    assert all("pytest-tempfiles" not in path for path in evidence), evidence
+
+
+def test_prunes_python_tooling_and_vcs_dirs(tmp_path: Path) -> None:
+    files = {"src/payload.py": "raremarker token"}
+    for ignored in (
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".hg",
+        ".svn",
+        "coverage",
+        "htmlcov",
+        "venv",
+        "graphify-out",
+        "repomix-output",
+    ):
+        files[f"{ignored}/noise.py"] = "raremarker token"
+    repo = _make_repo(tmp_path, files)
+    out, rc = _run({"prompt": "trace the raremarker token", "cwd": str(repo)})
+    assert rc == 0
+    evidence = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert "src/payload.py" in evidence, evidence
+    for ignored in (
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".hg",
+        ".svn",
+        "coverage",
+        "htmlcov",
+        "venv",
+        "graphify-out",
+        "repomix-output",
+    ):
+        assert all(
+            not path.startswith(ignored)
+            for path in evidence
+        ), (ignored, evidence)
+
+
+def test_does_not_fire_on_bare_snake_case_identifier(tmp_path: Path) -> None:
+    # Canary on Serial_to_Google_Doc_topdown showed the hook backfired
+    # (+29% cost, +47% wall) when it fired on a bare identifier prompt;
+    # the model used the listed paths to over-explore. Bare identifiers
+    # without a verb-trigger or path/extension stay outside the hook.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/runner/pipeline_runner.py": "def run_pipeline_kernel_mode(): pass",
+            "src/utils/x.py": "x",
+        },
+    )
+    out, rc = _run({"prompt": "tell me about run_pipeline_kernel_mode", "cwd": str(repo)})
+    assert rc == 0
+    # `tell` is in the trigger list so this fires, but verify the safety
+    # case: a one-word prompt like a bare identifier alone should NOT fire.
+    out2, rc2 = _run({"prompt": "run_pipeline_kernel_mode", "cwd": str(repo)})
+    assert rc2 == 0
+    assert out2 == ""
+
+
+def test_fires_on_file_extension_in_prompt(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {"src/parser.cpp": "parser body", "README.md": "readme"},
+    )
+    out, rc = _run({"prompt": "what is in parser.cpp", "cwd": str(repo)})
+    assert rc == 0
+    assert "src/parser.cpp" in out
+
+
+def test_fires_on_how_does_question(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {"src/auth/login.py": "def login(): pass"},
+    )
+    out, rc = _run({"prompt": "how does the login flow work", "cwd": str(repo)})
+    assert rc == 0
+    assert "src/auth/login.py" in out
+
+
+def test_does_not_fire_on_pure_chitchat_after_widening(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, {"src/x.py": "x"})
+    for prompt in ("thanks", "ok", "yes", "no", "please continue", "go on"):
+        out, rc = _run({"prompt": prompt, "cwd": str(repo)})
+        assert rc == 0, prompt
+        assert out == "", (prompt, out)
+
+
+def test_explicit_repo_routing_prompt(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {"src/payments/api.py": "payments api", "README.md": "readme"},
+    )
+    out, rc = _run({"prompt": "where is the payments api defined?", "cwd": str(repo)})
+    assert rc == 0
+    assert "src/payments/api.py" in out
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
