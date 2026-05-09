@@ -205,22 +205,33 @@ def _try_control_pipe(text: str) -> bool:
         return False
 
 
-def _write_marker_file(reason: str, current_turn: int, now: float) -> None:
+def _write_marker_file(reason: str, current_turn: int, now: float,
+                       channel: str | None = None,
+                       channel_attempts: dict[str, bool] | None = None) -> None:
     """Channel 3: write a marker file for offline poller / telemetry.
 
     Always best-effort. Doesn't block, doesn't raise. Useful even when
     direct delivery succeeds — provides an audit trail.
+
+    ``channel`` is the channel that delivered (None = nothing reached).
+    ``channel_attempts`` is a per-channel success map for diagnostics —
+    e.g. ``{"pwsh": False, "pipe": True}`` lets you see which channel
+    was tried and how it fared.
     """
     try:
         cache_dir = Path.home() / ".claude" / "cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         path = cache_dir / "auto_compact_pending.json"
-        payload = {
+        payload: dict[str, Any] = {
             "reason": reason,
             "turn": int(current_turn),
             "ts": float(now),
             "iso": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)),
+            "channel": channel,
+            "delivered": channel is not None,
         }
+        if channel_attempts is not None:
+            payload["channel_attempts"] = channel_attempts
         path.write_text(json.dumps(payload, ensure_ascii=False),
                         encoding="utf-8")
     except Exception:
@@ -279,14 +290,22 @@ def maybe_dispatch_compact(
                 "reason": "cooldown", "turn": turn_val,
                 "count": int(state.get("auto_compact_count") or 0)}
 
-    # Try delivery channels in priority order.
+    # Try delivery channels in priority order. Track per-channel result
+    # so the marker file records what was attempted vs what succeeded.
     channel: str | None = None
-    if _try_pwsh_injector(COMPACT_TEXT):
+    attempts: dict[str, bool] = {}
+    pwsh_ok = _try_pwsh_injector(COMPACT_TEXT)
+    attempts["pwsh"] = pwsh_ok
+    if pwsh_ok:
         channel = "pwsh"
-    elif _try_control_pipe(COMPACT_TEXT):
-        channel = "pipe"
+    else:
+        pipe_ok = _try_control_pipe(COMPACT_TEXT)
+        attempts["pipe"] = pipe_ok
+        if pipe_ok:
+            channel = "pipe"
 
-    _write_marker_file(reason, turn_val, now_val)
+    _write_marker_file(reason, turn_val, now_val,
+                       channel=channel, channel_attempts=attempts)
 
     if channel is None:
         # No managed terminal reachable. Don't update cooldown — let the

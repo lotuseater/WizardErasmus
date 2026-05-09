@@ -266,6 +266,35 @@ class DispatchEntryPointTests(unittest.TestCase):
         self.assertEqual(r2["status"], "ok")
         self.assertEqual(r2["count"], 2)
 
+    def test_marker_records_channel_attempts(self) -> None:
+        """The enhanced marker file should include per-channel attempt info."""
+        # Pwsh fails, pipe succeeds → marker should record both.
+        self._pwsh_mock.return_value = False
+        self._pipe_mock.return_value = True
+        dispatcher.maybe_dispatch_compact(
+            "test_pass", current_turn=15, now=2000.0,
+        )
+        self._marker_mock.assert_called_once()
+        # Inspect the kwargs passed to _write_marker_file.
+        _args, kwargs = self._marker_mock.call_args
+        self.assertEqual(kwargs.get("channel"), "pipe")
+        attempts = kwargs.get("channel_attempts") or {}
+        self.assertEqual(attempts.get("pwsh"), False)
+        self.assertEqual(attempts.get("pipe"), True)
+
+    def test_marker_records_no_channel_when_both_fail(self) -> None:
+        # Both channels return False → channel_attempts has both attempted.
+        self._pwsh_mock.return_value = False
+        self._pipe_mock.return_value = False
+        dispatcher.maybe_dispatch_compact(
+            "test_pass", current_turn=15, now=2000.0,
+        )
+        _args, kwargs = self._marker_mock.call_args
+        self.assertIsNone(kwargs.get("channel"))
+        attempts = kwargs.get("channel_attempts") or {}
+        self.assertEqual(attempts.get("pwsh"), False)
+        self.assertEqual(attempts.get("pipe"), False)
+
 
 if __name__ == "__main__":
     unittest.main()
