@@ -31,7 +31,15 @@ import os
 import sys
 from pathlib import Path
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+_HOOKS_DIR = os.path.join(_HERE, "hooks")
+if _HOOKS_DIR not in sys.path:
+    sys.path.insert(0, _HOOKS_DIR)
+
 LARGE_READ_LINE_THRESHOLD = 400
+LARGE_READ_LINE_THRESHOLD_LOOP = 200
 ALLOWED_CONFIG_LINE_CEILING = 5000
 
 ALLOW_PATH_PREFIXES = [
@@ -44,11 +52,22 @@ ALLOW_PATH_PREFIXES = [
 CONFIG_SUFFIXES = {".json", ".yaml", ".yml", ".toml"}
 
 
-def _mode() -> str:
-    val = (os.environ.get("WIZARD_BEN_LARGE_READ_MODE") or "hint").strip().lower()
-    if val in ("off", "0", "false", "no", "disabled"):
+def _mode(loop_mode_active: bool = False) -> str:
+    """Mode resolution order:
+      1. ``WIZARD_BEN_LARGE_READ_MODE`` env if set explicitly (off/deny/hint).
+      2. If unset and ``loop_mode_active`` → ``deny`` (loop sessions burn
+         cache fast; force orchestrator to delegate to Ben).
+      3. Otherwise ``hint``.
+    """
+    raw = (os.environ.get("WIZARD_BEN_LARGE_READ_MODE") or "").strip().lower()
+    if raw in ("off", "0", "false", "no", "disabled"):
         return "off"
-    if val in ("deny", "force", "block"):
+    if raw in ("deny", "force", "block"):
+        return "deny"
+    if raw in ("hint", "warn", "warning"):
+        return "hint"
+    # Env unset / unknown: loop-aware default.
+    if loop_mode_active:
         return "deny"
     return "hint"
 
@@ -105,10 +124,6 @@ def _persisted_model() -> str:
 
 
 def main() -> int:
-    mode = _mode()
-    if mode == "off":
-        return 0
-
     try:
         event = json.load(sys.stdin)
     except Exception:
@@ -121,6 +136,32 @@ def main() -> int:
 
     tool_input = event.get("tool_input") or {}
     if not isinstance(tool_input, dict):
+        return 0
+
+    # Detect loop mode early — controls both threshold (400→200) and
+    # the default mode (hint→deny when env is unset).
+    loop_active = False
+    cwd = (
+        event.get("cwd")
+        or os.environ.get("CLAUDE_PROJECT_DIR")
+        or os.getcwd()
+    )
+    try:
+        from hook_utils import (  # type: ignore
+            load_session_state, get_event_session_id,
+        )
+        session_id = get_event_session_id(event)
+        state = load_session_state(cwd, session_id) or {}
+    except Exception:
+        state = {}
+    try:
+        from loop_mode import is_loop_mode  # type: ignore
+        loop_active = bool(is_loop_mode(state))
+    except Exception:
+        loop_active = False
+
+    mode = _mode(loop_active)
+    if mode == "off":
         return 0
 
     file_path = tool_input.get("file_path") or tool_input.get("path") or ""
@@ -151,7 +192,11 @@ def main() -> int:
     if suffix in CONFIG_SUFFIXES and line_count <= ALLOWED_CONFIG_LINE_CEILING:
         return 0
 
-    if line_count < LARGE_READ_LINE_THRESHOLD:
+    threshold = (
+        LARGE_READ_LINE_THRESHOLD_LOOP if loop_active
+        else LARGE_READ_LINE_THRESHOLD
+    )
+    if line_count < threshold:
         return 0
 
     persisted = _persisted_model()

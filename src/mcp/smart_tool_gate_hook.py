@@ -40,6 +40,9 @@ from pathlib import Path
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+_HOOKS_DIR = os.path.join(_HERE, "hooks")
+if _HOOKS_DIR not in sys.path:
+    sys.path.insert(0, _HOOKS_DIR)
 
 # Discovery tools whose presence in session_state satisfies the gate.
 # Keys are the form session_tracker_hook stores them under (short name
@@ -292,26 +295,78 @@ def _build_read_gate_block(file_path: str, predicted_paths: list[str]) -> str:
     )
 
 
-def _build_block_text(tool_name: str, reason: str, predicted_paths: list[str], project_dir: str) -> str:
+_BEN_REDIRECT = (
+    "delegate to Ben — Agent(subagent_type=\"ben\", model=\"haiku\",\n"
+    "       description=\"<3-5 words>\", prompt=\"<self-contained brief>\").\n"
+    "       If a Ben thread is already warm in this session\n"
+    "       (session_state.ben_agent_id), reuse it via SendMessage(to=<id>,\n"
+    "       prompt=...) — saves the ~12K-token cold-start cost."
+)
+
+_PREDICT_REDIRECT = (
+    "mcp__wizard__first_moves_predict(project_root=\"{project_dir}\","
+    " prompt=<your goal>) —\n"
+    "       returns ranked-by-relevance Reads from per-repo session history."
+)
+_RECALL_REDIRECT = (
+    "mcp__wizard__recall_memories(query=<your goal>) — searches the wizard\n"
+    "       memory store for prior facts."
+)
+_PREPARE_REDIRECT = (
+    "mcp__wizard__prepare_context(task=<goal>, domain=<domain>) — surfaces\n"
+    "       compiled procedures and past impasses for this task class."
+)
+_REPOMIX_REDIRECT = (
+    "For genuinely broad open-ended exploration:\n"
+    "       mcp__repomix__pack_codebase once + mcp__repomix__grep_repomix_output\n"
+    "       as many times as you want."
+)
+
+
+def _build_block_text(tool_name: str, reason: str, predicted_paths: list[str],
+                      project_dir: str, loop_mode_active: bool = False) -> str:
+    """Build the deny/hint redirect message.
+
+    In **loop mode**, Ben is alternative #1 — loop sessions accumulate
+    ``cache_read`` fast and Ben's warm-thread reuse is the biggest lever.
+    Outside loop mode, the discovery tools (first_moves, recall, prepare)
+    come first because they're often the right answer for non-survey tasks.
+    """
+    if loop_mode_active:
+        alts = [
+            ("Ben (loop-mode default)", _BEN_REDIRECT),
+            ("first_moves_predict", _PREDICT_REDIRECT.format(project_dir=project_dir)),
+            ("recall_memories", _RECALL_REDIRECT),
+            ("prepare_context", _PREPARE_REDIRECT),
+            ("repomix", _REPOMIX_REDIRECT),
+        ]
+        loop_note = (
+            f"  ** LOOP MODE DETECTED: Ben should usually be your first move\n"
+            f"     because warm-thread reuse keeps per-iteration cache_read flat.\n"
+        )
+    else:
+        alts = [
+            ("first_moves_predict", _PREDICT_REDIRECT.format(project_dir=project_dir)),
+            ("recall_memories", _RECALL_REDIRECT),
+            ("prepare_context", _PREPARE_REDIRECT),
+            ("repomix", _REPOMIX_REDIRECT),
+            ("Ben for read-heavy survey / triage / inventory", _BEN_REDIRECT),
+        ]
+        loop_note = ""
+
+    body_lines = []
+    for i, (label, body) in enumerate(alts, start=1):
+        body_lines.append(f"  {i}. {label}: {body}")
+
     head = (
         f"<smart-tool-gate>\n"
         f"This {tool_name} call looks broad ({reason}) and no discovery tool has\n"
         f"been called in the last {PREREQUISITE_WINDOW_SECONDS // 60} minutes.\n"
         f"\n"
+        f"{loop_note}"
         f"Cheaper first moves on this PC's repos:\n"
-        f"  1. mcp__wizard__first_moves_predict(project_root=\"{project_dir}\", prompt=<your goal>)\n"
-        f"     — returns ranked-by-relevance Reads from per-repo session history.\n"
-        f"  2. mcp__wizard__recall_memories(query=<your goal>) — searches the\n"
-        f"     wizard memory store for prior facts.\n"
-        f"  3. mcp__wizard__prepare_context(task=<goal>, domain=<domain>) — surfaces\n"
-        f"     compiled procedures and past impasses for this task class.\n"
-        f"  4. For genuinely broad open-ended exploration: mcp__repomix__pack_codebase\n"
-        f"     once + mcp__repomix__grep_repomix_output as many times as you want.\n"
-        f"  5. For read-heavy survey / triage / inventory: delegate to Ben —\n"
-        f"     Agent(subagent_type=\"ben\", model=\"haiku\", description=\"<3-5 words>\",\n"
-        f"           prompt=\"<self-contained brief>\"). If a Ben thread is already\n"
-        f"     warm in this session (session_state.ben_agent_id), reuse it via\n"
-        f"     SendMessage(to=<id>, prompt=...) — saves the ~12K-token cold-start cost.\n"
+        + "\n".join(body_lines)
+        + "\n"
     )
     if predicted_paths:
         body = "\n".join(f"    - {p}" for p in predicted_paths)
@@ -412,8 +467,16 @@ def main() -> int:
     if satisfied:
         return 0
 
+    # Loop-mode reorders the redirect so Ben comes first.
+    try:
+        from loop_mode import is_loop_mode  # type: ignore
+        loop_active = bool(is_loop_mode(state))
+    except Exception:
+        loop_active = False
+
     predicted_paths = _predicted_paths(state)
-    block = _build_block_text(tool_name, reason, predicted_paths, cwd)
+    block = _build_block_text(tool_name, reason, predicted_paths, cwd,
+                              loop_mode_active=loop_active)
 
     if mode == "deny":
         payload = {

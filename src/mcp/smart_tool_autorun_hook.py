@@ -144,9 +144,16 @@ def _format_memories(rows: list[dict]) -> list[str]:
     return out
 
 
-def _record_prerequisites(cwd: str, session_id: str) -> None:
+def _record_prerequisites(cwd: str, session_id: str,
+                          prompt: str = "") -> None:
     """Update session_state so smart_tool_gate_hook sees the prerequisites
-    we just ran, and so this autorun deduplicates on the next prompt."""
+    we just ran, and so this autorun deduplicates on the next prompt.
+
+    Also append the (truncated) ``prompt`` to ``state["recent_prompts"]``
+    so the loop-mode heuristic in ``hooks/loop_mode.py`` can detect
+    continuation patterns (``go on`` / ``continue`` / ``/loop``) — needed
+    because ``loop_mode`` ships without a marker file in fresh sessions.
+    """
     try:
         from hook_utils import (  # type: ignore
             load_session_state,
@@ -160,6 +167,12 @@ def _record_prerequisites(cwd: str, session_id: str) -> None:
         state["first_moves_predict"] = now
         state["recall_memories"] = now
         state["smart_tool_autorun_last"] = now
+        if prompt:
+            recent = state.get("recent_prompts") or []
+            if not isinstance(recent, list):
+                recent = []
+            recent.append(prompt[:120])
+            state["recent_prompts"] = recent[-5:]
         save_session_state(state, cwd, session_id)
     except Exception:
         pass
@@ -283,12 +296,12 @@ def main() -> int:
     if not predictions and not memories:
         # Nothing useful surfaced — still record dedup so we don't keep
         # paying the budget on every turn.
-        _record_prerequisites(cwd, session_id)
+        _record_prerequisites(cwd, session_id, prompt)
         _debug_log(f"silent (no signals) cwd={cwd} session={session_id[:8] if session_id else '?'}")
         return 0
 
     block = _build_block(predictions, memories, cwd, prompt)
-    _record_prerequisites(cwd, session_id)
+    _record_prerequisites(cwd, session_id, prompt)
     _debug_log(f"emit predictions={len(predictions)} memories={len(memories)} cwd={cwd}")
     # Persist the block to a shared file so subagents (Ben et al.) can pick
     # up the same preflight even though their UserPromptSubmit hook chain
