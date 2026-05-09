@@ -407,3 +407,99 @@ def test_v2_on_deep_still_wins_over_orchestration(monkeypatch):
     # orchestrator opening.
     prompt = "You are Wizard Erasmus. Please debug the scheduler race."
     assert wrapper.classify_route(prompt)["class"] == "deep"
+
+
+# ---------------------------------------------------------------------------
+# _maybe_inject_preflight — added 2026-05-09 with the structural smart-tool
+# campaign. Verifies that --print prompts get an <orchestrator-preflight>
+# block prepended, that the env kill-switches work, and that idempotency
+# (re-injection skip) holds.
+# ---------------------------------------------------------------------------
+
+
+def _patch_build_preflight(monkeypatch, return_value="<orchestrator-preflight>\nTEST BLOCK\n</orchestrator-preflight>"):
+    """Replace the lazy-imported build_preflight with a deterministic stub."""
+    import sys as _sys
+
+    class _Stub:
+        @staticmethod
+        def build_preflight(cwd, prompt, deadline):
+            return return_value
+
+    _sys.modules["claude_print_with_preflight"] = _Stub
+    monkeypatch.setattr(_sys, "modules", _sys.modules)
+
+
+def test_inject_preflight_prepends_block_for_print(monkeypatch):
+    _patch_build_preflight(monkeypatch)
+    args = ["--print", "Survey the team_app/ directory for cohesion clusters"]
+    out = wrapper._maybe_inject_preflight(args)
+    assert out[0] == "--print"
+    assert "<orchestrator-preflight>" in out[1]
+    assert "TEST BLOCK" in out[1]
+    assert "Survey the team_app" in out[1]
+
+
+def test_inject_preflight_disable_env(monkeypatch):
+    _patch_build_preflight(monkeypatch)
+    monkeypatch.setenv("WIZARD_PREFLIGHT_DISABLE", "1")
+    args = ["--print", "Survey the team_app/ directory for cohesion clusters"]
+    out = wrapper._maybe_inject_preflight(args)
+    assert out == args
+
+
+def test_inject_preflight_route_v2_off_kill_switch(monkeypatch):
+    _patch_build_preflight(monkeypatch)
+    monkeypatch.setenv("WIZARD_CLAUDE_ROUTE_V2", "0")
+    args = ["--print", "Survey the team_app/ directory for cohesion clusters"]
+    out = wrapper._maybe_inject_preflight(args)
+    assert out == args
+
+
+def test_inject_preflight_skips_when_no_print_flag(monkeypatch):
+    _patch_build_preflight(monkeypatch)
+    args = ["--continue", "Some interactive resume — no print here"]
+    out = wrapper._maybe_inject_preflight(args)
+    assert out == args
+
+
+def test_inject_preflight_skips_when_print_has_no_positional_prompt(monkeypatch):
+    _patch_build_preflight(monkeypatch)
+    args = ["--print", "--output-format", "stream-json"]
+    out = wrapper._maybe_inject_preflight(args)
+    assert out == args
+
+
+def test_inject_preflight_idempotent_when_block_already_present(monkeypatch):
+    _patch_build_preflight(monkeypatch, return_value="<orchestrator-preflight>\nFRESH\n</orchestrator-preflight>")
+    pre_existing = "<orchestrator-preflight>\nALREADY HERE\n</orchestrator-preflight>\nUser task"
+    args = ["--print", pre_existing]
+    out = wrapper._maybe_inject_preflight(args)
+    # The "ALREADY HERE" block must remain (no double-injection).
+    assert out == args
+    assert "ALREADY HERE" in out[1]
+    assert "FRESH" not in out[1]
+
+
+def test_inject_preflight_skips_when_prompt_starts_with_dash(monkeypatch):
+    _patch_build_preflight(monkeypatch)
+    # Looks like a flag positionally; treat as no-prompt.
+    args = ["--print", "-x"]
+    out = wrapper._maybe_inject_preflight(args)
+    assert out == args
+
+
+def test_inject_preflight_returns_unchanged_when_block_empty(monkeypatch):
+    _patch_build_preflight(monkeypatch, return_value="")  # build returns no block
+    args = ["--print", "Trivial prompt that the build helper opted out of"]
+    out = wrapper._maybe_inject_preflight(args)
+    assert out == args
+
+
+def test_inject_preflight_prefers_first_print_when_p_short_form(monkeypatch):
+    _patch_build_preflight(monkeypatch)
+    args = ["-p", "Short-form -p flag still gets preflight"]
+    out = wrapper._maybe_inject_preflight(args)
+    assert out[0] == "-p"
+    assert "TEST BLOCK" in out[1]
+    assert "Short-form -p flag still gets preflight" in out[1]
