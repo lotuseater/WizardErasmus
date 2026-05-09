@@ -55,9 +55,12 @@ try:
 except Exception:
     wizard_db = None  # type: ignore
 
-MAX_PREDICTIONS = 6
-MAX_MEMORIES = 4
-MAX_BLOCK_CHARS = 4_000
+MAX_PREDICTIONS = 4         # field test: orchestrator reads 1-2; tail is noise
+MAX_MEMORIES = 3            # similar: top match dominates utility
+MAX_BLOCK_CHARS = 3_000     # ~750 tokens budget for preflight block
+MIN_PROMPT_WORDS = 6        # skip preflight for trivial prompts ("what's the time")
+MEMORY_CONTENT_CHARS = 160  # was 220 — top match is what matters
+PROMPT_REPEAT_CACHE_SECONDS = 120  # reuse preflight if same prompt within window
 
 
 def _format_predictions(bundle) -> list[str]:
@@ -102,7 +105,10 @@ def _format_memories(rows: list[dict]) -> list[str]:
         title = row.get("title") or row.get("memory_type") or "(memory)"
         content = row.get("content") or ""
         title_short = title if len(title) <= 60 else title[:57] + "..."
-        body_short = content if len(content) <= 220 else content[:217] + "..."
+        if len(content) > MEMORY_CONTENT_CHARS:
+            body_short = content[: MEMORY_CONTENT_CHARS - 3] + "..."
+        else:
+            body_short = content
         body_short = body_short.replace("\r", " ").replace("\n", " ").strip()
         out.append(f"  - {title_short} — {body_short}")
     return out
@@ -140,10 +146,56 @@ def _build_preflight_block(predictions: list[str], memories: list[str],
     return out
 
 
+def _prompt_repeat_cache_path() -> Path:
+    return Path.home() / ".claude" / "cache" / "preflight_prompt_cache.json"
+
+
+def _load_prompt_cache() -> dict:
+    """Per-prompt-sha8 cache of recently built preflight blocks. Lets us
+    skip the predictor+recall round trip when the same prompt fires
+    twice in quick succession (e.g., a rerun after a tweak)."""
+    try:
+        return json.loads(_prompt_repeat_cache_path().read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_prompt_cache(cache: dict) -> None:
+    try:
+        path = _prompt_repeat_cache_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Cap cache to last 16 entries to bound disk usage.
+        if len(cache) > 16:
+            items = sorted(cache.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)[:16]
+            cache = dict(items)
+        path.write_text(json.dumps(cache), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def build_preflight(cwd: str, user_task: str, deadline: float) -> str:
     """Run move_predictor + wizard_db.recall_memories and return a
     ready-to-prepend preflight block. Best-effort; returns empty string
     if both signal sources fail."""
+    # Cheap exits: trivial prompts and short questions don't need preflight.
+    # The model can answer "what's the time" without discovery.
+    if len((user_task or "").split()) < MIN_PROMPT_WORDS:
+        return ""
+
+    # Per-prompt cache: same prompt within PROMPT_REPEAT_CACHE_SECONDS
+    # reuses the previously built block (no second predictor run).
+    prompt_sha = hashlib.sha1(user_task.encode("utf-8", "ignore")).hexdigest()[:16]
+    cache = _load_prompt_cache()
+    cached = cache.get(prompt_sha)
+    if cached and (time.time() - cached.get("ts", 0)) < PROMPT_REPEAT_CACHE_SECONDS:
+        block = cached.get("block", "")
+        if block:
+            try:
+                Path.home().joinpath(".claude", "cache", "preflight_latest.txt").write_text(block, encoding="utf-8")
+            except Exception:
+                pass
+            return block
+
     predictions: list[str] = []
     memories: list[str] = []
     if move_predictor is not None and time.monotonic() < deadline:
@@ -170,6 +222,8 @@ def build_preflight(cwd: str, user_task: str, deadline: float) -> str:
         (cache_dir / "preflight_latest.txt").write_text(block, encoding="utf-8")
     except Exception:
         pass
+    cache[prompt_sha] = {"ts": time.time(), "block": block}
+    _save_prompt_cache(cache)
     return block
 
 
