@@ -579,6 +579,60 @@ def _handle_diag(args: list[str]) -> int:
     raise SystemExit(f"unknown diagnostic topic: {topic}")
 
 
+def _maybe_inject_preflight(args: list[str]) -> list[str]:
+    """When the call uses --print/-p with a positional prompt, prepend an
+    ``<orchestrator-preflight>`` block so the model receives discovery
+    results (move_predictor + recall_memories) as part of the prompt
+    itself — not as an advisory hook output, which UserPromptSubmit hooks
+    can't supply in --print mode anyway. Idempotent: if the prompt
+    already contains a preflight block, returns args unchanged.
+
+    Bypass via env: WIZARD_PREFLIGHT_DISABLE=1 (or the existing
+    WIZARD_CLAUDE_ROUTE_V2=0 kill-switch — same uninstall-style flag)."""
+    if (os.environ.get("WIZARD_PREFLIGHT_DISABLE") or "").strip() in {"1", "true", "yes", "on"}:
+        return args
+    if (os.environ.get("WIZARD_CLAUDE_ROUTE_V2") or "").strip() == "0":
+        return args
+    if not args:
+        return args
+    # Find the --print/-p flag and the positional prompt that follows.
+    prompt_idx = -1
+    for i, arg in enumerate(args):
+        if arg in {"--print", "-p"}:
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                prompt_idx = i + 1
+                break
+    if prompt_idx < 0:
+        # No --print prompt detected — nothing to inject.
+        return args
+    prompt = args[prompt_idx]
+    if not prompt.strip() or "<orchestrator-preflight>" in prompt:
+        return args
+    try:
+        # Lazy-import the wrapper's discovery helper so this module stays
+        # cheap on every claude.cmd invocation.
+        sys.path.insert(0, str(_HERE.parent))
+        from claude_print_with_preflight import build_preflight  # type: ignore
+    except Exception:
+        return args
+    deadline = time.monotonic() + 2.0
+    cwd = os.getcwd()
+    try:
+        block = build_preflight(cwd, prompt, deadline)
+    except Exception:
+        block = ""
+    if not block:
+        return args
+    new_prompt = block + "\n\n" + prompt
+    new_args = list(args)
+    new_args[prompt_idx] = new_prompt
+    sys.stderr.write(
+        f"[claude_cli_wrapper] preflight injected: "
+        f"+{len(block)} chars (prompt now {len(new_prompt)} chars total)\n"
+    )
+    return new_args
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     loop_present, loop_args, child_args = split_loop_modifier_args(raw_args)
@@ -618,6 +672,7 @@ def main(argv: list[str] | None = None) -> int:
     real_exe = resolve_real_claude_executable()
     final_args, env_updates = apply_profile(profile, forwarded)
     final_args, routing_payload = apply_routing(final_args, active_profile=profile)
+    final_args = _maybe_inject_preflight(final_args)
     env = os.environ.copy()
     env.update(env_updates)
     if routing_payload is not None:
