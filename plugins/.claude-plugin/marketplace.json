@@ -1,0 +1,21 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "wizard-erasmus-local",
+  "description": "Local plugin marketplace for the Wizard Erasmus repo. Currently ships Ben — a persistent helper subagent.",
+  "owner": {
+    "name": "Wizard Erasmus",
+    "email": "dodogodo88@gmail.com"
+  },
+  "plugins": [
+    {
+      "name": "ben",
+      "description": "Persistent helper subagent (default Haiku, escalates to Sonnet) with file-based memory at ~/.claude/ben-memory/. Offloads file surveys, log triage, refactor slice prep, doc scans, git-history search, and memory synthesis from the main thread.",
+      "author": {
+        "name": "Wizard Erasmus",
+        "email": "dodogodo88@gmail.com"
+      },
+      "category": "productivity",
+      "source": "./ben"
+    }
+  ]
+}

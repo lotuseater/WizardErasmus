@@ -31,6 +31,16 @@ TRACKED_TOOLS = {
     "mcp__wizard__confidence_check",
     "mcp__wizard__prepare_context",
     "mcp__wizard__record_procedure",
+    # Discovery tools — tracked so smart_tool_gate_hook can verify the
+    # orchestrator called one before issuing a broad Glob/Grep.
+    "mcp__wizard__first_moves_predict",
+    "mcp__wizard__recall_memories",
+    "mcp__wizard__cross_project_search",
+    "mcp__wizard__search_symbols",
+    "mcp__wizard__memory_hygiene_report",
+    "mcp__wizard__codex_history_report",
+    "mcp__repomix__pack_codebase",
+    "mcp__repomix__grep_repomix_output",
 }
 
 # Tools that produce shareable knowledge → auto-broadcast
@@ -199,6 +209,25 @@ def main():
         if isinstance(tool_input, dict):
             file_path = tool_input.get("file_path", "")
         if file_path:
+            # Lift the smart_tool_gate_hook graphify-Read gate when the
+            # orchestrator reads one of graphify_scout's predicted paths.
+            # See smart_tool_gate_hook._graphify_consumed for the read side.
+            try:
+                pp = state.get("predicted_paths") or {}
+                preds = pp.get("paths") if isinstance(pp, dict) else None
+                if isinstance(preds, list) and preds:
+                    norm_target = os.path.normcase(os.path.abspath(file_path))
+                    for p in preds:
+                        try:
+                            norm_pred = os.path.normcase(os.path.abspath(str(p)))
+                        except Exception:
+                            continue
+                        if norm_target == norm_pred:
+                            state["graphify_path_consumed"] = now
+                            save_session_state(state, cwd, session_id)
+                            break
+            except Exception:
+                pass
             ext = os.path.splitext(file_path)[1].lower()
             if ext in (".py", ".cpp", ".cc", ".cxx", ".h", ".hh", ".hpp",
                        ".ts", ".tsx", ".js", ".jsx", ".mjs"):

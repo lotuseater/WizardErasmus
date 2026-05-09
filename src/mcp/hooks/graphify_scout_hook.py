@@ -1327,6 +1327,38 @@ def _recent_session_reads(
     return out
 
 
+def _persist_predicted_paths(cwd: str, payload: dict, paths: list) -> None:
+    """Record predicted paths in session_state so smart_tool_gate_hook can
+    reference them in deny / hint messages and verify the orchestrator
+    actually read one of them. Best-effort; any exception is swallowed."""
+    try:
+        # hook_utils lives one directory above this file (src/mcp/).
+        parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if parent_dir not in sys.path:
+            sys.path.insert(0, parent_dir)
+        from hook_utils import (  # type: ignore
+            load_session_state,
+            save_session_state,
+        )
+        session_id = (payload.get("session_id")
+                      or payload.get("sessionId") or "")
+        state = load_session_state(cwd, session_id)
+        state["predicted_paths"] = {
+            "ts": time.time(),
+            "paths": [str(p) for p in paths[:8]],
+        }
+        # Reset the "consumed one of the predictions" flag so the gate
+        # re-engages on the next Read after each fresh graphify fire.
+        # Without this reset a once-consumed flag would lift the gate
+        # forever within a 30-min window, even after new predictions land.
+        state["graphify_path_consumed"] = 0
+        save_session_state(state, cwd, session_id)
+    except Exception:
+        # Fail-open: persistence is a nice-to-have for the gate hook;
+        # never let it block context_pack emission.
+        pass
+
+
 def _handle_user_prompt_submit(payload: dict) -> int:
     prompt = (payload.get("prompt") or "").strip()
     cwd = payload.get("cwd") or os.getcwd()
@@ -1344,6 +1376,7 @@ def _handle_user_prompt_submit(payload: dict) -> int:
         sys.stdout.write(_render_pack(explicit, cwd, exact=True))
         sys.stdout.write("\n")
         _record_emission(cwd, prompt, explicit, mode="exact")
+        _persist_predicted_paths(cwd, payload, explicit)
         return 0
     boosts = _DEFAULT_OPERATIONAL_BOOSTS + _load_extra_boosts(root)
     budget = _resolve_path_budget()
@@ -1367,6 +1400,7 @@ def _handle_user_prompt_submit(payload: dict) -> int:
     sys.stdout.write(_render_pack(paths, cwd))
     sys.stdout.write("\n")
     _record_emission(cwd, prompt, paths, mode="shortlist")
+    _persist_predicted_paths(cwd, payload, paths)
     return 0
 
 

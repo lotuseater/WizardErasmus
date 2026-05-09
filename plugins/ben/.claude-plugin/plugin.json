@@ -1,0 +1,9 @@
+{
+  "name": "ben",
+  "description": "Adds Ben — a persistent helper subagent. Default Haiku; escalates to Sonnet on demand. Has its own file-based memory at ~/.claude/ben-memory/. Used to offload surveys, log triage, refactor slice prep, doc scans, git-history search, and memory synthesis from the main thread.",
+  "author": {
+    "name": "Wizard Erasmus",
+    "email": "dodogodo88@gmail.com"
+  },
+  "version": "0.1.0"
+}
