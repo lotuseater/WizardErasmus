@@ -270,6 +270,21 @@ When spawning new Claude Code instances for other projects, configure them:
 - Desktop automation via DAB subprocess (SendInput, PostMessage, OCR)
 - Multi-monitor DPI-aware coordinate handling
 
+## Windows-environment quirks
+
+- **cp1251 stdout silent failure (fixed 2026-05-09, eb5f0cd)**: on this
+  Windows host the default console code page is cp1251 (Cyrillic locale).
+  Hook output containing em-dashes (—), smart quotes, etc. raises
+  `UnicodeEncodeError` in `print()` → bare-except in hooks swallows it →
+  zero bytes emitted → Claude Code interprets that as "no permissionDecision"
+  i.e. passthrough. Symptom: deny-mode gates silently allow everything.
+  All 36 hooks now reconfigure stdout to UTF-8 with errors=replace at
+  module load. New hooks must follow the same pattern; the regression
+  test `src/mcp/hooks/test_cp1251_emit_regression.py` enforces it.
+- **`cmd /c` vs `pwsh`**: hook commands in `~/.claude/settings.json` use
+  `"shell": "powershell"` and call `& py -3.14 '<abs path>'`. Spawning
+  Python via `python.exe` directly inherits cp1251 unless reconfigured.
+
 ---
 
 ## Cognitive Protocols
