@@ -967,6 +967,34 @@ def test_idf_falls_back_when_token_unknown(tmp_path: Path) -> None:
     assert "src/auth/foo_bar_xyzzy_unique.py" in listed, listed
 
 
+def test_path_match_is_whole_word_not_substring(tmp_path: Path) -> None:
+    # Real-session canary: a prompt like "improve repo exploration" used to
+    # surface c_core/*report*.cpp files because the path-substring matcher
+    # credited "repo" → "report". Whole-word component matching kills that
+    # false positive — components are split on [/\._-] and the prompt token
+    # must equal a component, not appear inside one.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/repo/index.py": "real repo dir content\n",
+            "src/c_core_report_facades.cpp": "// audit report facades, no repo here\n",
+        },
+    )
+    _set_mtime(repo / "src/repo/index.py", 30)
+    _set_mtime(repo / "src/c_core_report_facades.cpp", 30)
+    out, rc = _run({"prompt": "explore the repo for audit", "cwd": str(repo)})
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    # The genuine "repo" component path should win; the c_core_report file
+    # should NOT be credited for the "repo" prompt token via substring.
+    assert "src/repo/index.py" in listed, listed
+    assert "src/c_core_report_facades.cpp" not in listed, listed
+
+
 def _run_pretooluse(
     tool_name: str,
     repo: Path,

@@ -737,17 +737,28 @@ def _project_inventory(
 def _path_prompt_score(
     path: str, terms: set[str], idf: dict[str, float]
 ) -> int:
-    """Path-name term match weighted by per-token IDF. Tokens with no
-    entry in the IDF table fall back to weight 1.0 (neutral) so novel /
-    OOV prompt tokens still contribute the historical 25 points per hit.
-    The hit cap (24) is preserved so a single pathological match can't
-    dominate."""
+    """Path-name term match weighted by per-token IDF.
+
+    Matches at component granularity (path split on the same
+    ``[/\\._\\-]`` separators the IDF builder uses) so a 4-letter
+    prompt token like ``"repo"`` no longer credits itself for appearing
+    inside an unrelated component like ``"report"``. The IDF table is
+    keyed on whole components — running the scorer with substring
+    matches credited the wrong weight for the wrong evidence.
+
+    Tokens not in the IDF table fall back to weight 1.0 so novel / OOV
+    prompt tokens still contribute the historical 25 points per hit.
+    The hit cap (24) is preserved so one pathological multi-component
+    match can't dominate the ranking.
+    """
     if not terms:
         return 0
-    lower = path.lower()
+    components = _path_components(path)
+    if not components:
+        return 0
     weight = 0.0
     for term in terms:
-        if term in lower:
+        if term in components:
             weight += idf.get(term, 1.0)
     return int(min(weight, 24.0) * 25)
 
