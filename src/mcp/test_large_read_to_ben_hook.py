@@ -25,14 +25,24 @@ def _make_file(tmpdir: Path, name: str, lines: int, suffix: str = ".cpp") -> Pat
     return p
 
 
-def _run(event: dict, env: dict | None = None) -> tuple[int, dict | None]:
+def _run(event: dict, env: dict | None = None,
+         loop_active: bool = False) -> tuple[int, dict | None]:
     raw = json.dumps(event)
+    # Stub out loop_mode so a real marker file on disk doesn't change
+    # the threshold mid-test (LARGE_READ_LINE_THRESHOLD_LOOP=200 vs 400).
+    fake_loop = mock.MagicMock()
+    fake_loop.is_loop_mode = mock.MagicMock(return_value=loop_active)
+    fake_hook_utils = mock.MagicMock()
+    fake_hook_utils.load_session_state = mock.MagicMock(return_value={})
+    fake_hook_utils.get_event_session_id = mock.MagicMock(return_value="test")
     with mock.patch.dict(os.environ, env or {}, clear=False):
-        with mock.patch("sys.stdin", io.StringIO(raw)):
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc = hook.main()
-            out = buf.getvalue().strip()
+        with mock.patch.dict(sys.modules, {"loop_mode": fake_loop,
+                                           "hook_utils": fake_hook_utils}):
+            with mock.patch("sys.stdin", io.StringIO(raw)):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = hook.main()
+                out = buf.getvalue().strip()
     parsed = json.loads(out) if out else None
     return rc, parsed
 
@@ -80,6 +90,27 @@ class LargeReadToBenHookTests(unittest.TestCase):
         ctx = out["hookSpecificOutput"]["additionalContext"]
         self.assertIn("ben-large-read", ctx)
         self.assertIn("subagent_type=\"ben\"", ctx)
+
+    def test_loop_mode_lowers_threshold_to_200(self) -> None:
+        # 250-line file passes normally (< 400) but trips in loop mode (>= 200).
+        f = _make_file(self.tmp, "midsize", 250)
+        rc, out_normal = _run(
+            {"tool_name": "Read", "tool_input": {"file_path": str(f)}},
+            loop_active=False,
+        )
+        self.assertEqual(rc, 0)
+        self.assertIsNone(out_normal, "250 lines should pass normal threshold (400)")
+
+        rc, out_loop = _run(
+            {"tool_name": "Read", "tool_input": {"file_path": str(f)}},
+            loop_active=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(out_loop, "250 lines should trip loop threshold (200)")
+        # Loop default is deny (when env unset) — verify.
+        decision = out_loop["hookSpecificOutput"].get("permissionDecision")
+        self.assertEqual(decision, "deny",
+                         "Loop mode should default to deny when env unset")
 
     def test_large_file_deny_mode(self) -> None:
         f = _make_file(self.tmp, "huge", 2500)
