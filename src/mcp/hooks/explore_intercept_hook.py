@@ -31,6 +31,16 @@ import sys
 import time
 from pathlib import Path
 
+# Hook output may contain non-ASCII chars (em-dash, smart quotes etc).
+# Default Windows stdout encoding is often cp1251 which can't encode them
+# → print() raises UnicodeEncodeError → bare-except swallows it →
+# the hook silently emits NOTHING and the deny payload is lost. Force
+# UTF-8 with replace-on-error so encoding can never fail.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
+
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE.parent))
 sys.path.insert(0, str(_HERE))

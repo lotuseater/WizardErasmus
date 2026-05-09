@@ -38,6 +38,12 @@ _HOOKS_DIR = os.path.join(_HERE, "hooks")
 if _HOOKS_DIR not in sys.path:
     sys.path.insert(0, _HOOKS_DIR)
 
+# UTF-8 stdout — Windows default cp1251 can't encode em-dashes etc.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
+
 LARGE_READ_LINE_THRESHOLD = 400
 LARGE_READ_LINE_THRESHOLD_LOOP = 200
 ALLOWED_CONFIG_LINE_CEILING = 5000

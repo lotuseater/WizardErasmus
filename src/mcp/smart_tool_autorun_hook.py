@@ -39,6 +39,14 @@ import sys
 import time
 from pathlib import Path
 
+# Hook output contains non-ASCII chars (em-dash, smart quotes). On Windows
+# default stdout encoding is often cp1251 → print() raises UnicodeEncodeError
+# → bare-except swallows it → silent emission failure. Force UTF-8.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
+
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 
