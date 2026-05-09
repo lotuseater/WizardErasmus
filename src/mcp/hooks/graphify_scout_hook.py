@@ -61,6 +61,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 DEFAULT_PATH_BUDGET = 8
 MIN_PATH_BUDGET = 4

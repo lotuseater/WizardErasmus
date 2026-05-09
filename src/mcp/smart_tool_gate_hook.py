@@ -49,6 +49,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 # Discovery tools whose presence in session_state satisfies the gate.
 # Keys are the form session_tracker_hook stores them under (short name

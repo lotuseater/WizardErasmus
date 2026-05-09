@@ -40,6 +40,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:

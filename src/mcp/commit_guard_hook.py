@@ -32,6 +32,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 # How recently must analyze_git_diff have been called (seconds)
 MAX_AGE = 1800  # 30 minutes

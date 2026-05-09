@@ -35,6 +35,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 # Load MCP server deps but disable the heavy sentence-transformers model in
 # the hook subprocess — warmup_async() will start it in a detached daemon.

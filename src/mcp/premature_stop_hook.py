@@ -31,6 +31,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 # Permission-asking patterns that indicate premature stopping.
 # Checked ONLY in the last ~400 chars (the "tail").

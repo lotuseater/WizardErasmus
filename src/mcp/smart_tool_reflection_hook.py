@@ -31,6 +31,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:

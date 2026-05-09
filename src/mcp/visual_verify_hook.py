@@ -30,6 +30,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
 DAB_SCRIPT = os.path.join(WIZARD_DIR, "..", "automation", "python", "dab.py")

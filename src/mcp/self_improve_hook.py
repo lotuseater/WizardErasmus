@@ -36,6 +36,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 # --- Gate ------------------------------------------------------------------
 _ENABLED = os.environ.get("WIZARD_GEMINI_SELF_IMPROVE", "").strip() == "1"

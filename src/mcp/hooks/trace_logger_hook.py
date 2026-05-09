@@ -37,6 +37,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 _DB_PATH = os.environ.get("WIZARD_DB") or str(
     Path(__file__).resolve().parents[3] / "wizard_state.db"

@@ -21,6 +21,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 
 SUPPORTED_SYNTAX_EXTENSIONS = {".py", ".json", ".yaml", ".yml", ".toml"}

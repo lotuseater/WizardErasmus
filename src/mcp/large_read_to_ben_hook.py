@@ -43,6 +43,10 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
     pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 LARGE_READ_LINE_THRESHOLD = 400
 LARGE_READ_LINE_THRESHOLD_LOOP = 200
