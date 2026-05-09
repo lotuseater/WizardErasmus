@@ -35,7 +35,8 @@ def _run(event: dict, env: dict | None = None,
          predictions=None, memories=None,
          autorun_recent: bool = False,
          predict_raises: bool = False,
-         recall_raises: bool = False) -> tuple[int, dict | None, dict]:
+         recall_raises: bool = False,
+         loop_active: bool = False) -> tuple[int, dict | None, dict]:
     """Run main() with stubs for move_predictor / wizard_db / hook_utils."""
     raw = json.dumps(event)
     state_capture: dict = {}
@@ -68,10 +69,16 @@ def _run(event: dict, env: dict | None = None,
     fake_hook_utils.load_session_state = fake_load
     fake_hook_utils.save_session_state = fake_save
 
+    # Stub out loop_mode so tests don't trip on a real marker file the
+    # developer might have on disk during local testing.
+    fake_loop_mode = mock.MagicMock()
+    fake_loop_mode.is_loop_mode = mock.MagicMock(return_value=loop_active)
+
     patches = {
         "move_predictor": fake_move_predictor,
         "wizard_db": fake_wizard_db,
         "hook_utils": fake_hook_utils,
+        "loop_mode": fake_loop_mode,
     }
     with mock.patch.dict(os.environ, env or {}, clear=False):
         with mock.patch.object(hook, "move_predictor", fake_move_predictor):
@@ -182,6 +189,27 @@ class SmartToolAutorunHookTests(unittest.TestCase):
                 rc = hook.main()
             self.assertEqual(rc, 0)
             self.assertEqual(buf.getvalue().strip(), "")
+
+    def test_loop_mode_emits_banner_even_with_no_signals(self):
+        rc, out, state = _run(_evt(), predictions=[], memories=[],
+                              loop_active=True)
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(out)
+        self.assertIn("LOOP-MODE ACTIVE", out["additionalContext"])
+        self.assertIn("ben", out["additionalContext"].lower())
+
+    def test_loop_mode_banner_in_normal_emission(self):
+        preds = [_FakeMove("read", {"file_path": "CLAUDE.md"}, 0.9, "")]
+        rc, out, _ = _run(_evt(), predictions=preds, loop_active=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("LOOP-MODE ACTIVE", out["additionalContext"])
+        self.assertIn("CLAUDE.md", out["additionalContext"])
+
+    def test_no_loop_no_banner(self):
+        preds = [_FakeMove("read", {"file_path": "CLAUDE.md"}, 0.9, "")]
+        rc, out, _ = _run(_evt(), predictions=preds, loop_active=False)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("LOOP-MODE ACTIVE", out["additionalContext"])
 
 
 if __name__ == "__main__":

@@ -209,13 +209,27 @@ def _autorun_recently(cwd: str, session_id: str) -> bool:
 
 
 def _build_block(predictions: list[str], memories: list[str],
-                 cwd: str, prompt: str) -> str:
+                 cwd: str, prompt: str, loop_mode_active: bool = False) -> str:
     # Framed in first-person-orchestrator-instructions style: this is part of
     # YOUR working context, not a footnote. Cognos lesson: advisory blocks
     # ("here's some additional context, fyi") get ignored ~100% of the time;
     # binding directives ("THIS IS YOUR PRE-FLIGHT — USE IT FIRST") get
     # honored materially more often. Keep it tight; the model has limited
     # attention budget per prompt.
+    loop_banner = ""
+    if loop_mode_active:
+        # Goes BEFORE the standard preflight tail so it's the first thing
+        # the orchestrator reads. Loop sessions are exactly Ben's sweet
+        # spot — warm-thread reuse keeps per-iteration cache_read flat.
+        loop_banner = (
+            "  ** LOOP-MODE ACTIVE **\n"
+            "     Default first move for read-heavy work this iteration:\n"
+            "       Agent(subagent_type=\"ben\", model=\"haiku\", description=...,\n"
+            "             prompt=...) — or SendMessage(to=<warm ben_agent_id>) if\n"
+            "       session_state.ben_agent_id is set. This keeps per-iteration\n"
+            "       cache_read flat (forensic 9be0d686: 0 Ben spawns over 60\n"
+            "       turns with linear cache growth — don't repeat that).\n"
+        )
     head = (
         f"<orchestrator-preflight>\n"
         f"PRE-FLIGHT — automatic discovery already ran for this prompt; "
@@ -224,6 +238,7 @@ def _build_block(predictions: list[str], memories: list[str],
         f"Your FIRST Read or Grep should target one of the predicted-paths below. "
         f"If none of them match what the user actually asked for, say so in your "
         f"reply rather than running a broad scan that will be denied by the gate.\n"
+        f"{loop_banner}"
         f"  cwd: {cwd}\n"
         f"  prompt-sha8: {hashlib.sha1(prompt.encode('utf-8','ignore')).hexdigest()[:8]}\n"
     )
@@ -293,16 +308,31 @@ def main() -> int:
         except Exception:
             memories = []
 
-    if not predictions and not memories:
-        # Nothing useful surfaced — still record dedup so we don't keep
-        # paying the budget on every turn.
+    # Detect loop mode now (before the dedup-silent branch decides whether
+    # to emit) — in loop mode we always want to emit the banner even if no
+    # predictions / memories surfaced, because the orchestrator's behaviour
+    # change in loop mode is the whole point.
+    loop_active = False
+    try:
+        sys.path.insert(0, str(_HERE / "hooks"))
+        from loop_mode import is_loop_mode  # type: ignore
+        from hook_utils import load_session_state  # type: ignore
+        state_for_loop = load_session_state(cwd, session_id) or {}
+        loop_active = bool(is_loop_mode(state_for_loop))
+    except Exception:
+        loop_active = False
+
+    if not predictions and not memories and not loop_active:
+        # Nothing useful surfaced and not in loop mode — still record dedup
+        # so we don't keep paying the budget on every turn.
         _record_prerequisites(cwd, session_id, prompt)
         _debug_log(f"silent (no signals) cwd={cwd} session={session_id[:8] if session_id else '?'}")
         return 0
 
-    block = _build_block(predictions, memories, cwd, prompt)
+    block = _build_block(predictions, memories, cwd, prompt,
+                         loop_mode_active=loop_active)
     _record_prerequisites(cwd, session_id, prompt)
-    _debug_log(f"emit predictions={len(predictions)} memories={len(memories)} cwd={cwd}")
+    _debug_log(f"emit predictions={len(predictions)} memories={len(memories)} loop={loop_active} cwd={cwd}")
     # Persist the block to a shared file so subagents (Ben et al.) can pick
     # up the same preflight even though their UserPromptSubmit hook chain
     # is independent from the orchestrator's. Subagents Read this file as
