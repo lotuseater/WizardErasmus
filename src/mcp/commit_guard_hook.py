@@ -25,6 +25,13 @@ import re
 import subprocess
 import sys
 import time
+# UTF-8 stdout — Windows default cp1251 can't encode em-dashes etc.
+# Without this, `print()` raises UnicodeEncodeError → bare-except swallows
+# it → the hook silently emits NOTHING. See commit eb5f0cd for context.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 # How recently must analyze_git_diff have been called (seconds)
 MAX_AGE = 1800  # 30 minutes

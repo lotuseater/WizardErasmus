@@ -23,6 +23,13 @@ import os
 import sys
 import subprocess
 import time
+# UTF-8 stdout — Windows default cp1251 can't encode em-dashes etc.
+# Without this, `print()` raises UnicodeEncodeError → bare-except swallows
+# it → the hook silently emits NOTHING. See commit eb5f0cd for context.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
 DAB_SCRIPT = os.path.join(WIZARD_DIR, "..", "automation", "python", "dab.py")

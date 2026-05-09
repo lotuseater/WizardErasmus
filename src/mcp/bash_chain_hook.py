@@ -27,6 +27,13 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+# UTF-8 stdout — Windows default cp1251 can't encode em-dashes etc.
+# Without this, `print()` raises UnicodeEncodeError → bare-except swallows
+# it → the hook silently emits NOTHING. See commit eb5f0cd for context.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 from claude_chain_packets import save_chain_packet
 

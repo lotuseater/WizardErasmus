@@ -16,6 +16,13 @@ import json
 import os
 import re
 import sys
+# UTF-8 stdout — Windows default cp1251 can't encode em-dashes etc.
+# Without this, `print()` raises UnicodeEncodeError → bare-except swallows
+# it → the hook silently emits NOTHING. See commit eb5f0cd for context.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 
 # High-precision triggers. Designed to fire on prompts where Repomix is the
