@@ -967,6 +967,104 @@ def test_idf_falls_back_when_token_unknown(tmp_path: Path) -> None:
     assert "src/auth/foo_bar_xyzzy_unique.py" in listed, listed
 
 
+def _write_transcript(path: Path, read_paths: list[str]) -> None:
+    """Build a minimal Claude Code-style JSONL transcript whose last
+    assistant turn contains Read tool_use blocks for the given paths."""
+    rows = []
+    rows.append(json.dumps({"type": "user", "message": {"content": [
+        {"type": "text", "text": "earlier prompt"}
+    ]}}))
+    rows.append(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Read", "input": {"file_path": p}}
+        for p in read_paths
+    ]}}))
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def test_anaphora_boost_prepends_recent_reads(tmp_path: Path) -> None:
+    # The hook is stateless — a follow-up prompt like "now test it"
+    # would otherwise have no way to inherit the file the model just
+    # Read. With transcript_path provided, the most recent assistant
+    # turn's Read paths get prepended to the SCOUT_HINT pack.
+    repo = _make_repo(
+        tmp_path / "repo",
+        {
+            "src/auth/login.py": "def login(): pass",
+            "src/billing/charges.py": "def charge(): pass",
+            "tests/test_login.py": "def test_login(): pass",
+        },
+    )
+    transcript = tmp_path / "session.jsonl"
+    _write_transcript(transcript, ["src/auth/login.py"])
+    payload = {
+        "prompt": "now test it more thoroughly",
+        "cwd": str(repo),
+        "transcript_path": str(transcript),
+    }
+    env = os.environ.copy()
+    env.pop("WIZARD_GRAPHIFY_SCOUT", None)
+    proc = subprocess.run(
+        [sys.executable, str(HOOK)],
+        input=json.dumps(payload),
+        capture_output=True, text=True, env=env, timeout=15,
+    )
+    assert proc.returncode == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in proc.stdout.splitlines()
+        if line.startswith("- ")
+    ]
+    assert listed, proc.stdout
+    # The transcript-recent path should be the FIRST entry — anaphora
+    # boost prepends it ahead of any term-matched candidates.
+    assert listed[0] == "src/auth/login.py", listed
+
+
+def test_anaphora_boost_no_transcript_path(tmp_path: Path) -> None:
+    # When transcript_path is absent (e.g. `claude -p` runs without
+    # session persistence), the hook must continue to work normally —
+    # the boost just doesn't fire. No crash, no missing pack.
+    repo = _make_repo(
+        tmp_path,
+        {"src/auth/login.py": "def login(): pass"},
+    )
+    out, rc = _run({"prompt": "fix the login flow in auth", "cwd": str(repo)})
+    assert rc == 0
+    assert "src/auth/login.py" in out
+
+
+def test_anaphora_boost_transcript_with_no_reads(tmp_path: Path) -> None:
+    # A transcript whose last assistant turn contains only non-Read
+    # tool_use blocks (Bash, Edit, etc.) yields no anaphora boost — the
+    # pack is identical to what term matching would produce on its own.
+    repo = _make_repo(
+        tmp_path / "repo",
+        {"src/auth/login.py": "def login(): pass"},
+    )
+    transcript = tmp_path / "session.jsonl"
+    rows = [
+        json.dumps({"type": "user", "message": {"content": [{"type": "text", "text": "x"}]}}),
+        json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}
+        ]}}),
+    ]
+    transcript.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    payload = {
+        "prompt": "fix the login flow in auth",
+        "cwd": str(repo),
+        "transcript_path": str(transcript),
+    }
+    env = os.environ.copy()
+    env.pop("WIZARD_GRAPHIFY_SCOUT", None)
+    proc = subprocess.run(
+        [sys.executable, str(HOOK)],
+        input=json.dumps(payload),
+        capture_output=True, text=True, env=env, timeout=15,
+    )
+    assert proc.returncode == 0
+    assert "src/auth/login.py" in proc.stdout
+
+
 def test_path_match_is_whole_word_not_substring(tmp_path: Path) -> None:
     # Real-session canary: a prompt like "improve repo exploration" used to
     # surface c_core/*report*.cpp files because the path-substring matcher

@@ -1229,6 +1229,95 @@ def _handle_pretooluse(payload: dict) -> int:
     return 0
 
 
+_TRANSCRIPT_TAIL_BYTES = 65536  # cap tail read to ~64 KB; one turn fits
+_TRANSCRIPT_RECENT_LIMIT = 2  # how many recent Read paths to prepend
+
+
+def _recent_session_reads(
+    transcript_path: str | None, root: Path, limit: int
+) -> list[str]:
+    """Tail the session JSONL transcript and return up to ``limit`` file
+    paths the model recently passed to Read, most-recent first. Used to
+    let anaphoric / follow-up prompts ("test it", "now improve that")
+    inherit the prior turn's filenames — the hook is otherwise stateless
+    and cannot resolve pronouns from prompt content alone.
+
+    Bounded: only the last ``_TRANSCRIPT_TAIL_BYTES`` of the file are
+    parsed, only entries from the most-recent assistant turn that
+    actually contains Reads are surfaced, and only paths that resolve to
+    a real file under ``root`` are returned. Fail-open: any error
+    returns an empty list and the rest of the scoring proceeds normally.
+    """
+    if not transcript_path or limit <= 0:
+        return []
+    try:
+        path = Path(transcript_path)
+        if not path.is_file():
+            return []
+        with path.open("rb") as fh:
+            try:
+                size = path.stat().st_size
+                if size > _TRANSCRIPT_TAIL_BYTES:
+                    fh.seek(-_TRANSCRIPT_TAIL_BYTES, 2)
+                    fh.readline()  # discard the truncated leading line
+                data = fh.read()
+            except OSError:
+                return []
+    except OSError:
+        return []
+    text = data.decode("utf-8", errors="replace")
+    out: list[str] = []
+    seen: set[str] = set()
+    root_resolved = root.resolve()
+    # Walk lines in reverse — newest assistant turn surfaces first. Stop
+    # at the first turn whose tool_use blocks include Read calls; older
+    # turns are irrelevant to "what was just discussed".
+    for line in reversed(text.splitlines()):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("type") != "assistant":
+            continue
+        content = (obj.get("message") or {}).get("content") or []
+        if not isinstance(content, list):
+            continue
+        any_read_in_turn = False
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") != "tool_use":
+                continue
+            if (block.get("name") or "") != "Read":
+                continue
+            inp = block.get("input") or {}
+            fp = inp.get("file_path") or inp.get("path") or ""
+            if not fp:
+                continue
+            try:
+                p = Path(fp)
+                if not p.is_absolute():
+                    p = root / fp
+                if not p.is_file():
+                    continue
+                rel = str(p.resolve().relative_to(root_resolved)).replace(os.sep, "/")
+            except (OSError, ValueError):
+                continue
+            if rel in seen:
+                continue
+            out.append(rel)
+            seen.add(rel)
+            any_read_in_turn = True
+            if len(out) >= limit:
+                return out
+        if any_read_in_turn:
+            # Only surface from the most-recent turn that has Reads.
+            return out
+    return out
+
+
 def _handle_user_prompt_submit(payload: dict) -> int:
     prompt = (payload.get("prompt") or "").strip()
     cwd = payload.get("cwd") or os.getcwd()
@@ -1250,6 +1339,20 @@ def _handle_user_prompt_submit(payload: dict) -> int:
     boosts = _DEFAULT_OPERATIONAL_BOOSTS + _load_extra_boosts(root)
     budget = _resolve_path_budget()
     paths = _select_paths(root, prompt, budget, deadline, boosts)
+    # Anaphora boost: prepend up to 2 paths the model just Read this
+    # session (e.g. so "test it" / "improve that" follow-up prompts
+    # surface the file from the prior turn — hook is stateless without
+    # this transcript tail). Fails open if transcript_path is missing or
+    # unreadable; transcript is provided by Claude Code on real sessions
+    # but not on `claude -p` benchmark runs.
+    transcript_path = (payload.get("transcript_path")
+                       or payload.get("transcriptPath"))
+    recent = _recent_session_reads(transcript_path, root, _TRANSCRIPT_RECENT_LIMIT)
+    if recent:
+        seen = set(paths)
+        prepended = [r for r in recent if r not in seen]
+        # Reserve slots at the front; cap total at budget.
+        paths = (prepended + paths)[: max(1, budget)]
     if not paths:
         return 0
     sys.stdout.write(_render_pack(paths, cwd))
