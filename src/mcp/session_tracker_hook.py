@@ -86,6 +86,29 @@ def _is_manual_git_review_command(command: str) -> bool:
     return False
 
 
+def _maybe_auto_compact(reason: str, cwd: str, session_id: str) -> None:
+    """Best-effort dispatch of `/compact` to the managed Claude terminal at
+    a milestone moment (test pass, git commit). The dispatcher itself
+    handles cooldown, active-refactor detection, and channel fallback;
+    this wrapper exists only to fail-open when the module isn't reachable
+    or when this hook runs outside the managed-terminal context.
+    """
+    try:
+        # The dispatcher lives one directory up at src/mcp/.
+        import os as _os
+        _here = _os.path.dirname(_os.path.abspath(__file__))
+        if _here not in sys.path:
+            sys.path.insert(0, _here)
+        import claude_auto_compact_dispatcher as _dispatcher  # type: ignore
+        _dispatcher.maybe_dispatch_compact(
+            reason, cwd=cwd, session_id=session_id,
+        )
+    except Exception:
+        # Hook fail-open: never let auto-compact dispatch failure abort
+        # the session_tracker's main work (recording state for guards).
+        pass
+
+
 def main():
     try:
         event = json.load(sys.stdin)
@@ -259,6 +282,10 @@ def main():
             if test_cmd in cmd_lower:
                 state["manual_test"] = now
                 save_session_state(state, cwd, session_id)
+                # Auto-/compact opportunity: a clean test-pass is a clear
+                # "discrete unit done" signal — context up to here is now
+                # redundant. Best-effort; respects cooldown internally.
+                _maybe_auto_compact("test_pass", cwd, session_id)
                 break
 
         for build_cmd in BUILD_COMMANDS:
@@ -266,6 +293,27 @@ def main():
                 state["manual_build"] = now
                 save_session_state(state, cwd, session_id)
                 break
+
+        # Detect a successful `git commit` — different from the review
+        # commands above (diff/status/show); commit is a milestone signal.
+        if cmd_lower.startswith("git commit") or " git commit " in (" " + cmd_lower):
+            tool_output_for_commit = str(event.get("tool_output", ""))[:2000].lower()
+            commit_succeeded = (
+                "[" in tool_output_for_commit and "] " in tool_output_for_commit
+                and "files changed" in tool_output_for_commit
+            ) or "master " in tool_output_for_commit and "files changed" in tool_output_for_commit
+            # More permissive fallback: commit message text in output without
+            # an obvious failure marker.
+            if not commit_succeeded:
+                commit_succeeded = (
+                    "files changed" in tool_output_for_commit
+                    and "error" not in tool_output_for_commit
+                    and "fatal" not in tool_output_for_commit
+                )
+            if commit_succeeded:
+                state["last_git_commit"] = now
+                save_session_state(state, cwd, session_id)
+                _maybe_auto_compact("git_commit", cwd, session_id)
 
         if _is_manual_git_review_command(command):
             state["git_review"] = now
