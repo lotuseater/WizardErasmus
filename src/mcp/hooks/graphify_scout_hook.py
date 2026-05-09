@@ -1351,6 +1351,26 @@ def _absolutize_paths(cwd: str, paths: list) -> list:
     return out
 
 
+def _dedup_should_emit(slot: str, content: str, prompt: str = "") -> bool:
+    """Wrapper around hook_output_dedup.should_emit that fails open if the
+    helper module isn't importable.
+
+    The slot key folds in a prompt-sha8 so different prompts get separate
+    dedup tracks even when their rendered packs happen to be identical
+    (e.g., three "fix/trace/audit the login flow" prompts that all
+    surface the same single candidate path). Same-prompt re-fires DO
+    dedup; different-prompt fires DO NOT.
+    """
+    try:
+        from hook_output_dedup import should_emit  # type: ignore
+        if prompt:
+            prompt_sha = hashlib.sha1(prompt.encode("utf-8", "ignore")).hexdigest()[:8]
+            slot = f"{slot}:{prompt_sha}"
+        return should_emit(slot, content)
+    except Exception:
+        return True
+
+
 def _persist_predicted_paths(cwd: str, payload: dict, paths: list) -> None:
     """Record predicted paths in session_state so smart_tool_gate_hook can
     reference them in deny / hint messages and verify the orchestrator
@@ -1433,7 +1453,13 @@ def _handle_user_prompt_submit(payload: dict) -> int:
     # avoids the model treating a 16-path list as an invitation to read.
     explicit = _resolve_explicit_paths(root, prompt)
     if explicit:
-        sys.stdout.write(_render_pack(explicit, cwd, exact=True))
+        block = _render_pack(explicit, cwd, exact=True)
+        if not _dedup_should_emit("graphify_scout_exact", block, prompt):
+            # Same exact-match block as last fire — silent. Predicted paths
+            # are persisted regardless so the gate stays consistent.
+            _persist_predicted_paths(cwd, payload, explicit)
+            return 0
+        sys.stdout.write(block)
         sys.stdout.write("\n")
         _record_emission(cwd, prompt, explicit, mode="exact")
         _persist_predicted_paths(cwd, payload, explicit)
@@ -1467,7 +1493,13 @@ def _handle_user_prompt_submit(payload: dict) -> int:
             return 0
         paths = fallback
         fallback_mode = True
-    sys.stdout.write(_render_pack(paths, cwd))
+    block = _render_pack(paths, cwd)
+    if not _dedup_should_emit("graphify_scout_shortlist", block, prompt):
+        # Same shortlist as last fire — silent. Persist anyway so the gate
+        # has up-to-date predicted_paths.
+        _persist_predicted_paths(cwd, payload, paths)
+        return 0
+    sys.stdout.write(block)
     sys.stdout.write("\n")
     _record_emission(cwd, prompt, paths, mode="fallback" if fallback_mode else "shortlist")
     _persist_predicted_paths(cwd, payload, paths)

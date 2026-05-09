@@ -25,6 +25,11 @@ def _set_mtime(path: Path, days_ago: float) -> None:
 def _run(payload: dict, env_extra: dict | None = None) -> tuple[str, int]:
     env = os.environ.copy()
     env.pop("WIZARD_GRAPHIFY_SCOUT", None)
+    # Disable hook_output_dedup in tests — otherwise repeat-prompt cases
+    # (test_inventory_cache_persists_across_runs etc.) get the second
+    # emit suppressed by the user-state dedup cache, which is correct
+    # production behaviour but breaks "fire twice, expect twice" tests.
+    env["WIZARD_HOOK_DEDUP_DISABLE"] = "1"
     if env_extra:
         env.update(env_extra)
     proc = subprocess.run(

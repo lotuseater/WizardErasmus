@@ -302,6 +302,18 @@ def main() -> int:
     except Exception:
         pass
 
+    # Dedup: suppress identical re-emissions within 5-min window. Hook still
+    # ran (state already written above) — only the additionalContext display
+    # is suppressed. Conversation history already has the prior block.
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
+        from hook_output_dedup import should_emit  # type: ignore
+        if not should_emit("smart_tool_autorun", block):
+            _debug_log(f"dedup-suppressed (same content as last fire)")
+            return 0
+    except Exception:
+        pass  # fail-open: emit if dedup helper unavailable
+
     try:
         print(json.dumps({"additionalContext": block}, ensure_ascii=False))
     except Exception:

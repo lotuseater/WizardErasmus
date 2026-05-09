@@ -307,6 +307,11 @@ def _build_block_text(tool_name: str, reason: str, predicted_paths: list[str], p
         f"     compiled procedures and past impasses for this task class.\n"
         f"  4. For genuinely broad open-ended exploration: mcp__repomix__pack_codebase\n"
         f"     once + mcp__repomix__grep_repomix_output as many times as you want.\n"
+        f"  5. For read-heavy survey / triage / inventory: delegate to Ben —\n"
+        f"     Agent(subagent_type=\"ben\", model=\"haiku\", description=\"<3-5 words>\",\n"
+        f"           prompt=\"<self-contained brief>\"). If a Ben thread is already\n"
+        f"     warm in this session (session_state.ben_agent_id), reuse it via\n"
+        f"     SendMessage(to=<id>, prompt=...) — saves the ~12K-token cold-start cost.\n"
     )
     if predicted_paths:
         body = "\n".join(f"    - {p}" for p in predicted_paths)
