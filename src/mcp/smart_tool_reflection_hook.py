@@ -24,6 +24,13 @@ import os
 import sys
 import time
 from pathlib import Path
+# UTF-8 stdout — Windows default cp1251 can't encode em-dashes etc.
+# Without this, `print()` raises UnicodeEncodeError → bare-except swallows
+# it → the hook silently emits NOTHING. See commit eb5f0cd for context.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
