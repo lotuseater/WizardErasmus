@@ -422,21 +422,22 @@ def test_exact_path_skips_when_file_missing(tmp_path: Path) -> None:
     )
     assert rc == 0
     assert 'mode="exact"' not in out
-    assert "SCOUT_HINT" in out
+    assert "CANDIDATE_PATHS" in out
     assert "src/login.py" in out
 
 
 def test_pack_uses_advisory_framing(tmp_path: Path) -> None:
-    # The shortlist branch must use the weaker advisory wording, not the
-    # earlier authoritarian "FIRST_READS: read these first" copy that
-    # caused the model to pre-emptively read multiple paths in canaries.
+    # The shortlist branch must keep the "do not pre-read all" guidance
+    # so the orchestrator opens at most one candidate path per turn —
+    # the earlier "FIRST_READS: read these first" wording caused canary
+    # over-reads and is still forbidden.
     repo = _make_repo(
         tmp_path,
         {"src/auth/login.py": "login"},
     )
     out, rc = _run({"prompt": "find the login code in this repo", "cwd": str(repo)})
     assert rc == 0
-    assert "SCOUT_HINT" in out
+    assert "CANDIDATE_PATHS" in out
     assert "USAGE:" in out
     assert "FIRST_READS" not in out
 
@@ -703,7 +704,7 @@ def test_generic_exploration_query_includes_entry_points(tmp_path: Path) -> None
     assert rc == 0
     # Stays in regular shortlist rendering: no mode= attribute, SCOUT_HINT.
     assert 'mode="explore"' not in out, out
-    assert "SCOUT_HINT" in out, out
+    assert "CANDIDATE_PATHS" in out, out
     listed = [
         line.strip().lstrip("- ")
         for line in out.splitlines()

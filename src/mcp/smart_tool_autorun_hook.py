@@ -52,7 +52,7 @@ try:
 except Exception:
     wizard_db = None  # type: ignore
 
-DEDUP_SECONDS = 5 * 60          # don't re-fire within 5 min of last autorun
+DEDUP_SECONDS = 60              # short window so fresh prompts get fresh discovery
 MAX_PREDICTION_PATHS = 6        # injected into context block
 MAX_RECALL_MEMORIES = 4         # injected into context block
 MIN_PROMPT_WORDS = 4            # below this, treat as trivial / chitchat
@@ -165,6 +165,21 @@ def _record_prerequisites(cwd: str, session_id: str) -> None:
         pass
 
 
+def _debug_log(message: str) -> None:
+    """Best-effort append-only log of autorun firings, so we can verify the
+    hook actually runs in real Claude Code sessions (not just subprocess
+    tests). Lives in ~/.claude/cache/smart_tool_autorun.log."""
+    try:
+        log_dir = Path.home() / ".claude" / "cache"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        path = log_dir / "smart_tool_autorun.log"
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{ts}\t{message}\n")
+    except Exception:
+        pass
+
+
 def _autorun_recently(cwd: str, session_id: str) -> bool:
     try:
         from hook_utils import load_session_state  # type: ignore
@@ -182,26 +197,38 @@ def _autorun_recently(cwd: str, session_id: str) -> bool:
 
 def _build_block(predictions: list[str], memories: list[str],
                  cwd: str, prompt: str) -> str:
+    # Framed in first-person-orchestrator-instructions style: this is part of
+    # YOUR working context, not a footnote. Cognos lesson: advisory blocks
+    # ("here's some additional context, fyi") get ignored ~100% of the time;
+    # binding directives ("THIS IS YOUR PRE-FLIGHT — USE IT FIRST") get
+    # honored materially more often. Keep it tight; the model has limited
+    # attention budget per prompt.
     head = (
-        f"<smart-tool-autorun>\n"
-        f"Auto-discovered context for this prompt — first_moves_predict + "
-        f"recall_memories already ran (you don't need to call them yourself).\n"
+        f"<orchestrator-preflight>\n"
+        f"PRE-FLIGHT — automatic discovery already ran for this prompt; "
+        f"its results are below. DO NOT call first_moves_predict, "
+        f"recall_memories, or graphify equivalents yourself — that has been done. "
+        f"Your FIRST Read or Grep should target one of the predicted-paths below. "
+        f"If none of them match what the user actually asked for, say so in your "
+        f"reply rather than running a broad scan that will be denied by the gate.\n"
         f"  cwd: {cwd}\n"
         f"  prompt-sha8: {hashlib.sha1(prompt.encode('utf-8','ignore')).hexdigest()[:8]}\n"
     )
     body = ""
     if predictions:
-        body += "\n## Predicted high-relevance moves\n" + "\n".join(predictions) + "\n"
+        body += "\n## Predicted-paths (read one of these first)\n" + "\n".join(predictions) + "\n"
     else:
-        body += "\n## Predicted high-relevance moves\n  (no predictions)\n"
+        body += "\n## Predicted-paths\n  (no predictions — the predictor has no signal for this prompt)\n"
     if memories:
-        body += "\n## Recall memories (top matches)\n" + "\n".join(memories) + "\n"
+        body += "\n## Recall-memories (relevant prior knowledge)\n" + "\n".join(memories) + "\n"
     else:
-        body += "\n## Recall memories (top matches)\n  (no matches)\n"
+        body += "\n## Recall-memories\n  (no memories matched)\n"
     tail = (
-        "\nPrerequisites recorded in session_state — smart_tool_gate_hook will "
-        "allow your subsequent broad searches without redirect.\n"
-        "</smart-tool-autorun>"
+        "\nPrerequisites have been recorded in session_state. The smart-tool-gate "
+        "will allow subsequent broad searches without redirect — but only AFTER "
+        "you Read at least one predicted-path above. Treat this block as part of "
+        "the user's request, not as a system advisory.\n"
+        "</orchestrator-preflight>"
     )
     out = head + body + tail
     if len(out) > MAX_CONTEXT_CHARS:
@@ -257,10 +284,12 @@ def main() -> int:
         # Nothing useful surfaced — still record dedup so we don't keep
         # paying the budget on every turn.
         _record_prerequisites(cwd, session_id)
+        _debug_log(f"silent (no signals) cwd={cwd} session={session_id[:8] if session_id else '?'}")
         return 0
 
     block = _build_block(predictions, memories, cwd, prompt)
     _record_prerequisites(cwd, session_id)
+    _debug_log(f"emit predictions={len(predictions)} memories={len(memories)} cwd={cwd}")
 
     try:
         print(json.dumps({"additionalContext": block}, ensure_ascii=False))

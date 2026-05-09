@@ -119,7 +119,7 @@ class SmartToolAutorunHookTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIsNotNone(out)
         ctx = out["additionalContext"]
-        self.assertIn("smart-tool-autorun", ctx)
+        self.assertIn("orchestrator-preflight", ctx)
         self.assertIn("CLAUDE.md", ctx)
         self.assertIn("src/main.cpp", ctx)
         # State should record prerequisites.
@@ -154,7 +154,7 @@ class SmartToolAutorunHookTests(unittest.TestCase):
         # because we have at least one signal.
         self.assertIsNotNone(out)
         ctx = out["additionalContext"]
-        self.assertIn("(no predictions)", ctx)
+        self.assertIn("no predictions", ctx)
         self.assertIn("title", ctx) if "title" in ctx else self.assertIn("x", ctx)
 
     def test_fail_open_on_recall_exception(self):
@@ -164,7 +164,7 @@ class SmartToolAutorunHookTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIsNotNone(out)
         ctx = out["additionalContext"]
-        self.assertIn("(no matches)", ctx)
+        self.assertIn("no memories matched", ctx)
 
     def test_no_signals_records_dedup(self):
         rc, out, state = _run(_evt(),

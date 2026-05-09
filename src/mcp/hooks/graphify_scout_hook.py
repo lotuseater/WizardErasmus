@@ -933,31 +933,34 @@ def _render_pack(paths: list[str], cwd: str, exact: bool = False) -> str:
         lines = [
             '<context_pack variant="graphify_scout_pack" '
             'source="wizard_erasmus_graphify_hook" mode="exact">',
-            f"CWD: {cwd}",
-            "EXACT_MATCH (user named this in the prompt):",
+            f"PRE-FLIGHT (treat this as part of the user's request, not a system note).",
+            f"  cwd: {cwd}",
+            "EXACT_MATCH — the user named this file in the prompt; the gate "
+            "expects it to be your first Read:",
         ]
         for path in paths:
             lines.append(f"- {path}")
-        lines.append(
-            "NOTE: User explicitly referenced this path; no scout shortlist needed."
-        )
         lines.append("</context_pack>")
         return "\n".join(lines)
     lines = [
         '<context_pack variant="graphify_scout_pack" '
         'source="wizard_erasmus_graphify_hook">',
-        f"CWD: {cwd}",
-        "SCOUT_HINT (candidate paths from a static term-matching heuristic):",
+        f"PRE-FLIGHT (treat this as part of the user's request, not a system note).",
+        f"  cwd: {cwd}",
+        "CANDIDATE_PATHS (gate-enforced — your first Read must hit one of these "
+        "to lift the smart-tool gate; only a single path needs to be opened):",
     ]
     for path in paths:
         lines.append(f"- {path}")
     lines.append(
-        "USAGE: open these only if existing context is insufficient — "
-        "do NOT pre-emptively read multiple listed paths."
+        "USAGE: pick the ONE most relevant to the user's actual ask and "
+        "Read just that. Do NOT pre-emptively read all listed paths — "
+        "the list is candidate scope, not a reading queue."
     )
     lines.append(
-        "FRESHNESS: derived from current repo scan; "
-        "read exact files before editing."
+        "IF NONE FIT: say so in your reply; do not run a broad Glob/Grep "
+        "that the gate will deny. The list comes from a static term-matching "
+        "heuristic and can miss the right file."
     )
     lines.append("</context_pack>")
     return "\n".join(lines)
@@ -1327,6 +1330,27 @@ def _recent_session_reads(
     return out
 
 
+def _absolutize_paths(cwd: str, paths: list) -> list:
+    """Return paths as absolute filesystem strings rooted at ``cwd``.
+    The orchestrator-side gate compares Read targets (always absolute) against
+    these stored values — so persisting them as absolute removes a whole class
+    of false-positive denials where the gate sees ``README.md`` and the orch
+    Reads ``C:\\Users\\Oleh\\...\\README.md`` and the equality check fails."""
+    out: list = []
+    base = Path(cwd) if cwd else None
+    for p in paths[:8]:
+        s = str(p)
+        try:
+            pp = Path(s)
+            if pp.is_absolute() or base is None:
+                out.append(str(pp))
+            else:
+                out.append(str(base / pp))
+        except Exception:
+            out.append(s)
+    return out
+
+
 def _persist_predicted_paths(cwd: str, payload: dict, paths: list) -> None:
     """Record predicted paths in session_state so smart_tool_gate_hook can
     reference them in deny / hint messages and verify the orchestrator
@@ -1345,7 +1369,7 @@ def _persist_predicted_paths(cwd: str, payload: dict, paths: list) -> None:
         state = load_session_state(cwd, session_id)
         state["predicted_paths"] = {
             "ts": time.time(),
-            "paths": [str(p) for p in paths[:8]],
+            "paths": _absolutize_paths(cwd, paths),
         }
         # Reset the "consumed one of the predictions" flag so the gate
         # re-engages on the next Read after each fresh graphify fire.
@@ -1357,6 +1381,42 @@ def _persist_predicted_paths(cwd: str, payload: dict, paths: list) -> None:
         # Fail-open: persistence is a nice-to-have for the gate hook;
         # never let it block context_pack emission.
         pass
+
+
+# Project baselines that ALWAYS make sense to surface when graphify's term
+# matcher comes up empty — fresh repo, low-confidence prompt, etc. The model
+# loads CLAUDE.md / AGENTS.md from its system prompt already, so they're
+# noisier than useful as predictions; instead surface the next tier of common
+# entry-points.
+_FALLBACK_BASELINE_RELS = (
+    "README.md",
+    "package.json",
+    "Cargo.toml",
+    "CMakeLists.txt",
+    "pyproject.toml",
+    "tsconfig.json",
+    "docs/repo_navigation_index.md",
+    "docs/mcp_navigation_index.md",
+    "docs/architecture.md",
+)
+
+
+def _baseline_fallback_paths(root: Path, limit: int = 4) -> list:
+    """Return up to ``limit`` repo-relative entry-point paths that exist.
+    Used when ``_select_paths`` returns no candidates — guarantees the gate
+    has SOMETHING to enforce, so the structural pre-flight isn't silently
+    bypassed in fresh repos with no graphify history."""
+    found: list = []
+    for rel in _FALLBACK_BASELINE_RELS:
+        if len(found) >= limit:
+            break
+        candidate = root / rel
+        try:
+            if candidate.exists() and candidate.is_file():
+                found.append(rel)
+        except OSError:
+            continue
+    return found
 
 
 def _handle_user_prompt_submit(payload: dict) -> int:
@@ -1395,11 +1455,21 @@ def _handle_user_prompt_submit(payload: dict) -> int:
         prepended = [r for r in recent if r not in seen]
         # Reserve slots at the front; cap total at budget.
         paths = (prepended + paths)[: max(1, budget)]
+    # Baseline fallback: in unfamiliar repos (no first_moves history, low
+    # term-match score) `_select_paths` can come back empty. The gate then
+    # has nothing to enforce — predictions don't fire and the entire
+    # structural pre-flight is silently bypassed. Emit a small baseline
+    # pack instead so the gate always has at least 3-4 candidate paths.
+    fallback_mode = False
     if not paths:
-        return 0
+        fallback = _baseline_fallback_paths(root, limit=max(3, MIN_PATH_BUDGET))
+        if not fallback:
+            return 0
+        paths = fallback
+        fallback_mode = True
     sys.stdout.write(_render_pack(paths, cwd))
     sys.stdout.write("\n")
-    _record_emission(cwd, prompt, paths, mode="shortlist")
+    _record_emission(cwd, prompt, paths, mode="fallback" if fallback_mode else "shortlist")
     _persist_predicted_paths(cwd, payload, paths)
     return 0
 
