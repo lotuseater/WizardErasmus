@@ -1020,6 +1020,52 @@ def test_anaphora_boost_prepends_recent_reads(tmp_path: Path) -> None:
     assert listed[0] == "src/auth/login.py", listed
 
 
+def test_anaphora_boost_picks_up_edit_calls(tmp_path: Path) -> None:
+    # Edit / Write are stronger anaphora signals than Read — when the
+    # user says "test it" / "improve the feature", the file under
+    # ACTIVE MODIFICATION is more likely the referent than a file merely
+    # read for context. Verify Edit-shaped tool_use blocks get extracted
+    # alongside Read.
+    repo = _make_repo(
+        tmp_path / "repo",
+        {"src/mcp/hooks/graphify_scout_hook.py": "# the feature under edit"},
+    )
+    transcript = tmp_path / "session.jsonl"
+    rows = [
+        json.dumps({"type": "user", "message": {"content": [
+            {"type": "text", "text": "earlier prompt"}
+        ]}}),
+        json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Edit", "input": {
+                "file_path": "src/mcp/hooks/graphify_scout_hook.py",
+                "old_string": "x", "new_string": "y",
+            }}
+        ]}}),
+    ]
+    transcript.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    payload = {
+        "prompt": "now test the feature on a real task",
+        "cwd": str(repo),
+        "transcript_path": str(transcript),
+    }
+    env = os.environ.copy()
+    env.pop("WIZARD_GRAPHIFY_SCOUT", None)
+    proc = subprocess.run(
+        [sys.executable, str(HOOK)],
+        input=json.dumps(payload),
+        capture_output=True, text=True, env=env, timeout=15,
+    )
+    assert proc.returncode == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in proc.stdout.splitlines()
+        if line.startswith("- ")
+    ]
+    # The recently-edited file should be slot 1 — anaphora boost picks
+    # it up via the Edit tool_use block.
+    assert listed and listed[0] == "src/mcp/hooks/graphify_scout_hook.py", listed
+
+
 def test_anaphora_boost_no_transcript_path(tmp_path: Path) -> None:
     # When transcript_path is absent (e.g. `claude -p` runs without
     # session persistence), the hook must continue to work normally —

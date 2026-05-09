@@ -1233,19 +1233,28 @@ _TRANSCRIPT_TAIL_BYTES = 65536  # cap tail read to ~64 KB; one turn fits
 _TRANSCRIPT_RECENT_LIMIT = 2  # how many recent Read paths to prepend
 
 
+_ANAPHORA_TOOL_NAMES = frozenset({"Read", "Edit", "Write", "MultiEdit",
+                                  "NotebookEdit"})
+
+
 def _recent_session_reads(
     transcript_path: str | None, root: Path, limit: int
 ) -> list[str]:
     """Tail the session JSONL transcript and return up to ``limit`` file
-    paths the model recently passed to Read, most-recent first. Used to
-    let anaphoric / follow-up prompts ("test it", "now improve that")
-    inherit the prior turn's filenames — the hook is otherwise stateless
-    and cannot resolve pronouns from prompt content alone.
+    paths the model has recently touched (Read / Edit / Write /
+    MultiEdit / NotebookEdit), most-recent first. Used to let anaphoric
+    / follow-up prompts ("test it", "improve the feature", "now run
+    that") inherit the file the model was just working on — the hook is
+    otherwise stateless and cannot resolve pronouns from prompt content
+    alone. Edit/Write are stronger signals than Read because they
+    indicate the model is *modifying* the file (what the user means by
+    "it" is more likely the file under active modification than a file
+    that was merely read for context).
 
     Bounded: only the last ``_TRANSCRIPT_TAIL_BYTES`` of the file are
     parsed, only entries from the most-recent assistant turn that
-    actually contains Reads are surfaced, and only paths that resolve to
-    a real file under ``root`` are returned. Fail-open: any error
+    actually contains touches are surfaced, and only paths that resolve
+    to a real file under ``root`` are returned. Fail-open: any error
     returns an empty list and the rest of the scoring proceeds normally.
     """
     if not transcript_path or limit <= 0:
@@ -1284,13 +1293,13 @@ def _recent_session_reads(
         content = (obj.get("message") or {}).get("content") or []
         if not isinstance(content, list):
             continue
-        any_read_in_turn = False
+        any_touch_in_turn = False
         for block in content:
             if not isinstance(block, dict):
                 continue
             if block.get("type") != "tool_use":
                 continue
-            if (block.get("name") or "") != "Read":
+            if (block.get("name") or "") not in _ANAPHORA_TOOL_NAMES:
                 continue
             inp = block.get("input") or {}
             fp = inp.get("file_path") or inp.get("path") or ""
@@ -1309,11 +1318,11 @@ def _recent_session_reads(
                 continue
             out.append(rel)
             seen.add(rel)
-            any_read_in_turn = True
+            any_touch_in_turn = True
             if len(out) >= limit:
                 return out
-        if any_read_in_turn:
-            # Only surface from the most-recent turn that has Reads.
+        if any_touch_in_turn:
+            # Only surface from the most-recent turn that touched files.
             return out
     return out
 
