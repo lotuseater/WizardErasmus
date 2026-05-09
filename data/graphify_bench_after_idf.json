@@ -1,0 +1,1030 @@
+{
+  "phase": "after_idf",
+  "started_at": 1778293890,
+  "elapsed_seconds": 1516.9,
+  "rows": [
+    {
+      "label": "wizard_broad_discovery",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus",
+      "prompt": "Find three audit tools in this repo. Output path: one-line summary.",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 50.64,
+        "input_tokens": 8,
+        "output_tokens": 934,
+        "cache_read": 125801,
+        "cache_creation": 68980,
+        "cost_usd": 0.5174155,
+        "num_turns": 6,
+        "tool_uses": 5,
+        "result_chars": 328
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 52.55,
+        "input_tokens": 8,
+        "output_tokens": 884,
+        "cache_read": 141505,
+        "cache_creation": 44180,
+        "cost_usd": 0.3690175,
+        "num_turns": 6,
+        "tool_uses": 5,
+        "result_chars": 387
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 50.64,
+          "with": 52.55,
+          "delta": 1.9099999999999966,
+          "pct": 3.8
+        },
+        "input_tokens": {
+          "without": 8,
+          "with": 8,
+          "delta": 0,
+          "pct": 0.0
+        },
+        "output_tokens": {
+          "without": 934,
+          "with": 884,
+          "delta": -50,
+          "pct": -5.4
+        },
+        "cache_read": {
+          "without": 125801,
+          "with": 141505,
+          "delta": 15704,
+          "pct": 12.5
+        },
+        "cache_creation": {
+          "without": 68980,
+          "with": 44180,
+          "delta": -24800,
+          "pct": -36.0
+        },
+        "tool_uses": {
+          "without": 5,
+          "with": 5,
+          "delta": 0,
+          "pct": 0.0
+        },
+        "num_turns": {
+          "without": 6,
+          "with": 6,
+          "delta": 0,
+          "pct": 0.0
+        },
+        "result_chars": {
+          "without": 328,
+          "with": 387,
+          "delta": 59,
+          "pct": 18.0
+        },
+        "cost_usd": {
+          "without": 0.5174155,
+          "with": 0.3690175,
+          "delta": -0.14839800000000003,
+          "pct": -28.7
+        }
+      }
+    },
+    {
+      "label": "wizard_exploration_tour",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus",
+      "prompt": "Give me a tour of this repo \u2014 what are the main components?",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 84.48,
+        "input_tokens": 13,
+        "output_tokens": 2441,
+        "cache_read": 213798,
+        "cache_creation": 50345,
+        "cost_usd": 0.48264524999999997,
+        "num_turns": 11,
+        "tool_uses": 9,
+        "result_chars": 2690
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 78.53,
+        "input_tokens": 7,
+        "output_tokens": 1712,
+        "cache_read": 81460,
+        "cache_creation": 41597,
+        "cost_usd": 0.34354625,
+        "num_turns": 4,
+        "tool_uses": 3,
+        "result_chars": 2684
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 84.48,
+          "with": 78.53,
+          "delta": -5.950000000000003,
+          "pct": -7.0
+        },
+        "input_tokens": {
+          "without": 13,
+          "with": 7,
+          "delta": -6,
+          "pct": -46.2
+        },
+        "output_tokens": {
+          "without": 2441,
+          "with": 1712,
+          "delta": -729,
+          "pct": -29.9
+        },
+        "cache_read": {
+          "without": 213798,
+          "with": 81460,
+          "delta": -132338,
+          "pct": -61.9
+        },
+        "cache_creation": {
+          "without": 50345,
+          "with": 41597,
+          "delta": -8748,
+          "pct": -17.4
+        },
+        "tool_uses": {
+          "without": 9,
+          "with": 3,
+          "delta": -6,
+          "pct": -66.7
+        },
+        "num_turns": {
+          "without": 11,
+          "with": 4,
+          "delta": -7,
+          "pct": -63.6
+        },
+        "result_chars": {
+          "without": 2690,
+          "with": 2684,
+          "delta": -6,
+          "pct": -0.2
+        },
+        "cost_usd": {
+          "without": 0.48264524999999997,
+          "with": 0.34354625,
+          "delta": -0.13909899999999997,
+          "pct": -28.8
+        }
+      }
+    },
+    {
+      "label": "wizard_entry_point",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus",
+      "prompt": "What is the entry point for this codebase?",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 38.51,
+        "input_tokens": 7,
+        "output_tokens": 532,
+        "cache_read": 84756,
+        "cache_creation": 39764,
+        "cost_usd": 0.304238,
+        "num_turns": 2,
+        "tool_uses": 1,
+        "result_chars": 842
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 72.19,
+        "input_tokens": 7,
+        "output_tokens": 529,
+        "cache_read": 81730,
+        "cache_creation": 36730,
+        "cost_usd": 0.2836875,
+        "num_turns": 2,
+        "tool_uses": 1,
+        "result_chars": 865
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 38.51,
+          "with": 72.19,
+          "delta": 33.68,
+          "pct": 87.5
+        },
+        "input_tokens": {
+          "without": 7,
+          "with": 7,
+          "delta": 0,
+          "pct": 0.0
+        },
+        "output_tokens": {
+          "without": 532,
+          "with": 529,
+          "delta": -3,
+          "pct": -0.6
+        },
+        "cache_read": {
+          "without": 84756,
+          "with": 81730,
+          "delta": -3026,
+          "pct": -3.6
+        },
+        "cache_creation": {
+          "without": 39764,
+          "with": 36730,
+          "delta": -3034,
+          "pct": -7.6
+        },
+        "tool_uses": {
+          "without": 1,
+          "with": 1,
+          "delta": 0,
+          "pct": 0.0
+        },
+        "num_turns": {
+          "without": 2,
+          "with": 2,
+          "delta": 0,
+          "pct": 0.0
+        },
+        "result_chars": {
+          "without": 842,
+          "with": 865,
+          "delta": 23,
+          "pct": 2.7
+        },
+        "cost_usd": {
+          "without": 0.304238,
+          "with": 0.2836875,
+          "delta": -0.020550500000000027,
+          "pct": -6.8
+        }
+      }
+    },
+    {
+      "label": "wizard_how_does",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus",
+      "prompt": "How does the hook system in this repo work?",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 211.75,
+        "input_tokens": 1496,
+        "output_tokens": 3563,
+        "cache_read": 456396,
+        "cache_creation": 77463,
+        "cost_usd": 0.80889675,
+        "num_turns": 11,
+        "tool_uses": 10,
+        "result_chars": 4345
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 112.09,
+        "input_tokens": 21,
+        "output_tokens": 2932,
+        "cache_read": 346282,
+        "cache_creation": 55721,
+        "cost_usd": 0.59480225,
+        "num_turns": 8,
+        "tool_uses": 7,
+        "result_chars": 4456
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 211.75,
+          "with": 112.09,
+          "delta": -99.66,
+          "pct": -47.1
+        },
+        "input_tokens": {
+          "without": 1496,
+          "with": 21,
+          "delta": -1475,
+          "pct": -98.6
+        },
+        "output_tokens": {
+          "without": 3563,
+          "with": 2932,
+          "delta": -631,
+          "pct": -17.7
+        },
+        "cache_read": {
+          "without": 456396,
+          "with": 346282,
+          "delta": -110114,
+          "pct": -24.1
+        },
+        "cache_creation": {
+          "without": 77463,
+          "with": 55721,
+          "delta": -21742,
+          "pct": -28.1
+        },
+        "tool_uses": {
+          "without": 10,
+          "with": 7,
+          "delta": -3,
+          "pct": -30.0
+        },
+        "num_turns": {
+          "without": 11,
+          "with": 8,
+          "delta": -3,
+          "pct": -27.3
+        },
+        "result_chars": {
+          "without": 4345,
+          "with": 4456,
+          "delta": 111,
+          "pct": 2.6
+        },
+        "cost_usd": {
+          "without": 0.80889675,
+          "with": 0.59480225,
+          "delta": -0.21409450000000008,
+          "pct": -26.5
+        }
+      }
+    },
+    {
+      "label": "wizard_narrow_file",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus",
+      "prompt": "Summarise dist/graphify-scout-hook/graphify_scout_hook.py.",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 90.78,
+        "input_tokens": 11,
+        "output_tokens": 2419,
+        "cache_read": 362692,
+        "cache_creation": 63986,
+        "cost_usd": 0.6417885,
+        "num_turns": 6,
+        "tool_uses": 5,
+        "result_chars": 3497
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 54.38,
+        "input_tokens": 7,
+        "output_tokens": 1530,
+        "cache_read": 81631,
+        "cache_creation": 57225,
+        "cost_usd": 0.43675674999999997,
+        "num_turns": 2,
+        "tool_uses": 1,
+        "result_chars": 2749
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 90.78,
+          "with": 54.38,
+          "delta": -36.4,
+          "pct": -40.1
+        },
+        "input_tokens": {
+          "without": 11,
+          "with": 7,
+          "delta": -4,
+          "pct": -36.4
+        },
+        "output_tokens": {
+          "without": 2419,
+          "with": 1530,
+          "delta": -889,
+          "pct": -36.8
+        },
+        "cache_read": {
+          "without": 362692,
+          "with": 81631,
+          "delta": -281061,
+          "pct": -77.5
+        },
+        "cache_creation": {
+          "without": 63986,
+          "with": 57225,
+          "delta": -6761,
+          "pct": -10.6
+        },
+        "tool_uses": {
+          "without": 5,
+          "with": 1,
+          "delta": -4,
+          "pct": -80.0
+        },
+        "num_turns": {
+          "without": 6,
+          "with": 2,
+          "delta": -4,
+          "pct": -66.7
+        },
+        "result_chars": {
+          "without": 3497,
+          "with": 2749,
+          "delta": -748,
+          "pct": -21.4
+        },
+        "cost_usd": {
+          "without": 0.6417885,
+          "with": 0.43675674999999997,
+          "delta": -0.20503175,
+          "pct": -31.9
+        }
+      }
+    },
+    {
+      "label": "wizard_bare_symbol_canary",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus",
+      "prompt": "run_pipeline_kernel_mode",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 126.9,
+        "input_tokens": 13,
+        "output_tokens": 4549,
+        "cache_read": 484413,
+        "cache_creation": 49968,
+        "cost_usd": 0.6682965,
+        "num_turns": 8,
+        "tool_uses": 7,
+        "result_chars": 393
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 144.73,
+        "input_tokens": 31,
+        "output_tokens": 5232,
+        "cache_read": 724809,
+        "cache_creation": 54152,
+        "cost_usd": 0.8318095000000001,
+        "num_turns": 11,
+        "tool_uses": 10,
+        "result_chars": 1426
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 126.9,
+          "with": 144.73,
+          "delta": 17.829999999999984,
+          "pct": 14.1
+        },
+        "input_tokens": {
+          "without": 13,
+          "with": 31,
+          "delta": 18,
+          "pct": 138.5
+        },
+        "output_tokens": {
+          "without": 4549,
+          "with": 5232,
+          "delta": 683,
+          "pct": 15.0
+        },
+        "cache_read": {
+          "without": 484413,
+          "with": 724809,
+          "delta": 240396,
+          "pct": 49.6
+        },
+        "cache_creation": {
+          "without": 49968,
+          "with": 54152,
+          "delta": 4184,
+          "pct": 8.4
+        },
+        "tool_uses": {
+          "without": 7,
+          "with": 10,
+          "delta": 3,
+          "pct": 42.9
+        },
+        "num_turns": {
+          "without": 8,
+          "with": 11,
+          "delta": 3,
+          "pct": 37.5
+        },
+        "result_chars": {
+          "without": 393,
+          "with": 1426,
+          "delta": 1033,
+          "pct": 262.8
+        },
+        "cost_usd": {
+          "without": 0.6682965,
+          "with": 0.8318095000000001,
+          "delta": 0.16351300000000013,
+          "pct": 24.5
+        }
+      }
+    },
+    {
+      "label": "serial_broad_discovery",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown",
+      "prompt": "Find three audit tools in this repo. Output path: one-line summary.",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 31.74,
+        "input_tokens": 7,
+        "output_tokens": 232,
+        "cache_read": 69075,
+        "cache_creation": 22595,
+        "cost_usd": 0.18159124999999998,
+        "num_turns": 2,
+        "tool_uses": 1,
+        "result_chars": 248
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 40.95,
+        "input_tokens": 13,
+        "output_tokens": 806,
+        "cache_read": 118059,
+        "cache_creation": 25671,
+        "cost_usd": 0.23968825,
+        "num_turns": 5,
+        "tool_uses": 4,
+        "result_chars": 502
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 31.74,
+          "with": 40.95,
+          "delta": 9.210000000000004,
+          "pct": 29.0
+        },
+        "input_tokens": {
+          "without": 7,
+          "with": 13,
+          "delta": 6,
+          "pct": 85.7
+        },
+        "output_tokens": {
+          "without": 232,
+          "with": 806,
+          "delta": 574,
+          "pct": 247.4
+        },
+        "cache_read": {
+          "without": 69075,
+          "with": 118059,
+          "delta": 48984,
+          "pct": 70.9
+        },
+        "cache_creation": {
+          "without": 22595,
+          "with": 25671,
+          "delta": 3076,
+          "pct": 13.6
+        },
+        "tool_uses": {
+          "without": 1,
+          "with": 4,
+          "delta": 3,
+          "pct": 300.0
+        },
+        "num_turns": {
+          "without": 2,
+          "with": 5,
+          "delta": 3,
+          "pct": 150.0
+        },
+        "result_chars": {
+          "without": 248,
+          "with": 502,
+          "delta": 254,
+          "pct": 102.4
+        },
+        "cost_usd": {
+          "without": 0.18159124999999998,
+          "with": 0.23968825,
+          "delta": 0.05809700000000001,
+          "pct": 32.0
+        }
+      }
+    },
+    {
+      "label": "serial_exploration_tour",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown",
+      "prompt": "Give me a tour of this repo \u2014 what are the main components?",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 62.45,
+        "input_tokens": 14,
+        "output_tokens": 1955,
+        "cache_read": 208567,
+        "cache_creation": 29471,
+        "cost_usd": 0.33742225,
+        "num_turns": 8,
+        "tool_uses": 6,
+        "result_chars": 2359
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 64.92,
+        "input_tokens": 20,
+        "output_tokens": 2144,
+        "cache_read": 272045,
+        "cache_creation": 33721,
+        "cost_usd": 0.40047875,
+        "num_turns": 8,
+        "tool_uses": 6,
+        "result_chars": 2462
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 62.45,
+          "with": 64.92,
+          "delta": 2.469999999999999,
+          "pct": 4.0
+        },
+        "input_tokens": {
+          "without": 14,
+          "with": 20,
+          "delta": 6,
+          "pct": 42.9
+        },
+        "output_tokens": {
+          "without": 1955,
+          "with": 2144,
+          "delta": 189,
+          "pct": 9.7
+        },
+        "cache_read": {
+          "without": 208567,
+          "with": 272045,
+          "delta": 63478,
+          "pct": 30.4
+        },
+        "cache_creation": {
+          "without": 29471,
+          "with": 33721,
+          "delta": 4250,
+          "pct": 14.4
+        },
+        "tool_uses": {
+          "without": 6,
+          "with": 6,
+          "delta": 0,
+          "pct": 0.0
+        },
+        "num_turns": {
+          "without": 8,
+          "with": 8,
+          "delta": 0,
+          "pct": 0.0
+        },
+        "result_chars": {
+          "without": 2359,
+          "with": 2462,
+          "delta": 103,
+          "pct": 4.4
+        },
+        "cost_usd": {
+          "without": 0.33742225,
+          "with": 0.40047875,
+          "delta": 0.06305650000000002,
+          "pct": 18.7
+        }
+      }
+    },
+    {
+      "label": "serial_entry_point",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown",
+      "prompt": "What is the entry point for this codebase?",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 30.22,
+        "input_tokens": 7,
+        "output_tokens": 762,
+        "cache_read": 69884,
+        "cache_creation": 24003,
+        "cost_usd": 0.20404575,
+        "num_turns": 3,
+        "tool_uses": 2,
+        "result_chars": 650
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 23.1,
+        "input_tokens": 7,
+        "output_tokens": 503,
+        "cache_read": 70230,
+        "cache_creation": 25355,
+        "cost_usd": 0.20619375,
+        "num_turns": 2,
+        "tool_uses": 1,
+        "result_chars": 678
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 30.22,
+          "with": 23.1,
+          "delta": -7.119999999999997,
+          "pct": -23.6
+        },
+        "input_tokens": {
+          "without": 7,
+          "with": 7,
+          "delta": 0,
+          "pct": 0.0
+        },
+        "output_tokens": {
+          "without": 762,
+          "with": 503,
+          "delta": -259,
+          "pct": -34.0
+        },
+        "cache_read": {
+          "without": 69884,
+          "with": 70230,
+          "delta": 346,
+          "pct": 0.5
+        },
+        "cache_creation": {
+          "without": 24003,
+          "with": 25355,
+          "delta": 1352,
+          "pct": 5.6
+        },
+        "tool_uses": {
+          "without": 2,
+          "with": 1,
+          "delta": -1,
+          "pct": -50.0
+        },
+        "num_turns": {
+          "without": 3,
+          "with": 2,
+          "delta": -1,
+          "pct": -33.3
+        },
+        "result_chars": {
+          "without": 650,
+          "with": 678,
+          "delta": 28,
+          "pct": 4.3
+        },
+        "cost_usd": {
+          "without": 0.20404575,
+          "with": 0.20619375,
+          "delta": 0.002148000000000011,
+          "pct": 1.1
+        }
+      }
+    },
+    {
+      "label": "serial_how_does",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown",
+      "prompt": "How does the verify_mar08 parity gate work?",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 88.82,
+        "input_tokens": 1069,
+        "output_tokens": 2683,
+        "cache_read": 341220,
+        "cache_creation": 50560,
+        "cost_usd": 0.55903,
+        "num_turns": 11,
+        "tool_uses": 10,
+        "result_chars": 2490
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 88.98,
+        "input_tokens": 27,
+        "output_tokens": 2918,
+        "cache_read": 356234,
+        "cache_creation": 57449,
+        "cost_usd": 0.61025825,
+        "num_turns": 11,
+        "tool_uses": 10,
+        "result_chars": 3086
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 88.82,
+          "with": 88.98,
+          "delta": 0.1600000000000108,
+          "pct": 0.2
+        },
+        "input_tokens": {
+          "without": 1069,
+          "with": 27,
+          "delta": -1042,
+          "pct": -97.5
+        },
+        "output_tokens": {
+          "without": 2683,
+          "with": 2918,
+          "delta": 235,
+          "pct": 8.8
+        },
+        "cache_read": {
+          "without": 341220,
+          "with": 356234,
+          "delta": 15014,
+          "pct": 4.4
+        },
+        "cache_creation": {
+          "without": 50560,
+          "with": 57449,
+          "delta": 6889,
+          "pct": 13.6
+        },
+        "tool_uses": {
+          "without": 10,
+          "with": 10,
+          "delta": 0,
+          "pct": 0.0
+        },
+        "num_turns": {
+          "without": 11,
+          "with": 11,
+          "delta": 0,
+          "pct": 0.0
+        },
+        "result_chars": {
+          "without": 2490,
+          "with": 3086,
+          "delta": 596,
+          "pct": 23.9
+        },
+        "cost_usd": {
+          "without": 0.55903,
+          "with": 0.61025825,
+          "delta": 0.051228249999999975,
+          "pct": 9.2
+        }
+      }
+    },
+    {
+      "label": "serial_narrow_file",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown",
+      "prompt": "Summarise pipeline_runner.cpp.",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 56.74,
+        "input_tokens": 10,
+        "output_tokens": 1551,
+        "cache_read": 224153,
+        "cache_creation": 41539,
+        "cost_usd": 0.41052025000000003,
+        "num_turns": 5,
+        "tool_uses": 4,
+        "result_chars": 1624
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 42.9,
+        "input_tokens": 7,
+        "output_tokens": 1462,
+        "cache_read": 70068,
+        "cache_creation": 37234,
+        "cost_usd": 0.3043315,
+        "num_turns": 2,
+        "tool_uses": 1,
+        "result_chars": 2983
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 56.74,
+          "with": 42.9,
+          "delta": -13.840000000000003,
+          "pct": -24.4
+        },
+        "input_tokens": {
+          "without": 10,
+          "with": 7,
+          "delta": -3,
+          "pct": -30.0
+        },
+        "output_tokens": {
+          "without": 1551,
+          "with": 1462,
+          "delta": -89,
+          "pct": -5.7
+        },
+        "cache_read": {
+          "without": 224153,
+          "with": 70068,
+          "delta": -154085,
+          "pct": -68.7
+        },
+        "cache_creation": {
+          "without": 41539,
+          "with": 37234,
+          "delta": -4305,
+          "pct": -10.4
+        },
+        "tool_uses": {
+          "without": 4,
+          "with": 1,
+          "delta": -3,
+          "pct": -75.0
+        },
+        "num_turns": {
+          "without": 5,
+          "with": 2,
+          "delta": -3,
+          "pct": -60.0
+        },
+        "result_chars": {
+          "without": 1624,
+          "with": 2983,
+          "delta": 1359,
+          "pct": 83.7
+        },
+        "cost_usd": {
+          "without": 0.41052025000000003,
+          "with": 0.3043315,
+          "delta": -0.10618875000000005,
+          "pct": -25.9
+        }
+      }
+    },
+    {
+      "label": "serial_bare_symbol_canary",
+      "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown",
+      "prompt": "run_pipeline_kernel_mode",
+      "without": {
+        "rc": 0,
+        "wall_seconds": 152.58,
+        "input_tokens": 16,
+        "output_tokens": 6602,
+        "cache_read": 596583,
+        "cache_creation": 40492,
+        "cost_usd": 0.7164965,
+        "num_turns": 14,
+        "tool_uses": 13,
+        "result_chars": 2187
+      },
+      "with": {
+        "rc": 0,
+        "wall_seconds": 92.8,
+        "input_tokens": 17,
+        "output_tokens": 4125,
+        "cache_read": 335716,
+        "cache_creation": 34346,
+        "cost_usd": 0.4857305,
+        "num_turns": 11,
+        "tool_uses": 10,
+        "result_chars": 2507
+      },
+      "deltas": {
+        "wall_seconds": {
+          "without": 152.58,
+          "with": 92.8,
+          "delta": -59.780000000000015,
+          "pct": -39.2
+        },
+        "input_tokens": {
+          "without": 16,
+          "with": 17,
+          "delta": 1,
+          "pct": 6.2
+        },
+        "output_tokens": {
+          "without": 6602,
+          "with": 4125,
+          "delta": -2477,
+          "pct": -37.5
+        },
+        "cache_read": {
+          "without": 596583,
+          "with": 335716,
+          "delta": -260867,
+          "pct": -43.7
+        },
+        "cache_creation": {
+          "without": 40492,
+          "with": 34346,
+          "delta": -6146,
+          "pct": -15.2
+        },
+        "tool_uses": {
+          "without": 13,
+          "with": 10,
+          "delta": -3,
+          "pct": -23.1
+        },
+        "num_turns": {
+          "without": 14,
+          "with": 11,
+          "delta": -3,
+          "pct": -21.4
+        },
+        "result_chars": {
+          "without": 2187,
+          "with": 2507,
+          "delta": 320,
+          "pct": 14.6
+        },
+        "cost_usd": {
+          "without": 0.7164965,
+          "with": 0.4857305,
+          "delta": -0.23076599999999997,
+          "pct": -32.2
+        }
+      }
+    }
+  ],
+  "failed_labels": [],
+  "n_prompts_total": 12,
+  "n_prompts_completed": 12
+}

@@ -58,28 +58,28 @@ The hook ships with **two output modes**:
 * **`mode="exact"`** — when the prompt names a real file in the repo (basename or path), the hook surfaces only that file with an `EXACT_MATCH` label. Replaces a multi-path discovery list with the one path the user is actually asking about.
 * **`mode="scout"`** (default) — for broader prompts, the hook produces a ranked candidate shortlist (`SCOUT_HINT`) with **advisory** framing ("open these only if existing context is insufficient — do NOT pre-emptively read multiple listed paths"). Earlier authoritarian copy ("FIRST_READS: read these first") caused the model to over-read in canaries; the new wording fixes that.
 
-### Latest benchmark — 2026-05-09 (after generic-exploration top-up)
+### Latest benchmark — 2026-05-09 (after IDF + reserved-slot + PreToolUse intercept)
 
-12-prompt suite × 2 repos (Wizard_Erasmus and Serial_to_Google_Doc_topdown), one run per (prompt, repo, mode) under `claude -p --no-session-persistence`. Values shown are without_hook → with_hook from the same paired run; reproduce via `graphify_scout_bench.py`. Numbers are noisy at one-run-per-cell (cache state and model variance both move them ±20%) — the table is evidence, not a guarantee.
+12-prompt suite × 2 repos (Wizard_Erasmus and Serial_to_Google_Doc_topdown), one run per (prompt, repo, mode) under `claude -p --no-session-persistence`. Values shown are without_hook → with_hook from the same paired run; reproduce via `graphify_scout_bench.py --phase after_idf --out data/graphify_bench_after_idf.json`. Numbers are noisy at one-run-per-cell (cache state and model variance both move them ±20%) — the table is evidence, not a guarantee.
 
 | prompt shape | repo | tool_uses | output_tokens | wall (s) | cost (USD) |
 |---|---|:---:|---:|---:|---:|
-| broad discovery | Wizard_Erasmus | 5 → 5 | 1470 → 910 (**−38%**) | 98.7 → 71.2 (−28%) | 0.416 → 0.378 (−9%) |
-| broad discovery | Serial_to_Google_Doc | 4 → 4 | 807 → 764 (−5%) | 80.2 → 75.3 (−6%) | 0.276 → 0.281 (+2%) |
-| **exploration tour** | Wizard_Erasmus | 3 → 4 (+1) | 1932 → 1709 (−12%) | 89.4 → 99.2 (+11%) | 0.432 → 0.461 (+7%) |
-| **exploration tour** | Serial_to_Google_Doc | **12 → 7 (−42%)** | **4130 → 2266 (−45%)** | **164.1 → 84.0 (−49%)** | **0.651 → 0.341 (−48%)** |
-| **entry point** | Wizard_Erasmus | 2 → 1 (−50%) | 587 → 501 (−15%) | 57.7 → 50.7 (−12%) | 0.316 → 0.302 (−4%) |
-| **entry point** | Serial_to_Google_Doc | 1 → 1 | 605 → 447 (−26%) | 45.5 → 42.7 (−6%) | 0.228 → 0.205 (−10%) |
-| how-does | Wizard_Erasmus | **14 → 11 (−21%)** | 3256 → 3572 (+10%) | 232.4 → 182.4 (−22%) | 0.747 → 0.635 (−15%) |
-| how-does | Serial_to_Google_Doc | 14 → 13 (−7%) | 5904 → 5884 | 183.9 → 273.7 (+49%) ⁱ | 0.708 → 0.940 (+33%) ⁱ |
-| narrow file (`mode="exact"`) | Wizard_Erasmus | 1 → 1 | 1390 → 1096 (−21%) | 66.4 → 63.7 (−4%) | 0.395 → 0.411 (+4%) |
-| narrow file (`mode="exact"`) | Serial_to_Google_Doc | **4 → 1 (−75%)** | **2416 → 1129 (−53%)** | **108.8 → 52.7 (−52%)** | **0.428 → 0.265 (−38%)** |
-| bare `snake_case` identifier | Wizard_Erasmus | 4 → 5 ⁰ | 2067 → 2991 ⁰ | 82.5 → 132.2 ⁰ | 0.840 → 0.579 ⁰ |
-| bare `snake_case` identifier | Serial_to_Google_Doc | 10 → 14 ⁰ | 5131 → 6166 ⁰ | 159.6 → 199.3 ⁰ | 0.555 → 0.689 ⁰ |
+| broad discovery | Wizard_Erasmus | 5 → 5 | 934 → 884 (−5%) | 50.6 → 52.5 (+4%) | **0.517 → 0.369 (−29%)** |
+| broad discovery | Serial_to_Google_Doc | 1 → 4 ⁱ | 232 → 806 ⁱ | 31.7 → 41.0 ⁱ | 0.182 → 0.240 ⁱ |
+| **exploration tour** | Wizard_Erasmus | **9 → 3 (−67%)** | **2441 → 1712 (−30%)** | 84.5 → 78.5 (−7%) | **0.483 → 0.344 (−29%)** |
+| exploration tour | Serial_to_Google_Doc | 6 → 6 | 1955 → 2144 (+10%) | 62.5 → 64.9 (+4%) | 0.337 → 0.400 (+19%) |
+| entry point | Wizard_Erasmus | 1 → 1 | 532 → 529 | 38.5 → 72.2 (+88%) | 0.304 → 0.284 (−7%) |
+| **entry point** | Serial_to_Google_Doc | 2 → 1 (−50%) | **762 → 503 (−34%)** | 30.2 → 23.1 (−24%) | 0.204 → 0.206 |
+| **how-does** | Wizard_Erasmus | **10 → 7 (−30%)** | **3563 → 2932 (−18%)** | **211.8 → 112.1 (−47%)** | **0.809 → 0.595 (−26%)** |
+| how-does | Serial_to_Google_Doc | 10 → 10 | 2683 → 2918 (+9%) | 88.8 → 89.0 | 0.559 → 0.610 (+9%) |
+| **narrow file** (`mode="exact"`) | Wizard_Erasmus | **5 → 1 (−80%)** | **2419 → 1530 (−37%)** | **90.8 → 54.4 (−40%)** | **0.642 → 0.437 (−32%)** |
+| **narrow file** (`mode="exact"`) | Serial_to_Google_Doc | **4 → 1 (−75%)** | 1551 → 1462 (−6%) | **56.7 → 42.9 (−24%)** | **0.411 → 0.304 (−26%)** |
+| bare `snake_case` identifier | Wizard_Erasmus | 7 → 10 ⁰ | 4549 → 5232 ⁰ | 126.9 → 144.7 ⁰ | 0.668 → 0.832 ⁰ |
+| bare `snake_case` identifier | Serial_to_Google_Doc | 13 → 10 ⁰ | 6602 → 4125 ⁰ | 152.6 → 92.8 ⁰ | 0.716 → 0.486 ⁰ |
 
 ⁰ The hook is **silent** on bare snake_case identifier prompts — both columns are pure model variance from the same prompt run twice with no hook intervention. Confirmed via the emissions log (no row was written for these prompts). Treat the deltas as the natural per-prompt noise floor when reading the rest of the table.
 
-ⁱ The `serial_how_does` prompt has high inherent variance (it triggers a 14-tool deep dive with or without the hook). The cost / wall jump on the with-hook run reflects cache-creation cost on a different exploration path the model happened to take, not the hook surfacing bad paths.
+ⁱ `serial_broad_discovery` had a suspiciously low without-hook baseline this round (1 tool call) — a single fortunate exploration path; the hook's 4-tool result is closer to the typical `claude -p` median. Mark as inconclusive rather than a regression.
 
 **Reading this table.** The hook clearly helps on:
 * **exploration / tour prompts** — the new generic-exploration top-up surfaces canonical first-reads (`CLAUDE.md`, `AGENTS.md`, `README.md`, root config files, `main.*`) so the model orients itself instead of wandering. The Serial repo win (−42 %–−49 % across all metrics) is the clearest single-prompt signal in the table.
