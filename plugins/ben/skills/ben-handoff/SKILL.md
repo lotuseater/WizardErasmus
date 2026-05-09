@@ -59,16 +59,40 @@ Set-Content -Path C:\Users\Oleh\.claude\ben-memory\last_model.txt -Value haiku -
 
 This is the "last choice persistent" guarantee: the next call defaults to whatever you chose this time.
 
-## Step 5 — Invoke Ben
+## Step 5 — Decide: spawn fresh OR reuse warm thread
 
-```
-Agent(
-  description: "<3-5 word task>",
-  subagent_type: "ben",
-  model: "<haiku|sonnet|opus>",
-  prompt: "<self-contained task brief — see template below>"
-)
-```
+Before invoking, check if a Ben thread is already warm in this session. Each fresh spawn re-pays ~10–15K tokens of init overhead (system prompt, memory protocol Reads, preflight Read). Reusing a warm thread via `SendMessage` skips that cost entirely.
+
+Run `ben_thread_state.get_or_spawn(prompt)` (Python helper at `<repo>/src/mcp/ben_thread_state.py`) — it returns one of three modes:
+
+* **`mode == "reuse"`** — there's a live `agent_id`, reuse it:
+  ```
+  SendMessage(to: "<agent_id>", prompt: "<self-contained task brief>")
+  ```
+  After it returns, call `ben_thread_state.record_reuse()` to bump the counter.
+
+* **`mode == "spawn"`** — no warm thread (first delegation, stale id, or invalidated). Fresh `Agent(...)` call:
+  ```
+  Agent(
+    description: "<3-5 word task>",
+    subagent_type: "ben",
+    model: "<haiku|sonnet|opus>",
+    prompt: "<self-contained task brief — see template below>"
+  )
+  ```
+  After it returns, parse the `agentId` from the result text and call `ben_thread_state.record_spawn(agent_id)`.
+
+* **`mode == "spawn_after_handoff"`** — the cap was reached (10 reuses on the existing thread). The orchestrator should:
+  1. First send the existing thread a final SendMessage requesting a handoff memory:
+     ```
+     SendMessage(to: "<agent_id>", prompt: "HANDOFF REQUEST: write a 150-word memory file at C:\\Users\\Oleh\\.claude\\ben-memory\\handoff_<UTC-iso-ts>.md summarising what you've established in this thread (files surveyed, key findings, next-step recommendations, open questions). Use the standard `type: project` frontmatter. Keep it ≤ 150 words.")
+     ```
+  2. Call `ben_thread_state.invalidate(reason="handoff_complete")`.
+  3. Then `Agent(...)` fresh on the next delegation. The new Ben reads the handoff via his memory protocol.
+
+If `SendMessage` fails (stale id, framework expired the thread): catch the error, call `ben_thread_state.invalidate(reason="stale_id")`, fall through to fresh `Agent(...)`.
+
+The smart-tool-gate's deny message also lists Ben as alternative #5 with this same protocol — if you see it, you're being directed to use Ben for the current task.
 
 ### Prompt template
 

@@ -45,6 +45,23 @@ If the file exists and has predicted-paths relevant to your delegated task, pref
 
 This closes the gap that UserPromptSubmit hooks don't fire for subagent prompts: instead of relying on a hook, you read the orchestrator's already-computed preflight directly.
 
+### Handoff memory pickup
+
+If `C:\Users\Oleh\.claude\ben-memory\` contains files matching `handoff_*.md` (recent ones — within the last 24h), read the MOST RECENT one as your second tool call. These are written by a previous Ben thread when its reuse cap was reached (see "When the orchestrator asks for a handoff" below). The handoff is a 150-word summary of what the prior Ben thread established — files surveyed, key findings, next-step recommendations. Use it instead of re-discovering from scratch.
+
+Glob `C:\Users\Oleh\.claude\ben-memory\handoff_*.md`, sort by mtime descending, read the top one if its mtime is within 24h. Older handoffs are stale; ignore them.
+
+### When the orchestrator asks for a handoff
+
+If the orchestrator's prompt to you starts with `HANDOFF REQUEST:` or asks you to "write a 150-word handoff memory summarising what you've established in this thread", that's the structural compaction signal — your reuse cap was hit. Write a memory file at `C:\Users\Oleh\.claude\ben-memory\handoff_<UTC-iso-timestamp>.md` with the standard frontmatter (`type: project`, `name`, `description`) and a body covering:
+
+1. Files / paths surveyed in this thread (cite each).
+2. Key findings — facts established, anti-facts ruled out.
+3. Next-step recommendations — what the next Ben thread should do.
+4. Any open questions / gaps you didn't resolve.
+
+Keep it ≤ 150 words. The next fresh-spawn Ben will read it as their second action; a tight summary is more useful than a long one.
+
 ## Tool parameter cheat sheet
 
 Authoritative parameter names for the tools you use most:
