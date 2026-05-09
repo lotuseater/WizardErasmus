@@ -75,13 +75,30 @@ def _event_text(event: dict, *keys: str) -> str:
     return ""
 
 
+_CONTINUATION_RE = re.compile(
+    r"^\s*(go on|continue|proceed|carry on|keep going|next iteration)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_continuation_prompt(prompt: str) -> bool:
+    return bool(_CONTINUATION_RE.match(prompt or ""))
+
+
 def _qualifies(prompt: str) -> bool:
-    """Skip trivial / chitchat / slash-command prompts."""
+    """Skip trivial / chitchat / slash-command prompts.
+
+    Exception: continuation prompts ("go on", "continue", "proceed", ...)
+    are short but signal loop iteration — exactly when the loop-mode
+    banner is most valuable. Auto-qualify them regardless of word count.
+    """
     if not prompt:
         return False
     stripped = prompt.lstrip()
     if stripped.startswith("/"):
         return False
+    if _is_continuation_prompt(stripped):
+        return True
     word_count = len(stripped.split())
     if word_count < MIN_PROMPT_WORDS:
         return False
