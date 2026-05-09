@@ -265,6 +265,14 @@ When `_select_paths` detects one of those phrases AND its term-matched shortlist
 
 This is **not** a separate mode — the rendered pack still says `SCOUT_HINT` and follows the same advisory framing. It's just an additional source of candidates for prompts whose own words can't narrow the answer further. Narrow specific prompts (no exploration phrases) are untouched, even when their term-match shortlist is short — for those the floor is doing the right thing.
 
+### Anaphora boost — recently-touched session files
+
+`UserPromptSubmit` payloads from Claude Code include a `transcript_path` field pointing at the session's JSONL transcript. The hook tails the last ~64 KB of that transcript, finds the most-recent assistant turn that contains tool_use blocks for `Read` / `Edit` / `Write` / `MultiEdit` / `NotebookEdit`, and prepends up to 2 of those file paths to the `SCOUT_HINT` pack.
+
+This is what makes follow-up prompts work — `"now test it"` / `"improve the feature"` / `"run that again"` would otherwise have no way to inherit the file the model was just working on (the hook sees only the current prompt + cwd; it cannot resolve pronouns from prompt content alone). Edit/Write are stronger signals than Read because they indicate the model is *modifying* the file, which is more likely the user's referent than a file merely read for context.
+
+Limitations: only fires when `transcript_path` is provided (so `claude -p --no-session-persistence` benchmark runs do not exercise it). Bounded to the most-recent assistant turn — older history is intentionally ignored to keep the boost relevant to "what we just did", not "what we did half an hour ago".
+
 ### PreToolUse intercept — entry-point hint on `Glob`/`Grep`/`Agent`
 
 When the model is about to scan the repo with `Glob` or `Grep`, or dispatch an `Agent` subagent, this same hook fires (in `PreToolUse` mode) and injects the canonical first-reads as `additionalContext`. This is what makes the entry-point list available even when the user's prompt didn't mention "tour" / "overview" / "entry point" — it routes the model toward "Read CLAUDE.md" instead of "Glob src/**" right out of the gate, regardless of how the user phrased their question.
