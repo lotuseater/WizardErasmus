@@ -121,8 +121,12 @@ def _print_summary(rows: list[dict]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--phase", required=True, choices=("baseline", "after"),
-                        help="Tag for this run; used inside the output JSON.")
+    parser.add_argument("--phase", required=True,
+                        help="Free-form tag for this run; used inside the "
+                             "output JSON. Conventional values are "
+                             "'baseline' and 'after', but any string works "
+                             "(e.g. 'after_idf') so multiple post-change "
+                             "rounds can coexist on disk.")
     parser.add_argument("--out", type=Path, required=True,
                         help="Aggregated report destination (JSON).")
     parser.add_argument("--only", default=None,
