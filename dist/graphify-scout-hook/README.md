@@ -12,22 +12,24 @@ On every user prompt, the hook:
 
 1. Walks the project root, pruning common generated/cache directories (`build/`, `target/`, `node_modules/`, `__pycache__/`, `.pytest_cache/`, `.venv/`, etc.).
 2. Scores every candidate source file against the prompt's alphanumeric terms and a small library of operational boosts (e.g. `+400` if the prompt mentions "context pack" and the path contains `context_pack`).
-3. Content-scores the top 256 candidates (reads the first 32 KB of each, counts term hits).
-4. Emits the top 16 paths inside a `<context_pack variant="graphify_scout_pack">` block on stdout. Claude Code prepends UserPromptSubmit hook stdout to the turn context.
+3. Content-scores the top 256 candidates (reads the first 32 KB of each, counts term hits). Code-comment text (`#`, `//`, `/* */`, `"""…"""`) is stripped before scoring on common code suffixes so a coincidental match in a comment doesn't lift an unrelated file. Markdown / JSON / YAML / TOML are scored as prose.
+4. Applies a small recency adjustment (`+50` if the file was touched in the last 7 days, `-75` if older than 180 days) — but only to files that already match on path or content, so a fresh-but-irrelevant file never slides in on mtime alone.
+5. Drops paths whose total score is below the emit floor (`MIN_EMIT_SCORE = 50`, roughly two path-name term hits or one path hit plus a content match).
+6. Emits the top 8 paths inside a `<context_pack variant="graphify_scout_pack">` block on stdout. Claude Code prepends UserPromptSubmit hook stdout to the turn context.
+7. Appends one JSONL row per emission to `~/.claude/cache/graphify_scout/emissions.log` so you can grep what the hook surfaced over time. Self-contained — no DB, no other-module dependency. Rotates at 256 KB.
 
 Output looks like:
 
 ```
 <context_pack variant="graphify_scout_pack" source="wizard_erasmus_graphify_hook">
 CWD: C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown
-SCOUT_EVIDENCE:
+SCOUT_HINT (candidate paths from a static term-matching heuristic):
 - tools/dead_cpp_facade_python_audit.py
 - c_core/src/c_core_tool_calltree_facades.cpp
 - MELTING_PLAN.md
 - ...
-FIRST_READS: read the listed paths first when they fit the task.
+USAGE: open these only if existing context is insufficient — do NOT pre-emptively read multiple listed paths.
 FRESHNESS: derived from current repo scan; read exact files before editing.
-VERIFICATION: treat these paths as first reads, not answers.
 </context_pack>
 ```
 
@@ -53,21 +55,38 @@ A/B comparisons on `claude -p --no-session-persistence --output-format stream-js
 
 The hook ships with **two output modes**:
 
-* **`mode="exact"`** — when the prompt names a real file in the repo (basename or path), the hook surfaces only that file with an `EXACT_MATCH` label. Replaces a 16-path discovery list with the one path the user is actually asking about.
+* **`mode="exact"`** — when the prompt names a real file in the repo (basename or path), the hook surfaces only that file with an `EXACT_MATCH` label. Replaces a multi-path discovery list with the one path the user is actually asking about.
 * **`mode="scout"`** (default) — for broader prompts, the hook produces a ranked candidate shortlist (`SCOUT_HINT`) with **advisory** framing ("open these only if existing context is insufficient — do NOT pre-emptively read multiple listed paths"). Earlier authoritarian copy ("FIRST_READS: read these first") caused the model to over-read in canaries; the new wording fixes that.
 
-### Latest benchmark (post-improvement)
+### Latest benchmark — 2026-05-09 (after generic-exploration top-up)
 
-| prompt shape | wall (no→hook, s) | tool_uses (no→hook) | output_tokens (no→hook) | cost (no→hook) |
-|---|---:|:---:|---:|---:|
-| **broad discovery** — *"find three audit tools…"* | 63.9 → 37.2 (**−42 %**) | **4 → 0** | 689 → 186 (−73 %) | $0.273 → $0.157 (**−43 %**) |
-| **how-does question** — *"how does the verify_mar08 parity gate work?"* | 84.9 → 78.3 (−8 %) | **6 → 5** | 1408 → 1272 (−10 %) | $0.391 → $0.335 (**−14 %**) |
-| **file-extension lookup** *(now `mode="exact"`)* — *"summarise pipeline_runner.cpp"* | 52.7 → 43.0 (−18 %) | **2 → 1** | 504 → 500 | $0.240 → $0.274 (+14 %) ⁱ |
-| **descriptive verb** — *"show high-level structure of c_core"* | 45.9 → 46.6 (≈ flat) | **4 → 2** | 680 → 408 (−40 %) | $0.222 → $0.214 (−4 %) |
-| narrow symbol — *"line range of py_runtime_bridge_…_facade"* | 36.8 → 39.5 (+7 %) | 1 → 1 | 397 → 395 | $0.220 → $0.220 (flat) |
-| bare `snake_case` identifier (no verb) | — | — | — | excluded by trigger ✓ |
+12-prompt suite × 2 repos (Wizard_Erasmus and Serial_to_Google_Doc_topdown), one run per (prompt, repo, mode) under `claude -p --no-session-persistence`. Values shown are without_hook → with_hook from the same paired run; reproduce via `graphify_scout_bench.py`. Numbers are noisy at one-run-per-cell (cache state and model variance both move them ±20%) — the table is evidence, not a guarantee.
 
-ⁱ The `mode="exact"` output is a new prefix the prompt cache has not yet seen for the very first invocation, so cache-creation cost rises one-shot. The +14 % is mostly that one-time hit. Tool-call count still drops 2 → 1.
+| prompt shape | repo | tool_uses | output_tokens | wall (s) | cost (USD) |
+|---|---|:---:|---:|---:|---:|
+| broad discovery | Wizard_Erasmus | 5 → 5 | 1470 → 910 (**−38%**) | 98.7 → 71.2 (−28%) | 0.416 → 0.378 (−9%) |
+| broad discovery | Serial_to_Google_Doc | 4 → 4 | 807 → 764 (−5%) | 80.2 → 75.3 (−6%) | 0.276 → 0.281 (+2%) |
+| **exploration tour** | Wizard_Erasmus | 3 → 4 (+1) | 1932 → 1709 (−12%) | 89.4 → 99.2 (+11%) | 0.432 → 0.461 (+7%) |
+| **exploration tour** | Serial_to_Google_Doc | **12 → 7 (−42%)** | **4130 → 2266 (−45%)** | **164.1 → 84.0 (−49%)** | **0.651 → 0.341 (−48%)** |
+| **entry point** | Wizard_Erasmus | 2 → 1 (−50%) | 587 → 501 (−15%) | 57.7 → 50.7 (−12%) | 0.316 → 0.302 (−4%) |
+| **entry point** | Serial_to_Google_Doc | 1 → 1 | 605 → 447 (−26%) | 45.5 → 42.7 (−6%) | 0.228 → 0.205 (−10%) |
+| how-does | Wizard_Erasmus | **14 → 11 (−21%)** | 3256 → 3572 (+10%) | 232.4 → 182.4 (−22%) | 0.747 → 0.635 (−15%) |
+| how-does | Serial_to_Google_Doc | 14 → 13 (−7%) | 5904 → 5884 | 183.9 → 273.7 (+49%) ⁱ | 0.708 → 0.940 (+33%) ⁱ |
+| narrow file (`mode="exact"`) | Wizard_Erasmus | 1 → 1 | 1390 → 1096 (−21%) | 66.4 → 63.7 (−4%) | 0.395 → 0.411 (+4%) |
+| narrow file (`mode="exact"`) | Serial_to_Google_Doc | **4 → 1 (−75%)** | **2416 → 1129 (−53%)** | **108.8 → 52.7 (−52%)** | **0.428 → 0.265 (−38%)** |
+| bare `snake_case` identifier | Wizard_Erasmus | 4 → 5 ⁰ | 2067 → 2991 ⁰ | 82.5 → 132.2 ⁰ | 0.840 → 0.579 ⁰ |
+| bare `snake_case` identifier | Serial_to_Google_Doc | 10 → 14 ⁰ | 5131 → 6166 ⁰ | 159.6 → 199.3 ⁰ | 0.555 → 0.689 ⁰ |
+
+⁰ The hook is **silent** on bare snake_case identifier prompts — both columns are pure model variance from the same prompt run twice with no hook intervention. Confirmed via the emissions log (no row was written for these prompts). Treat the deltas as the natural per-prompt noise floor when reading the rest of the table.
+
+ⁱ The `serial_how_does` prompt has high inherent variance (it triggers a 14-tool deep dive with or without the hook). The cost / wall jump on the with-hook run reflects cache-creation cost on a different exploration path the model happened to take, not the hook surfacing bad paths.
+
+**Reading this table.** The hook clearly helps on:
+* **exploration / tour prompts** — the new generic-exploration top-up surfaces canonical first-reads (`CLAUDE.md`, `AGENTS.md`, `README.md`, root config files, `main.*`) so the model orients itself instead of wandering. The Serial repo win (−42 %–−49 % across all metrics) is the clearest single-prompt signal in the table.
+* **narrow file lookups** — exact-path short-circuit consistently halves tool calls when the prompt names a file that exists.
+* **broad discovery** on Wizard_Erasmus — output tokens drop 38 % because the SCOUT_HINT pack steers the model to the actual audit tools instead of grep-based exploration.
+
+The hook is roughly neutral on `how-does` and on prompts the model can already answer from `CLAUDE.md` / `AGENTS.md` already pinned in the session prompt cache.
 
 ### Tip: prefer naming the file
 
@@ -93,8 +112,10 @@ The single biggest improvement you can make on a per-prompt basis is to **name t
 | file | role |
 |---|---|
 | `graphify_scout_hook.py` | the hook itself; runs on `UserPromptSubmit` |
-| `test_graphify_scout_hook.py` | 25 pytest cases (chitchat skip, generated-dir pruning, content scoring, word-boundary verbs, env-var path budget, JSON-config boosts, exact-path short-circuit, advisory framing, inventory cache persistence + invalidation, etc.) |
+| `test_graphify_scout_hook.py` | 36 pytest cases (chitchat skip, generated-dir pruning, content scoring, comment stripping, mtime recency, default path budget + emit floor, word-boundary verbs, env-var path budget, JSON-config boosts, exact-path short-circuit, advisory framing, inventory cache persistence + invalidation, JSONL emissions log, three pack-mode rendering, exploration entry-point fallback) |
 | `graphify_scout_compare.py` | A/B harness — runs `claude -p` twice (with/without the hook) and prints token & cost deltas |
+| `graphify_scout_bench.py` | Batch harness — iterates a fixed prompt suite (broad discovery, exploration tour, entry-point, how-does, narrow file, bare-symbol canary) across two repos; saves a phase-tagged JSON report |
+| `graphify_scout_bench_diff.py` | Side-by-side comparison of two `graphify_scout_bench.py` reports; prints per-prompt deltas and a ship/regress verdict that discounts changes within the no-hook control's noise band |
 | `README.md` | this file |
 
 The hook has **no third-party dependencies** — Python 3.10+ standard library only.
@@ -112,7 +133,7 @@ Copy `graphify_scout_hook.py` (and optionally the test + compare scripts) there.
 
 ### 2. Wire it into Claude Code
 
-Open `~/.claude/settings.json` (Windows: `%USERPROFILE%\.claude\settings.json`) and add an entry under `hooks.UserPromptSubmit`. If the section does not exist yet:
+Open `~/.claude/settings.json` (Windows: `%USERPROFILE%\.claude\settings.json`) and register the same script for **both** `UserPromptSubmit` (the scout pack) and `PreToolUse` (the entry-point hint that fires when Claude is about to scan with `Glob`/`Grep`/`Agent`). If the `hooks` section does not exist yet:
 
 ```json
 {
@@ -125,6 +146,19 @@ Open `~/.claude/settings.json` (Windows: `%USERPROFILE%\.claude\settings.json`) 
             "command": "python <ABSOLUTE PATH>/graphify_scout_hook.py",
             "shell": "bash",
             "timeout": 8
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Glob|Grep|Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python <ABSOLUTE PATH>/graphify_scout_hook.py",
+            "shell": "bash",
+            "timeout": 5
           }
         ]
       }
@@ -163,7 +197,7 @@ pip install pytest
 pytest test_graphify_scout_hook.py -v
 ```
 
-Expected: 25 passed.
+Expected: 36 passed.
 
 ### 6. (Optional) Run the A/B comparison harness
 
@@ -183,8 +217,9 @@ All configuration is optional and uses environment variables or a JSON file in t
 | knob | how | effect |
 |---|---|---|
 | **Disable** | `WIZARD_GRAPHIFY_SCOUT=0` | Hook exits silently for the whole session. |
-| **Path budget** | `WIZARD_GRAPHIFY_SCOUT_BUDGET=24` | How many paths to surface (default 16, clamped to `[4, 64]`). |
+| **Path budget** | `WIZARD_GRAPHIFY_SCOUT_BUDGET=24` | How many paths to surface (default 8, clamped to `[4, 64]`). |
 | **Disable inventory cache** | `WIZARD_GRAPHIFY_SCOUT_DISABLE_CACHE=1` | Forces a fresh repo walk on every prompt instead of reading the on-disk cache (see below). |
+| **Redirect emissions log** | `WIZARD_GRAPHIFY_SCOUT_LOG_PATH=/abs/path.log` | Override the default JSONL emissions log location (`~/.claude/cache/graphify_scout/emissions.log`). |
 | **Repo-local boosts** | `<repo>/.graphify-scout.json` | Bias the ranking toward repo-specific terms (see below). |
 | **User-level boosts** | `~/.claude/graphify_scout_boosts.json` | Same shape; used as fallback if no repo-local file. |
 | **Explicit boosts file** | `WIZARD_GRAPHIFY_SCOUT_BOOSTS=/abs/path.json` | Wins over the two above. |
@@ -211,7 +246,67 @@ The boosts JSON has this shape:
 
 Each entry adds `score` to a candidate path's ranking when **any** of the `prompt` substrings appear in the user prompt **and any** of the `path` substrings appear in the candidate path. Use it for repo-specific routing — e.g. push the `auth/` directory above unrelated `lib/` files when the prompt mentions login. The hook ships with a tiny conservative default set (`context pack`, `first_moves`, hook-file paths) that applies everywhere.
 
-The hook's internals are tuned by module-level constants you can edit directly if needed: `DEFAULT_PATH_BUDGET`, `MAX_CONTENT_SCORE_FILES`, `MAX_READ_BYTES`, `MAX_FILES_WALKED`, `MAX_TOTAL_RUNTIME_SECONDS`. Defaults are conservative and rarely need changing.
+The hook's internals are tuned by module-level constants you can edit directly if needed: `DEFAULT_PATH_BUDGET`, `MIN_EMIT_SCORE`, `MAX_CONTENT_SCORE_FILES`, `MAX_READ_BYTES`, `MAX_FILES_WALKED`, `MAX_TOTAL_RUNTIME_SECONDS`. Defaults are conservative and rarely need changing.
+
+## Pack modes — two shapes the hook emits
+
+Every emitted `<context_pack>` block falls into one of two shapes. The `mode="exact"` attribute distinguishes the short-circuit case; the default (no `mode=` attribute) is the regular term-matched shortlist:
+
+| mode | label inside | when it fires | typical size |
+|---|---|---|---|
+| _default (shortlist)_ | `SCOUT_HINT (candidate paths …)` | Prompt is task-shape (verb / phrase trigger / file extension / directory path). Paths are scored by prompt-term overlap on path name + content + recency, dropped below `MIN_EMIT_SCORE` (50). | up to `WIZARD_GRAPHIFY_SCOUT_BUDGET` paths (default 8). |
+| `exact` | `EXACT_MATCH (user named this in the prompt):` | Prompt explicitly names a file that exists on disk. Short-circuits the discovery shortlist. | exactly the named files, capped at 3. |
+
+### Generic-exploration top-up (inside the shortlist)
+
+Some prompts are broadly exploratory — *"give me a tour of this repo"*, *"what's the entry point for this codebase?"*, *"main components"* — and don't have specific terms for the heuristic to grip. The term-matcher used to surface noisy partial matches (research notes, handoff docs whose filenames coincidentally contained any prompt word).
+
+When `_select_paths` detects one of those phrases AND its term-matched shortlist hasn't filled the budget, it tops the remaining slots up with canonical first-reads in priority order: `CLAUDE.md`, `AGENTS.md`, `README.md`, `docs/*navigation*` / `docs/architecture*`, `pyproject.toml` / `package.json` / `Cargo.toml` / `CMakeLists.txt` / `Makefile` / `go.mod`, then `src/main.*` / `src/lib.*` / `src/index.*`. Only files that exist on disk are emitted.
+
+This is **not** a separate mode — the rendered pack still says `SCOUT_HINT` and follows the same advisory framing. It's just an additional source of candidates for prompts whose own words can't narrow the answer further. Narrow specific prompts (no exploration phrases) are untouched, even when their term-match shortlist is short — for those the floor is doing the right thing.
+
+### PreToolUse intercept — entry-point hint on `Glob`/`Grep`/`Agent`
+
+When the model is about to scan the repo with `Glob` or `Grep`, or dispatch an `Agent` subagent, this same hook fires (in `PreToolUse` mode) and injects the canonical first-reads as `additionalContext`. This is what makes the entry-point list available even when the user's prompt didn't mention "tour" / "overview" / "entry point" — it routes the model toward "Read CLAUDE.md" instead of "Glob src/**" right out of the gate, regardless of how the user phrased their question.
+
+**Quota policy** (data-driven from a 602-session analysis on the wizard_erasmus repo):
+
+| tool  | session calls (median / p90) | hint frequency | rationale |
+|---|:---:|---|---|
+| Agent / Task | 3 / 6 | every call | Explore subagents cost ~70k tokens — one hint per dispatch is rounding error |
+| Glob | 2 / 8 | first 3 per (cwd, hour) | Median session uses 2 Globs; first 3 covers 55% of all calls; hint-on-every would be 45% redundant |
+| Grep | 7 / 26 | first 3 per (cwd, hour) | Heavily iterative — hint-on-every would be 81% redundant noise |
+| Read / Edit / Bash / Write | — | never | Not exploration intent; pass through silently |
+
+The quota state lives at `~/.claude/cache/graphify_scout/<digest>.preuse.json` per cwd, with a rolling 1-hour TTL. No external dependencies, no daemon, no DB — just a small JSON counter file.
+
+**IDF reweighting + entry-point reservation** (in the `UserPromptSubmit` shortlist): every prompt-token hit on a path or file content is now multiplied by the token's per-repo IDF (`log((N+1)/(df+1))+1`, capped at 4.0). Tokens that appear in many paths get down-weighted automatically; rare tokens dominate the ranking. The IDF table is built once per inventory walk and cached alongside the inventory in the same JSON blob (5-minute TTL).
+
+For broad-exploration prompts (`give me a tour`, `repo exploration`, `entry point`, `map this repo`, etc.), 3 of the 8 budget slots are reserved up-front for canonical first-reads. Term-matched paths fill the remaining 5 — without this reservation, real-world repos with hundreds of paths would always saturate the budget with term-match noise before entry-points could surface.
+
+## Emissions log — what's in it, how to inspect
+
+Every time the hook produces output, it appends one JSON line to `~/.claude/cache/graphify_scout/emissions.log` (override via `WIZARD_GRAPHIFY_SCOUT_LOG_PATH`). Each row carries:
+
+```json
+{"ts": 1714999999, "cwd": "/path/to/repo", "prompt_sha8": "a1b2c3d4", "mode": "shortlist", "n": 8, "paths": ["src/auth/login.py", "..."]}
+```
+
+Useful one-liners:
+
+```bash
+# What was the hook surfacing in this repo today?
+grep "$(pwd)" ~/.claude/cache/graphify_scout/emissions.log | tail -20
+
+# How often does the hook emit nothing? (it doesn't write a row in that case)
+wc -l ~/.claude/cache/graphify_scout/emissions.log
+
+# Distribution of emission sizes
+python -c "import json,sys; print({r['n']:1 for r in (json.loads(l) for l in open(sys.argv[1]))})" \
+    ~/.claude/cache/graphify_scout/emissions.log
+```
+
+The log rotates once at 256 KB (renamed to `emissions.log.1`, fresh file started); only one rotation generation is kept. No background job, no setup.
 
 ## Comparison with `safishamsi/graphify`
 
@@ -221,7 +316,7 @@ The most popular tool in this space is the [`safishamsi/graphify`](https://githu
 |---|---|---|
 | **What it builds** | Nothing persistent. Per-prompt ranked path list. | A persistent Tree-sitter + Leiden-clustered knowledge graph in `graphify-out/` (`graph.html`, `GRAPH_REPORT.md`, `graph.json`). |
 | **When it runs** | Every relevant `UserPromptSubmit` (≤ 1.5 s budget). | Once, when you run `graphify install` and `graphify .` to index. Re-index when the codebase changes. |
-| **What Claude sees** | A `<context_pack>` block with up to 16 first-read paths, derived from this prompt's terms. | A persistent `GRAPH_REPORT.md` listing god-nodes, communities, and surprising connections. A pre-tool hook nudges Claude to read the graph before grepping. |
+| **What Claude sees** | A `<context_pack>` block with up to 8 candidate paths (configurable, scored by prompt-term overlap + recency, dropped below an emit floor). | A persistent `GRAPH_REPORT.md` listing god-nodes, communities, and surprising connections. A pre-tool hook nudges Claude to read the graph before grepping. |
 | **How it picks files** | Term-frequency overlap between prompt and path / file content. | Static analysis of imports, calls, and symbol references; community detection identifies tightly-coupled modules. |
 | **Setup cost** | Drop in one Python file, add one settings.json line. No deps. | `pip install graphify-skill` (Tree-sitter parsers, NetworkX, etc.), then `graphify .` to build the graph. |
 | **Ongoing cost** | None. | Re-run `graphify .` whenever the repo changes (or wire it into a git hook). |

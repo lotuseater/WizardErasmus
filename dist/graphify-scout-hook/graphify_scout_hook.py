@@ -16,8 +16,13 @@ Failure modes: fail-open (any exception exits 0 with no output).
 
 Configuration (all optional):
   * ``WIZARD_GRAPHIFY_SCOUT=0`` — disable the hook entirely.
-  * ``WIZARD_GRAPHIFY_SCOUT_BUDGET=N`` — override path-budget (default 16,
+  * ``WIZARD_GRAPHIFY_SCOUT_BUDGET=N`` — override path-budget (default 8,
     clamped to [4, 64]).
+  * ``WIZARD_GRAPHIFY_SCOUT_LOG_PATH=/abs/path.log`` — redirect the
+    self-contained JSONL emissions log (default
+    ``~/.claude/cache/graphify_scout/emissions.log``). Each emission
+    appends one row ``{ts, cwd, prompt_sha8, mode, n, paths}`` so the
+    user can grep what the hook surfaced over time. Rotates at 256 KB.
   * ``WIZARD_GRAPHIFY_SCOUT_BOOSTS=/abs/path/boosts.json`` — repo-local
     operational boosts. Fallbacks: ``./.graphify-scout.json`` in the
     target repo, then ``~/.claude/graphify_scout_boosts.json``. The file
@@ -28,22 +33,32 @@ Configuration (all optional):
             {"prompt": ["context pack"], "path": ["context_pack"], "score": 400}
           ]
         }
+
+Ranking floor: paths must score at least ``MIN_EMIT_SCORE`` (50) — roughly
+two path-name term hits OR one path hit plus one content-scan hit. Weak
+single-term coincidences are dropped. If a prompt is truly unconstrained
+and the floor empties the shortlist, the hook emits nothing rather than
+filling the slot with noise; bump ``WIZARD_GRAPHIFY_SCOUT_BUDGET`` or add
+operational boosts to recover.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Iterable
 
-DEFAULT_PATH_BUDGET = 16
+DEFAULT_PATH_BUDGET = 8
 MIN_PATH_BUDGET = 4
 MAX_PATH_BUDGET = 64
+MIN_EMIT_SCORE = 50
 MAX_CONTENT_SCORE_FILES = 256
 MAX_READ_BYTES = 32_000
 MAX_FILES_WALKED = 12_000
@@ -240,7 +255,87 @@ _DEFAULT_OPERATIONAL_BOOSTS: tuple[tuple[tuple[str, ...], tuple[str, ...], int],
     (("hook",), ("/hooks/", "_hook.py", "_hook.ps1"), 350),
 )
 
+# Canonical first-reads when a prompt is exploration-shape (see
+# _is_exploration_shape). Probed in order; the first ``limit`` files that
+# exist on disk get surfaced. The list is intentionally small and
+# language-spanning so a single hard-coded sequence covers Python, JS/TS,
+# Rust, Go, C/C++ projects without any per-repo configuration. Repo-local
+# tuning still goes through ``.graphify-scout.json`` boosts; this is just
+# the structural fallback.
+_ENTRY_POINT_CANDIDATES: tuple[str, ...] = (
+    "CLAUDE.md", "AGENTS.md",
+    "README.md", "README.rst", "README",
+    "docs/repo_navigation_index.md", "docs/mcp_navigation_index.md",
+    "docs/architecture.md", "docs/ARCHITECTURE.md", "ARCHITECTURE.md",
+    "pyproject.toml", "package.json", "Cargo.toml",
+    "CMakeLists.txt", "go.mod", "Makefile",
+    "src/main.py", "src/main.cpp", "src/main.rs", "src/main.go",
+    "src/lib.rs", "src/index.ts", "src/index.js",
+    "main.py", "main.cpp", "main.rs", "main.go",
+)
+
+
+def _entry_point_paths(root: Path, limit: int) -> list[str]:
+    """Return up to ``limit`` canonical entry-point files that exist on
+    disk under ``root``, in priority order. Bounded by the hard-coded
+    candidate list (~25 ``is_file()`` calls in the worst case). Used only
+    when ``_is_exploration_shape(prompt)`` is True; never as a default
+    fallback for narrow term-matched prompts."""
+    out: list[str] = []
+    for rel in _ENTRY_POINT_CANDIDATES:
+        if (root / rel).is_file():
+            out.append(rel)
+            if len(out) >= limit:
+                break
+    return out
+
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]{3,}")
+
+# Common English stop-words that pull in noise via content scoring without
+# carrying repo-specific signal. Real-session canary on
+# Serial_to_Google_Doc_topdown showed `"this"` in a generic prompt content-
+# matched every C++ file at the score cap (every method body uses
+# ``this->``), drowning out canonical first-reads. Conservative list — no
+# domain words, no programming keywords — so we don't accidentally drop a
+# legitimate match. Filenames are a separate concern: paths like
+# ``thisfunction.py`` would still match because path scoring sees the full
+# token, not the stop-word slice.
+_PROMPT_STOPWORDS: frozenset[str] = frozenset({
+    "the", "this", "that", "these", "those", "its", "their",
+    "and", "but", "for", "nor", "yet", "with", "from", "into",
+    "onto", "out", "off", "via", "than", "then", "also",
+    "you", "your", "yours", "they", "them", "him", "her", "his",
+    "hers", "our", "ours", "who", "whom", "whose", "what", "which",
+    "are", "was", "were", "been", "being", "have", "has", "had",
+    "having", "did", "does", "doing", "can", "could", "should",
+    "would", "will", "shall", "may", "might", "must",
+    "let", "make", "made", "use", "used", "uses", "using", "get",
+    "got", "give", "given", "take", "took", "want", "wants",
+    "how", "why", "when", "where", "tell", "say", "said",
+    "all", "any", "some", "one", "two", "three", "many", "much",
+    "more", "most", "less", "few", "fewer",
+    "not", "now", "just", "only", "still", "ever", "even",
+    "each", "every", "both", "either", "neither",
+    "here", "there", "thus", "very", "really", "quite",
+})
+
+# Strip code comments and docstrings from content before scoring so a token
+# appearing only in a comment doesn't lift unrelated files. Cheap, regex-only,
+# language-agnostic — matches Python `#`/triple-quoted strings, C/JS/Rust line
+# and block comments. Intentionally not AST-aware: false strips on string
+# literals containing `#` are recoverable (path-name score still applies).
+_COMMENT_STRIP_RE = re.compile(
+    r'(#[^\n]*|//[^\n]*|/\*.*?\*/|"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\')',
+    re.DOTALL,
+)
+# Suffixes whose comment syntax matches the regex above. Prose formats
+# (markdown, JSON, TOML, YAML, plain text) are left intact so legitimate
+# documentation matches still count.
+_COMMENT_STRIP_SUFFIXES = frozenset(
+    {".py", ".pyi", ".js", ".jsx", ".mjs", ".ts", ".tsx",
+     ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+     ".rs", ".go", ".java", ".kt", ".swift", ".cs", ".php"}
+)
 _PATH_EXT_RE = re.compile(
     r"\.(?:py|cpp|cc|cxx|c|h|hpp|hxx|hh|rs|ts|tsx|js|jsx|go|java|"
     r"kt|swift|rb|php|cs|fs|ml|mli|ex|exs|md|toml|yaml|yml|json|xml|"
@@ -260,14 +355,69 @@ def _read_input() -> dict:
 
 
 def _prompt_terms(prompt: str) -> set[str]:
-    return {tok.lower() for tok in _TOKEN_RE.findall(prompt)}
+    return {
+        tok.lower()
+        for tok in _TOKEN_RE.findall(prompt)
+        if tok.lower() not in _PROMPT_STOPWORDS
+    }
 
 
 def _is_taskish(prompt: str) -> bool:
     if _VERB_TRIGGER_RE.search(prompt) is not None:
         return True
     lower = prompt.lower()
-    return any(needle in lower for needle in _PHRASE_TRIGGERS)
+    if any(needle in lower for needle in _PHRASE_TRIGGERS):
+        return True
+    return _is_generic_exploration_query(prompt)
+
+
+# Multi-word phrases that mark a prompt as broad / generic repo exploration
+# ("tour this repo", "give me an overview", "what's the entry point").
+# Used as a ranking signal inside `_select_paths` — when these fire AND the
+# term-matched shortlist is sparse, we top up the remaining budget slots
+# with canonical first-reads (CLAUDE.md, README.md, etc). NOT a separate
+# pack mode: the pack still renders as the regular SCOUT_HINT shortlist;
+# this is just an additional source of candidates for the same heuristic.
+_GENERIC_EXPLORATION_PHRASES: tuple[str, ...] = (
+    "give me a tour",
+    "give me an overview",
+    "tour of",
+    "tour this",
+    "tour the",
+    "first reads",
+    "first read",
+    "entry point",
+    "entry points",
+    "main components",
+    "high-level structure",
+    "high level structure",
+    "what's in this",
+    "what's in here",
+    "whats in this",
+    "explain this repo",
+    "explore this repo",
+    "map this repo",
+    "map the repo",
+    "map this codebase",
+    "inspect this repo",
+    "inspect the repo",
+    "inspect the codebase",
+    "repo exploration",
+    "codebase exploration",
+    "overview of",
+)
+
+
+def _is_generic_exploration_query(prompt: str) -> bool:
+    """True when the prompt is a broad exploration query whose answer
+    looks more like "the canonical first-reads for this repo" than "a
+    file-name term match against the prompt's own words". Cheap
+    substring scan; intentionally requires multi-word phrases so it
+    doesn't false-positive on `"tour"` or `"overview"` appearing inside
+    an otherwise-narrow prompt ("guided tour through the auth flow"
+    stays in regular shortlist scoring)."""
+    lower = prompt.lower()
+    return any(needle in lower for needle in _GENERIC_EXPLORATION_PHRASES)
 
 
 def _is_explicit_repo_routing(prompt: str) -> bool:
@@ -394,6 +544,50 @@ def _is_low_value_path_for_prompt(rel: str, prompt_lower: str) -> bool:
     return False
 
 
+# Path tokenizer for IDF: split a relative path on directory separators,
+# dots, hyphens, AND underscores. Keeps short components out of the
+# vocabulary (anything <3 chars is dominated by syntax noise like ``py``,
+# ``cs``, ``rb`` extensions). The regex matches the same separator set
+# used by the path-name substring matcher so the IDF table's keys line
+# up with how a prompt token is actually scored against a path.
+_PATH_TOKEN_SPLIT_RE = re.compile(r"[/\\._\-]+")
+
+# Per-token IDF cap. Without this, a token with df=1 in a 12 000-file
+# inventory has IDF ≈ log(12001/2)+1 ≈ 9.7, which would let a single
+# precise term hit dominate the entire ranking and obscure mtime/content
+# signal. Empirically a cap of 4.0 still amplifies rare hits ~3-4× over
+# common ones while staying within the same order of magnitude as the
+# fixed pre-IDF weights.
+_IDF_CAP = 4.0
+
+
+def _path_components(path: str) -> set[str]:
+    """Tokenize a path for IDF purposes — split on separators, lowercase,
+    drop components shorter than 3 chars."""
+    return {c for c in _PATH_TOKEN_SPLIT_RE.split(path.lower()) if len(c) >= 3}
+
+
+def _build_path_idf(inventory: list[str]) -> dict[str, float]:
+    """Compute per-token inverse-document-frequency over the inventory's
+    path vocabulary. ``df[token]`` = number of distinct paths whose
+    component set contains the token; ``idf = log((N+1)/(df+1)) + 1``,
+    clipped at ``_IDF_CAP``. Used to weight path-name and content hits
+    so common-token noise (``claude``, ``test``, ``session`` in a research
+    -heavy repo) doesn't outscore rare-token signal (``graphify``,
+    ``scout``)."""
+    n = len(inventory)
+    if n == 0:
+        return {}
+    df: Counter = Counter()
+    for path in inventory:
+        df.update(_path_components(path))
+    idf: dict[str, float] = {}
+    for token, freq in df.items():
+        raw = math.log((n + 1) / (freq + 1)) + 1.0
+        idf[token] = min(raw, _IDF_CAP)
+    return idf
+
+
 def _walk_inventory_uncached(root: Path, deadline: float) -> list[str]:
     walked = 0
     root_len = len(str(root))
@@ -453,7 +647,9 @@ def _inventory_signature(root: Path) -> str:
     return "|".join(parts)
 
 
-def _inventory_cache_load(root: Path, signature: str) -> list[str] | None:
+def _inventory_cache_load(
+    root: Path, signature: str
+) -> tuple[list[str], dict[str, float]] | None:
     if os.environ.get("WIZARD_GRAPHIFY_SCOUT_DISABLE_CACHE") == "1":
         return None
     path = _inventory_cache_path(root)
@@ -479,10 +675,27 @@ def _inventory_cache_load(root: Path, signature: str) -> list[str] | None:
     inv = payload.get("inventory")
     if not isinstance(inv, list):
         return None
-    return [p for p in inv if isinstance(p, str)]
+    inventory = [p for p in inv if isinstance(p, str)]
+    raw_idf = payload.get("idf")
+    if isinstance(raw_idf, dict):
+        idf: dict[str, float] = {
+            k: float(v) for k, v in raw_idf.items()
+            if isinstance(k, str) and isinstance(v, (int, float))
+        }
+    else:
+        # Cache predates the IDF column — recompute on the fly. The
+        # rebuilt table will be written back next time the inventory is
+        # re-walked. Cheap enough (<50 ms) to do at load time.
+        idf = _build_path_idf(inventory)
+    return inventory, idf
 
 
-def _inventory_cache_store(root: Path, signature: str, inventory: list[str]) -> None:
+def _inventory_cache_store(
+    root: Path,
+    signature: str,
+    inventory: list[str],
+    idf: dict[str, float],
+) -> None:
     if os.environ.get("WIZARD_GRAPHIFY_SCOUT_DISABLE_CACHE") == "1":
         return
     path = _inventory_cache_path(root)
@@ -495,6 +708,7 @@ def _inventory_cache_store(root: Path, signature: str, inventory: list[str]) -> 
         "signature": signature,
         "written_at": time.time(),
         "inventory": inventory,
+        "idf": idf,
     }
     try:
         path.write_text(json.dumps(payload), encoding="utf-8")
@@ -502,25 +716,63 @@ def _inventory_cache_store(root: Path, signature: str, inventory: list[str]) -> 
         pass
 
 
-def _project_inventory(root: Path, deadline: float) -> list[str]:
-    """Return the prompt-agnostic candidate-file inventory, using the
-    on-disk cache when available."""
+def _project_inventory(
+    root: Path, deadline: float
+) -> tuple[list[str], dict[str, float]]:
+    """Return the prompt-agnostic candidate-file inventory and its IDF
+    table, using the on-disk cache when available. The IDF table is
+    derived from the inventory's path vocabulary and is reused across
+    prompts within the cache TTL."""
     signature = _inventory_signature(root)
     cached = _inventory_cache_load(root, signature)
     if cached is not None:
         return cached
     inventory = _walk_inventory_uncached(root, deadline)
+    idf = _build_path_idf(inventory) if inventory else {}
     if inventory:
-        _inventory_cache_store(root, signature, inventory)
-    return inventory
+        _inventory_cache_store(root, signature, inventory, idf)
+    return inventory, idf
 
 
-def _path_prompt_score(path: str, terms: set[str]) -> int:
+def _path_prompt_score(
+    path: str, terms: set[str], idf: dict[str, float]
+) -> int:
+    """Path-name term match weighted by per-token IDF. Tokens with no
+    entry in the IDF table fall back to weight 1.0 (neutral) so novel /
+    OOV prompt tokens still contribute the historical 25 points per hit.
+    The hit cap (24) is preserved so a single pathological match can't
+    dominate."""
     if not terms:
         return 0
     lower = path.lower()
-    hits = sum(1 for term in terms if term in lower)
-    return min(hits, 24) * 25
+    weight = 0.0
+    for term in terms:
+        if term in lower:
+            weight += idf.get(term, 1.0)
+    return int(min(weight, 24.0) * 25)
+
+
+def _content_score(
+    full_path: Path, terms: set[str], idf: dict[str, float]
+) -> int:
+    """Content-scan term match weighted by per-token IDF. Same shape as
+    _path_prompt_score: each hit contributes idf[term] (default 1.0) to
+    a running weight that's capped at 24 and multiplied by 18."""
+    if not terms:
+        return 0
+    try:
+        with full_path.open("rb") as fh:
+            data = fh.read(MAX_READ_BYTES)
+    except OSError:
+        return 0
+    text = data.decode("utf-8", errors="replace").lower()
+    if full_path.suffix.lower() in _COMMENT_STRIP_SUFFIXES:
+        text = _COMMENT_STRIP_RE.sub(" ", text)
+    weight = 0.0
+    for term in terms:
+        if term in text:
+            weight += idf.get(term, 1.0)
+    return int(min(weight, 24.0) * 18)
 
 
 def _operational_boost(
@@ -538,17 +790,33 @@ def _operational_boost(
     return boost
 
 
-def _content_score(full_path: Path, terms: set[str]) -> int:
-    if not terms:
-        return 0
+_MTIME_RECENT_BOOST = 50
+_MTIME_STALE_PENALTY = -75
+_MTIME_RECENT_SECONDS = 7 * 86400
+_MTIME_STALE_SECONDS = 180 * 86400
+
+# How many of the budget slots to reserve for canonical entry-point files
+# when the prompt looks like generic repo exploration. Chosen so a
+# typical 8-path budget keeps 5 slots for term-matched candidates plus 3
+# for first-reads (CLAUDE.md, AGENTS.md, README.md). Capped at budget-1
+# at use time so a repo with budget=2 still surfaces at least one
+# term-matched candidate.
+_ENTRY_POINT_RESERVED_SLOTS = 3
+
+
+def _mtime_adjust(full_path: Path, now: float) -> int:
+    """Recency nudge: recent files outrank stale files when scores would
+    otherwise tie. Cheap (one stat per candidate). Returns 0 on any error.
+    """
     try:
-        with full_path.open("rb") as fh:
-            data = fh.read(MAX_READ_BYTES)
+        age = now - full_path.stat().st_mtime
     except OSError:
         return 0
-    text = data.decode("utf-8", errors="replace").lower()
-    hits = sum(1 for term in terms if term in text)
-    return min(hits, 24) * 18
+    if age < _MTIME_RECENT_SECONDS:
+        return _MTIME_RECENT_BOOST
+    if age > _MTIME_STALE_SECONDS:
+        return _MTIME_STALE_PENALTY
+    return 0
 
 
 def _select_paths(
@@ -562,16 +830,17 @@ def _select_paths(
     if not terms:
         return []
     prompt_lower = prompt.lower()
-    # Cached, prompt-agnostic inventory. Apply prompt-dependent filter (the
-    # `reports/` rule) at use time so the cache is reusable across turns.
-    inventory = _project_inventory(root, deadline)
+    # Cached, prompt-agnostic inventory + per-token IDF table built from the
+    # path vocabulary. Apply prompt-dependent filter (the `reports/` rule)
+    # at use time so the cache is reusable across turns.
+    inventory, idf = _project_inventory(root, deadline)
     if not inventory:
         return []
     scored: list[tuple[int, str]] = []
     for rel in inventory:
         if _is_low_value_path_for_prompt(rel, prompt_lower):
             continue
-        score = _path_prompt_score(rel, terms) + _operational_boost(
+        score = _path_prompt_score(rel, terms, idf) + _operational_boost(
             prompt_lower, rel, boosts
         )
         scored.append((score, rel))
@@ -582,14 +851,53 @@ def _select_paths(
     scored.sort(key=lambda pair: (-pair[0], pair[1]))
     window = scored[:MAX_CONTENT_SCORE_FILES]
     enriched: list[tuple[int, str]] = []
+    now = time.time()
     for score, rel in window:
         if time.monotonic() > deadline:
             enriched.append((score, rel))
             continue
         full = root / rel
-        enriched.append((score + _content_score(full, terms), rel))
+        base = score + _content_score(full, terms, idf)
+        # Recency only modulates files that already have signal: a file
+        # touched yesterday but with zero prompt overlap stays zero. This
+        # prevents fresh-but-irrelevant files from sliding past the emit
+        # floor on the strength of mtime alone.
+        adjust = _mtime_adjust(full, now) if base > 0 else 0
+        enriched.append((base + adjust, rel))
     enriched.sort(key=lambda pair: (-pair[0], pair[1]))
-    return [rel for score, rel in enriched if score > 0][: max(1, budget)]
+    result = [rel for score, rel in enriched if score >= MIN_EMIT_SCORE][: max(1, budget)]
+    # Generic-exploration top-up: when the prompt is a broad first-reads
+    # question ("tour this repo", "overview of", "repo exploration",
+    # "entry point"), RESERVE the first ENTRY_POINT_RESERVED_SLOTS of the
+    # budget for canonical first-reads (CLAUDE.md, AGENTS.md, README.md,
+    # root config, main.*) and let term-matched paths fill the rest.
+    # Reserving (rather than just topping up an unfilled budget) is what
+    # makes the entry-points actually appear: without it, term-matched
+    # noise saturates all 8 slots on real repos with hundreds of paths
+    # whose names happen to share common prompt words. Specific narrow
+    # prompts (no exploration phrases) are untouched.
+    if _is_generic_exploration_query(prompt):
+        eps = _entry_point_paths(root, limit=budget)
+        if eps:
+            reserved = min(len(eps), max(1, min(_ENTRY_POINT_RESERVED_SLOTS,
+                                                budget - 1)))
+            chosen_eps: list[str] = []
+            seen: set[str] = set()
+            for ep in eps:
+                if len(chosen_eps) >= reserved:
+                    break
+                if ep not in seen:
+                    chosen_eps.append(ep)
+                    seen.add(ep)
+            # Take top term-matched paths for the rest of the budget,
+            # skipping any that duplicate an already-chosen entry-point.
+            remaining_budget = max(0, budget - len(chosen_eps))
+            term_matches = [r for r in result if r not in seen][:remaining_budget]
+            # Term-matches first (preserve historical "rare matches at top"
+            # ordering) — entry-points appended after. The model sees both
+            # signals together.
+            result = term_matches + [ep for ep in chosen_eps if ep not in term_matches]
+    return result
 
 
 def _render_pack(paths: list[str], cwd: str, exact: bool = False) -> str:
@@ -601,11 +909,16 @@ def _render_pack(paths: list[str], cwd: str, exact: bool = False) -> str:
     system context. The current copy says "candidate paths" + "open only
     if existing context is insufficient" so the pack acts as a fallback,
     not a directive.
+
+    Two shapes only:
+      * default — term-matching scout pack labelled ``SCOUT_HINT``. May
+        include canonical entry-point files appended by ``_select_paths``
+        when the prompt is broadly exploratory; rendering is the same.
+      * ``exact`` — prompt explicitly named a real file. One-path block
+        labelled ``EXACT_MATCH`` so the model treats it as a confirmed
+        target, not a candidate list.
     """
     if exact:
-        # Prompt explicitly named a real file in the repo. One-path output
-        # with a stronger label so the model treats it as a confirmed
-        # target, not a candidate list.
         lines = [
             '<context_pack variant="graphify_scout_pack" '
             'source="wizard_erasmus_graphify_hook" mode="exact">',
@@ -704,10 +1017,208 @@ def _load_extra_boosts(
     return ()
 
 
-def main() -> int:
-    if os.environ.get("WIZARD_GRAPHIFY_SCOUT") == "0":
+_EMISSIONS_LOG_PATH = (
+    Path.home() / ".claude" / "cache" / "graphify_scout" / "emissions.log"
+)
+_EMISSIONS_LOG_MAX_BYTES = 256 * 1024  # rotate after ~256 KB; keeps grep cheap
+
+
+def _emissions_log_path() -> Path:
+    """Allow tests / power users to redirect the log via env var. The
+    default sits next to the inventory cache so a user only has one
+    folder to clean up."""
+    override = os.environ.get("WIZARD_GRAPHIFY_SCOUT_LOG_PATH")
+    if override:
+        return Path(override)
+    return _EMISSIONS_LOG_PATH
+
+
+def _maybe_rotate_emissions_log(path: Path) -> None:
+    """Single-step rotation: when the log crosses the cap, rename it to
+    ``.1`` (overwriting any prior rotation) and start fresh. Bounds disk
+    use without any background job. Fail-open."""
+    try:
+        if path.stat().st_size <= _EMISSIONS_LOG_MAX_BYTES:
+            return
+    except OSError:
+        return
+    backup = path.with_suffix(path.suffix + ".1")
+    try:
+        if backup.exists():
+            backup.unlink()
+    except OSError:
+        pass
+    try:
+        path.rename(backup)
+    except OSError:
+        pass
+
+
+def _record_emission(cwd: str, prompt: str, paths: list[str], mode: str) -> None:
+    """Append one JSONL row per scout emission to a sidecar log so the user
+    can grep what the hook surfaced over time. Self-contained — no DB, no
+    other-module dependency, no settings to wire. Fail-open on every error
+    (telemetry must never block prompt submission).
+
+    Schema: {ts, cwd, prompt_sha8, mode, n, paths}.
+    Path: ``~/.claude/cache/graphify_scout/emissions.log``
+          (override via ``$WIZARD_GRAPHIFY_SCOUT_LOG_PATH``).
+    """
+    if not paths:
+        return
+    try:
+        sha = hashlib.sha256((prompt or "").encode("utf-8")).hexdigest()[:8]
+    except Exception:
+        sha = ""
+    row = {
+        "ts": int(time.time()),
+        "cwd": cwd,
+        "prompt_sha8": sha,
+        "mode": mode,
+        "n": len(paths),
+        "paths": paths,
+    }
+    log_path = _emissions_log_path()
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    _maybe_rotate_emissions_log(log_path)
+    try:
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+# --- PreToolUse intercept --------------------------------------------------
+# When the model is about to scan the repo via Glob/Grep or dispatch an
+# Agent subagent, inject the same canonical first-reads (CLAUDE.md,
+# AGENTS.md, README.md, pyproject.toml/CMakeLists.txt/etc, main.*) the
+# generic-exploration top-up uses for UserPromptSubmit. Routes the model
+# toward "Read a real entry-point" instead of "Glob src/**" right out of
+# the gate, regardless of how the user phrased their prompt.
+#
+# Quota policy is data-driven from a 602-session analysis on this repo:
+#
+#   tool   median  p90  hint-on-every redundancy
+#   Glob   2       8    45%
+#   Grep   7       26   81%   <- heavily iterative, hint floods after 3rd
+#   Agent  3       6    31%
+#
+# So Agent fires every call (matches the user's explicit ask — Explore
+# subagents cost ~70k tokens, the cost of one redundant hint is rounding
+# error). Glob/Grep cap at the first 3 calls per (cwd, hour) — beyond
+# that the model is iterating on a known query and the hint is noise.
+
+_PREUSE_TTL_SECONDS = 3600  # rolling 1-hour window
+_PREUSE_GLOB_GREP_QUOTA = 3
+_PREUSE_INTERCEPT_TOOLS = frozenset({"Glob", "Grep", "Agent", "Task"})
+
+
+def _preuse_counter_path(root: Path) -> Path:
+    digest = hashlib.sha1(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path.home() / ".claude" / "cache" / "graphify_scout" / f"{digest}.preuse.json"
+
+
+def _preuse_should_emit(tool_name: str, root: Path) -> bool:
+    """Increment the per-cwd PreToolUse counter and decide whether to emit
+    an entry-point hint for this call. Agent calls always emit (the user
+    explicitly asked for automatic injection — Explore subagents are
+    expensive enough that one hint per dispatch is justified). Glob/Grep
+    calls cap at ``_PREUSE_GLOB_GREP_QUOTA`` per ``_PREUSE_TTL_SECONDS``
+    window per cwd.
+    Fail-open: counter-file errors are treated as ``emit`` so the model
+    still gets the hint even when caching breaks."""
+    if tool_name in ("Agent", "Task"):
+        return True
+    if tool_name not in ("Glob", "Grep"):
+        return False
+    path = _preuse_counter_path(root)
+    now = int(time.time())
+    state: dict = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+        state = json.loads(text)
+        if not isinstance(state, dict):
+            state = {}
+    except OSError:
+        pass
+    except json.JSONDecodeError:
+        state = {}
+    bucket = state.get(tool_name)
+    if not isinstance(bucket, list):
+        bucket = []
+    fresh = [t for t in bucket if isinstance(t, (int, float))
+             and now - int(t) < _PREUSE_TTL_SECONDS]
+    if len(fresh) >= _PREUSE_GLOB_GREP_QUOTA:
+        # Persist the pruned bucket so it doesn't grow forever even when
+        # we silence the hint, but skip the new entry — we're not emitting
+        # so we shouldn't count this call against future quota either.
+        state[tool_name] = fresh
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(state), encoding="utf-8")
+        except OSError:
+            pass
+        return False
+    fresh.append(now)
+    state[tool_name] = fresh
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
+    return True
+
+
+def _render_preuse_hint(root: Path, tool_name: str, budget: int) -> str | None:
+    """Build the PreToolUse additionalContext string. Returns None when
+    no entry-points exist on disk (e.g. a bare repo with no README or
+    config files), in which case the hook should not emit at all."""
+    eps = _entry_point_paths(root, limit=budget)
+    if not eps:
+        return None
+    head = (
+        f"graphify_scout_hook: before this {tool_name} call, the canonical "
+        f"first-reads for this repo are listed below. Reading one or two of "
+        f"these is usually a tighter first move than a broad scan."
+    )
+    body = "\n".join(f"  - {p}" for p in eps)
+    tail = (
+        "If the {tool_name} you're about to run is a follow-up refinement "
+        "(not the opening exploration of this repo), you can ignore this hint."
+    ).format(tool_name=tool_name)
+    return f"{head}\n{body}\n{tail}"
+
+
+def _handle_pretooluse(payload: dict) -> int:
+    tool_name = str(payload.get("tool_name") or "")
+    if tool_name not in _PREUSE_INTERCEPT_TOOLS:
         return 0
-    payload = _read_input()
+    cwd = payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    root = Path(cwd)
+    if not root.is_dir():
+        return 0
+    if not _preuse_should_emit(tool_name, root):
+        return 0
+    hint = _render_preuse_hint(root, tool_name, budget=_resolve_path_budget())
+    if not hint:
+        return 0
+    out = {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": hint,
+        }
+    }
+    try:
+        sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return 0
+
+
+def _handle_user_prompt_submit(payload: dict) -> int:
     prompt = (payload.get("prompt") or "").strip()
     cwd = payload.get("cwd") or os.getcwd()
     if not prompt or not _should_render(prompt) or _has_existing_pack(prompt):
@@ -723,6 +1234,7 @@ def main() -> int:
     if explicit:
         sys.stdout.write(_render_pack(explicit, cwd, exact=True))
         sys.stdout.write("\n")
+        _record_emission(cwd, prompt, explicit, mode="exact")
         return 0
     boosts = _DEFAULT_OPERATIONAL_BOOSTS + _load_extra_boosts(root)
     budget = _resolve_path_budget()
@@ -731,7 +1243,22 @@ def main() -> int:
         return 0
     sys.stdout.write(_render_pack(paths, cwd))
     sys.stdout.write("\n")
+    _record_emission(cwd, prompt, paths, mode="shortlist")
     return 0
+
+
+def main() -> int:
+    if os.environ.get("WIZARD_GRAPHIFY_SCOUT") == "0":
+        return 0
+    payload = _read_input()
+    # Detect the Claude Code hook event so a single script can be
+    # registered for both UserPromptSubmit (the original scout pack) and
+    # PreToolUse (the entry-point hint on Glob/Grep/Agent).
+    event_name = (payload.get("hook_event_name")
+                  or payload.get("hookEventName") or "")
+    if event_name == "PreToolUse" or "tool_name" in payload:
+        return _handle_pretooluse(payload)
+    return _handle_user_prompt_submit(payload)
 
 
 if __name__ == "__main__":

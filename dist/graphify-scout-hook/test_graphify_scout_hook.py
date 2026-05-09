@@ -6,11 +6,20 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 HOOK = Path(__file__).resolve().parent / "graphify_scout_hook.py"
+
+
+def _set_mtime(path: Path, days_ago: float) -> None:
+    """Pin a file's mtime relative to now so the recency adjustment in
+    the hook (recent <7d → +50, stale >180d → -75) doesn't dominate the
+    test signal we actually care about."""
+    ts = time.time() - days_ago * 86400.0
+    os.utime(path, (ts, ts))
 
 
 def _run(payload: dict, env_extra: dict | None = None) -> tuple[str, int]:
@@ -103,11 +112,20 @@ def test_prunes_generated_dirs(tmp_path: Path) -> None:
     )
     out, rc = _run({"prompt": "find the ranger handler file", "cwd": str(repo)})
     assert rc == 0
-    assert "src/main.py" in out
-    assert "build/" not in out
-    assert "node_modules" not in out
-    assert "target/" not in out
-    assert "_generated" not in out
+    # Filter to scout-emitted paths (lines starting with "- "); the CWD
+    # echo is a different line and may itself sit under a pytest tmp_path
+    # that contains words like "build" or "_generated" depending on the
+    # pytest config (this test would false-fail if asserted against `out`).
+    evidence = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert "src/main.py" in evidence, evidence
+    assert all(not p.startswith("build/") for p in evidence), evidence
+    assert all("node_modules" not in p for p in evidence), evidence
+    assert all(not p.startswith("target/") for p in evidence), evidence
+    assert all("_generated" not in p for p in evidence), evidence
 
 
 def test_content_score_lifts_term_match_over_path_match(tmp_path: Path) -> None:
@@ -473,6 +491,593 @@ def test_explicit_repo_routing_prompt(tmp_path: Path) -> None:
     out, rc = _run({"prompt": "where is the payments api defined?", "cwd": str(repo)})
     assert rc == 0
     assert "src/payments/api.py" in out
+
+
+def test_default_budget_is_eight(tmp_path: Path) -> None:
+    # 30 strongly-matching files; without an env var the new default cap
+    # (8 paths) must take effect — down from the old 16. The shorter list
+    # is the precision lever: weak partial matches that used to fill slots
+    # 9-16 are now dropped before they can drown out the real hits.
+    files: dict[str, str] = {}
+    for i in range(30):
+        files[f"src/ranger_patrol_{i:02d}.py"] = "ranger patrol code"
+    repo = _make_repo(tmp_path, files)
+    out, rc = _run({"prompt": "trace ranger patrol code", "cwd": str(repo)})
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert listed, out
+    assert len(listed) <= 8, listed
+
+
+def test_low_score_paths_dropped(tmp_path: Path) -> None:
+    # Floor (MIN_EMIT_SCORE=50) drops paths whose total score reflects
+    # only a single weak hit. `weak.py` scores 25 (one path-name term hit
+    # via "alpha"); `trace_alpha.py` scores 50+ (two path-name hits and
+    # content matches). With mtime pinned to 30 days ago the recency
+    # adjustment is neutral, isolating the floor as the discriminator.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/alpha_helper.py": "nothing useful here",
+            "src/trace_alpha_helper.py": "trace alpha alpha alpha",
+        },
+    )
+    _set_mtime(repo / "src/alpha_helper.py", 30)
+    _set_mtime(repo / "src/trace_alpha_helper.py", 30)
+    out, rc = _run({"prompt": "trace alpha-related behavior", "cwd": str(repo)})
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert "src/trace_alpha_helper.py" in listed, listed
+    assert "src/alpha_helper.py" not in listed, listed
+
+
+def test_content_score_ignores_comment_matches(tmp_path: Path) -> None:
+    # The same rare term appears in both files — but in `aaa.py` only
+    # inside a `#` comment, in `bbb.py` in code. Comment stripping must
+    # zero out aaa.py's content score so it doesn't ride coincidental
+    # comment text. Path names are non-matching, so only content scoring
+    # decides; mtime is pinned to neutralize the recency adjustment.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/aaa.py": "# foobar_marker token usage trace happens here\nx = 1\n",
+            "src/bbb.py": "foobar_marker = the_token_usage_trace\n",
+        },
+    )
+    _set_mtime(repo / "src/aaa.py", 30)
+    _set_mtime(repo / "src/bbb.py", 30)
+    out, rc = _run(
+        {"prompt": "trace the foobar_marker token usage", "cwd": str(repo)}
+    )
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert "src/bbb.py" in listed, listed
+    assert "src/aaa.py" not in listed, listed
+
+
+def test_content_score_keeps_md_matches(tmp_path: Path) -> None:
+    # Markdown is a prose format and we deliberately do NOT strip its
+    # comment markers — a token mentioned inside an HTML-style comment
+    # in a README is still a real signal that the file is relevant.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "docs/notes.md": (
+                "<!-- foobar_marker is mentioned here for trace token usage -->\n"
+            ),
+        },
+    )
+    _set_mtime(repo / "docs/notes.md", 30)
+    out, rc = _run(
+        {"prompt": "trace the foobar_marker token usage", "cwd": str(repo)}
+    )
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert "docs/notes.md" in listed, listed
+
+
+def test_recent_mtime_boosts_score(tmp_path: Path) -> None:
+    # Two files with identical path-name + content scores: the recently
+    # touched one wins via mtime adjustment, the year-old one falls below
+    # the emit floor entirely. Verifies both directions of the recency
+    # signal in a single test.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/alpha_one.py": "alpha alpha alpha",
+            "src/alpha_two.py": "alpha alpha alpha",
+        },
+    )
+    _set_mtime(repo / "src/alpha_one.py", 2)        # recent — +50
+    _set_mtime(repo / "src/alpha_two.py", 365)      # stale  — -75
+    out, rc = _run(
+        {"prompt": "trace alpha implementation", "cwd": str(repo)}
+    )
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert "src/alpha_one.py" in listed, listed
+    assert "src/alpha_two.py" not in listed, listed
+
+
+def test_records_emission_to_jsonl_log(tmp_path: Path) -> None:
+    # The hook should append one JSONL row per emission to a sidecar log
+    # so the user can grep what was surfaced over time. Self-contained:
+    # no DB, no other-module dependency. Schema is asserted positionally
+    # so a future schema change is caught loudly.
+    repo = _make_repo(
+        tmp_path,
+        {"src/auth/login.py": "def login(): pass", "README.md": "Project readme"},
+    )
+    _set_mtime(repo / "src/auth/login.py", 30)
+    log_path = tmp_path / "emissions.log"
+    out, rc = _run(
+        {"prompt": "fix the login flow in auth", "cwd": str(repo)},
+        env_extra={"WIZARD_GRAPHIFY_SCOUT_LOG_PATH": str(log_path)},
+    )
+    assert rc == 0
+    assert "src/auth/login.py" in out
+    assert log_path.is_file(), f"emissions log was not created at {log_path}"
+
+    rows = [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert rows, "no rows in emissions log"
+    last = rows[-1]
+    assert set(last.keys()) >= {"ts", "cwd", "prompt_sha8", "mode", "n", "paths"}, last
+    assert last["mode"] in ("shortlist", "exact")
+    assert last["n"] == len(last["paths"])
+    assert any("login.py" in p for p in last["paths"]), last
+    assert isinstance(last["ts"], int) and last["ts"] > 0
+    assert len(last["prompt_sha8"]) == 8
+
+
+def test_emission_log_appends_across_runs(tmp_path: Path) -> None:
+    # Multiple emissions must accumulate as separate JSONL rows — never
+    # truncate. Lets the user track precision over a session window.
+    repo = _make_repo(
+        tmp_path,
+        {"src/auth/login.py": "login flow"},
+    )
+    _set_mtime(repo / "src/auth/login.py", 30)
+    log_path = tmp_path / "emissions.log"
+    env = {"WIZARD_GRAPHIFY_SCOUT_LOG_PATH": str(log_path)}
+
+    for prompt in (
+        "fix the login flow in auth",
+        "trace the login flow in auth",
+        "audit the login flow in auth",
+    ):
+        out, rc = _run({"prompt": prompt, "cwd": str(repo)}, env_extra=env)
+        assert rc == 0
+        assert "src/auth/login.py" in out
+
+    rows = [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(rows) == 3, rows
+    # Each prompt should produce a distinct prompt_sha8.
+    assert len({r["prompt_sha8"] for r in rows}) == 3, rows
+
+
+def test_generic_exploration_query_includes_entry_points(tmp_path: Path) -> None:
+    # A broad exploration query with no specific terms should still
+    # surface canonical first-reads (CLAUDE.md, README.md, pyproject.toml,
+    # etc.) via the entry-point top-up inside _select_paths. Same
+    # shortlist mode — no separate "explore" mode — just additional
+    # candidates for the existing SCOUT_HINT pack.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "CLAUDE.md": "Project orchestrator notes",
+            "README.md": "# Project",
+            "pyproject.toml": "[project]\nname = \"x\"",
+            # Filler file that should NOT match generic exploration terms.
+            "src/internal/util.py": "def helper(): pass",
+        },
+    )
+    out, rc = _run({"prompt": "Give me a tour of this repo", "cwd": str(repo)})
+    assert rc == 0
+    # Stays in regular shortlist rendering: no mode= attribute, SCOUT_HINT.
+    assert 'mode="explore"' not in out, out
+    assert "SCOUT_HINT" in out, out
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert "CLAUDE.md" in listed, listed
+    assert "README.md" in listed, listed
+    assert "pyproject.toml" in listed, listed
+
+
+def test_generic_exploration_supplements_term_matches(tmp_path: Path) -> None:
+    # When the prompt has both an exploration shape AND specific terms,
+    # term-matched paths win the top slots; entry-points follow to fill
+    # the remaining budget. Ensures we never demote a real lexical hit
+    # in favour of a structural one.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "CLAUDE.md": "Project orchestrator notes",
+            "README.md": "# Project",
+            "src/auth/login.py": "def login(): pass",
+            "src/auth/session.py": "def session(): pass",
+        },
+    )
+    out, rc = _run(
+        {"prompt": "give me a tour of this repo's auth flow", "cwd": str(repo)}
+    )
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    # auth-matching files should rank ahead of CLAUDE.md / README.md.
+    auth_idx = next(i for i, p in enumerate(listed) if "src/auth" in p)
+    claude_idx = next(
+        (i for i, p in enumerate(listed) if p == "CLAUDE.md"),
+        len(listed),
+    )
+    assert auth_idx < claude_idx, listed
+    # Both kinds of candidates should be present together.
+    assert "CLAUDE.md" in listed, listed
+    assert any("src/auth" in p for p in listed), listed
+
+
+def test_specific_prompt_does_not_inject_entry_points(tmp_path: Path) -> None:
+    # Narrow file-extension prompts hit the exact-path short-circuit. The
+    # whole point of the short-circuit is to hand the model one confirmed
+    # target, not a candidate list — entry-points must not be mixed in
+    # there even when CLAUDE.md / README.md exist in the repo.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "CLAUDE.md": "Project orchestrator notes",
+            "README.md": "# Project",
+            "src/auth/login.py": "def login(): pass",
+        },
+    )
+    out, rc = _run(
+        {"prompt": "fix the login flow in src/auth/login.py", "cwd": str(repo)}
+    )
+    assert rc == 0
+    assert 'mode="exact"' in out, out
+    assert "EXACT_MATCH" in out, out
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert listed == ["src/auth/login.py"], listed
+    assert "CLAUDE.md" not in listed, listed
+    assert "README.md" not in listed, listed
+
+
+def test_narrow_prompt_does_not_inject_entry_points(tmp_path: Path) -> None:
+    # The top-up only fires for *generic exploration* phrases. A narrow
+    # task-shape prompt without those phrases stays untouched even when
+    # the term-matched shortlist comes back short — so we don't dilute a
+    # high-confidence one-file answer with five canonical first-reads.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "CLAUDE.md": "Project orchestrator notes",
+            "README.md": "# Project",
+            "src/auth/login_flow.py": "def login_flow(): pass",
+        },
+    )
+    out, rc = _run(
+        {"prompt": "fix the login_flow in auth", "cwd": str(repo)}
+    )
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    # The narrow prompt should NOT pull entry-points in. That's the
+    # discriminator vs. generic exploration prompts.
+    assert "CLAUDE.md" not in listed, listed
+    assert "README.md" not in listed, listed
+
+
+def test_stopwords_dont_pull_in_cpp_files_via_content(tmp_path: Path) -> None:
+    # Real-session canary on Serial_to_Google_Doc_topdown: a prompt like
+    # "Give me a tour of this repo" used to surface 8 c_core/*.cpp files
+    # because "this" content-matched every C++ method body at the score
+    # cap (24 hits × 18 = 432). The filtered _prompt_terms now drops
+    # English stop-words so they can't pre-fill the budget with noise,
+    # leaving room for the entry-point top-up to surface CLAUDE.md /
+    # README.md / etc.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "CLAUDE.md": "Project notes",
+            "README.md": "# Project",
+            # Decoy file containing "this" 30+ times — the kind of C++
+            # method body that used to win on stopword content-matches.
+            "src/decoy.cpp": "void foo() {\n" + ("    this->x();\n" * 32) + "}\n",
+        },
+    )
+    out, rc = _run({"prompt": "Give me a tour of this repo", "cwd": str(repo)})
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    # The decoy MUST NOT win on `"this"` matches — entry-points should
+    # surface for this generic-exploration prompt.
+    assert "src/decoy.cpp" not in listed, listed
+    assert "CLAUDE.md" in listed, listed
+    assert "README.md" in listed, listed
+
+
+def test_generic_exploration_only_emits_existing_entry_points(tmp_path: Path) -> None:
+    # When a repo only has README.md and lacks CLAUDE.md / pyproject etc.,
+    # the top-up must include only files that actually exist — never
+    # reference absent files. Guards against accidentally surfacing paths
+    # the model would 404 on if it tried to read them.
+    repo = _make_repo(
+        tmp_path,
+        {"README.md": "# Project"},
+    )
+    out, rc = _run(
+        {"prompt": "give me an overview of this repo", "cwd": str(repo)}
+    )
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert listed == ["README.md"], listed
+    assert "CLAUDE.md" not in listed, listed
+    assert "pyproject.toml" not in listed, listed
+
+
+def test_idf_downweights_common_tokens(tmp_path: Path) -> None:
+    # Real-session canary: a prompt mixing one rare token (`graphify`) with
+    # several common ones (`claude`, `tokens`) used to surface a flood of
+    # research/handoff docs because each cleared the floor on multi-hit
+    # common-token matches. With path-vocabulary IDF, common tokens grant
+    # tiny weight (~1.0) and a single common-token match alone is below
+    # the floor; rare-token matches dominate. mtimes are pinned to 30 days
+    # ago to neutralize the recency boost that would otherwise lift decoys
+    # above the floor on top of their tiny IDF score.
+    files: dict[str, str] = {}
+    # 30 decoy docs that match ONE common token in path (`claude`).
+    for i in range(30):
+        files[f"docs/research/claude_topic_{i:02d}.md"] = (
+            "irrelevant body content\n"
+        )
+    # One narrow file that matches the rare tokens `graphify` and `hook`.
+    files["src/mcp/graphify_scout_hook.py"] = (
+        "graphify scout hook implementation\n"
+    )
+    repo = _make_repo(tmp_path, files)
+    for rel in files:
+        _set_mtime(repo / rel, 30)
+    out, rc = _run(
+        {"prompt": "explain the graphify hook for claude tokens", "cwd": str(repo)}
+    )
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert listed, out
+    # The graphify file should rank first AND be the only emitted path:
+    # decoys score ~26 (one common-token hit × IDF≈1.03 × 25), well below
+    # the 50 floor. Without IDF (every hit = 25), a single claude match
+    # would tie the floor exactly and 30 decoys would surface.
+    assert listed[0] == "src/mcp/graphify_scout_hook.py", listed
+    decoy_count = sum(1 for p in listed if "claude_topic" in p)
+    assert decoy_count == 0, (
+        f"common-token decoys should drop below the floor with IDF; "
+        f"got {decoy_count} of {len(listed)} emitted: {listed}"
+    )
+
+
+def test_idf_table_cached_with_inventory(tmp_path: Path) -> None:
+    # The IDF table is cached alongside the inventory in the same JSON
+    # blob — both share the 5-minute TTL and the top-level-mtime
+    # invalidation signature. Verifying the schema directly because we
+    # rely on it for cache reuse across prompts within a session.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/auth/login.py": "def login(): pass",
+            "src/auth/session.py": "def session(): pass",
+            "README.md": "Project",
+        },
+    )
+    out, rc = _run({"prompt": "fix the login flow in auth", "cwd": str(repo)})
+    assert rc == 0
+
+    cache_dir = Path.home() / ".claude" / "cache" / "graphify_scout"
+    assert cache_dir.is_dir(), cache_dir
+    matching = [
+        p for p in cache_dir.glob("*.json")
+        if json.loads(p.read_text(encoding="utf-8")).get("root")
+            == str(repo.resolve())
+    ]
+    assert matching, list(cache_dir.glob("*.json"))
+    payload = json.loads(matching[0].read_text(encoding="utf-8"))
+    assert isinstance(payload.get("inventory"), list), payload
+    assert isinstance(payload.get("idf"), dict), payload
+    idf = payload["idf"]
+    assert idf, "idf table should not be empty for a non-empty repo"
+    # Every value should be a finite float in (0, _IDF_CAP].
+    for token, value in idf.items():
+        assert isinstance(token, str)
+        assert isinstance(value, (int, float))
+        assert 0.0 < value <= 4.0 + 1e-6, (token, value)
+
+
+def test_idf_falls_back_when_token_unknown(tmp_path: Path) -> None:
+    # OOV / typo'd / never-seen prompt tokens get IDF=1.0 (neutral) so
+    # path-substring scoring still fires at the historical 25-points-per-hit
+    # rate. Asserts the hook neither crashes nor silently drops on tokens
+    # absent from the IDF table.
+    repo = _make_repo(
+        tmp_path,
+        {
+            "src/auth/foo_bar_xyzzy_unique.py": "the unique module body",
+        },
+    )
+    out, rc = _run(
+        {
+            "prompt": "investigate the foo_bar_xyzzy_unique module",
+            "cwd": str(repo),
+        }
+    )
+    assert rc == 0
+    listed = [
+        line.strip().lstrip("- ")
+        for line in out.splitlines()
+        if line.startswith("- ")
+    ]
+    assert "src/auth/foo_bar_xyzzy_unique.py" in listed, listed
+
+
+def _run_pretooluse(
+    tool_name: str,
+    repo: Path,
+    home: Path,
+    env_extra: dict | None = None,
+) -> tuple[str, int]:
+    """Fire the hook with a PreToolUse-shaped payload. Returns (stdout, rc).
+    Routes the per-cwd quota cache to ``home`` so each test gets isolated
+    counter state."""
+    payload = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool_name,
+        "tool_input": {},
+        "cwd": str(repo),
+    }
+    env = os.environ.copy()
+    env.pop("WIZARD_GRAPHIFY_SCOUT", None)
+    env["USERPROFILE"] = str(home)
+    env["HOMEDRIVE"] = ""
+    env["HOMEPATH"] = str(home)
+    env["HOME"] = str(home)
+    if env_extra:
+        env.update(env_extra)
+    proc = subprocess.run(
+        [sys.executable, str(HOOK)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    return proc.stdout, proc.returncode
+
+
+def test_pretooluse_agent_always_emits(tmp_path: Path) -> None:
+    # Agent / Explore subagent dispatches are expensive (~70k tokens) so
+    # the hint fires on every call regardless of frequency. Verify the
+    # JSON shape matches Claude Code's PreToolUse contract.
+    repo = _make_repo(tmp_path / "repo", {
+        "CLAUDE.md": "Project notes",
+        "AGENTS.md": "Agent notes",
+        "README.md": "# Project",
+    })
+    home = tmp_path / "home"
+    home.mkdir()
+    for _ in range(5):
+        out, rc = _run_pretooluse("Agent", repo, home)
+        assert rc == 0
+        assert out.strip(), f"expected non-empty hint on every Agent call: {out!r}"
+        payload = json.loads(out)
+        assert payload["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+        ctx = payload["hookSpecificOutput"]["additionalContext"]
+        assert "CLAUDE.md" in ctx
+        assert "README.md" in ctx
+
+
+def test_pretooluse_glob_within_quota(tmp_path: Path) -> None:
+    # First 3 Glob calls per (cwd, hour) get a hint; the 4th onward does
+    # not. Glob analysis on 602 sessions showed median=2 calls/session,
+    # so the first 3 cover the bulk of opening-exploration cases.
+    repo = _make_repo(tmp_path / "repo", {
+        "CLAUDE.md": "Project notes",
+        "README.md": "# Project",
+    })
+    home = tmp_path / "home"
+    home.mkdir()
+    emitted = []
+    for i in range(5):
+        out, rc = _run_pretooluse("Glob", repo, home)
+        assert rc == 0
+        emitted.append(bool(out.strip()))
+    assert emitted[:3] == [True, True, True], emitted
+    assert emitted[3:] == [False, False], emitted
+
+
+def test_pretooluse_grep_quota_independent_from_glob(tmp_path: Path) -> None:
+    # Grep is heavily iterative (median 7 calls/session, p90=26). Its
+    # quota is independent of Glob's so a session can get up to 3 Glob
+    # hints AND 3 Grep hints in the same hour.
+    repo = _make_repo(tmp_path / "repo", {
+        "CLAUDE.md": "Project notes",
+        "README.md": "# Project",
+    })
+    home = tmp_path / "home"
+    home.mkdir()
+    # Exhaust Glob quota.
+    for _ in range(3):
+        out, rc = _run_pretooluse("Glob", repo, home)
+        assert rc == 0 and out.strip()
+    # Glob is now silent.
+    out, rc = _run_pretooluse("Glob", repo, home)
+    assert rc == 0 and not out.strip()
+    # Grep quota is fresh.
+    out, rc = _run_pretooluse("Grep", repo, home)
+    assert rc == 0 and out.strip(), out
+
+
+def test_pretooluse_unrelated_tool_passthrough(tmp_path: Path) -> None:
+    # Tools other than Glob/Grep/Agent/Task are not exploration intent —
+    # the hook must pass through silently so it doesn't add latency or
+    # context to Read, Edit, Bash, etc.
+    repo = _make_repo(tmp_path / "repo", {
+        "CLAUDE.md": "x",
+        "README.md": "# y",
+    })
+    home = tmp_path / "home"
+    home.mkdir()
+    for tool in ("Read", "Edit", "Bash", "Write", "TodoWrite"):
+        out, rc = _run_pretooluse(tool, repo, home)
+        assert rc == 0
+        assert out.strip() == "", (tool, out)
 
 
 if __name__ == "__main__":
