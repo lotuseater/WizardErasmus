@@ -290,6 +290,17 @@ def main() -> int:
     block = _build_block(predictions, memories, cwd, prompt)
     _record_prerequisites(cwd, session_id)
     _debug_log(f"emit predictions={len(predictions)} memories={len(memories)} cwd={cwd}")
+    # Persist the block to a shared file so subagents (Ben et al.) can pick
+    # up the same preflight even though their UserPromptSubmit hook chain
+    # is independent from the orchestrator's. Subagents Read this file as
+    # their first move (gate-allowlisted under ~/.claude/cache/).
+    try:
+        cache_dir = Path.home() / ".claude" / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        latest = cache_dir / "preflight_latest.txt"
+        latest.write_text(block, encoding="utf-8")
+    except Exception:
+        pass
 
     try:
         print(json.dumps({"additionalContext": block}, ensure_ascii=False))

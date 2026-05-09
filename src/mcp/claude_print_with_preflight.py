@@ -161,7 +161,16 @@ def build_preflight(cwd: str, user_task: str, deadline: float) -> str:
             memories = []
     if not predictions and not memories:
         return ""
-    return _build_preflight_block(predictions, memories, cwd, user_task)
+    block = _build_preflight_block(predictions, memories, cwd, user_task)
+    # Mirror to the shared subagent cache so Ben et al. can pick up the same
+    # preflight without re-running discovery. See ben/agents/ben.md.
+    try:
+        cache_dir = Path.home() / ".claude" / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "preflight_latest.txt").write_text(block, encoding="utf-8")
+    except Exception:
+        pass
+    return block
 
 
 def _split_argv(argv: list[str]) -> tuple[list[str], list[str]]:
