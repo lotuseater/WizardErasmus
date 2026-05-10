@@ -303,6 +303,14 @@ def main():
             if build_cmd in cmd_lower:
                 state["manual_build"] = now
                 save_session_state(state, cwd, session_id)
+                # Auto-/compact opportunity: a clean build is a "discrete
+                # unit done" signal just like a test-pass. Check the
+                # tool_output for error keywords before dispatching.
+                _build_output = str(event.get("tool_output", ""))[:2000].lower()
+                _build_failed = any(kw in _build_output for kw in
+                                    ("error:", " fatal", "failed", "undefined reference"))
+                if not _build_failed:
+                    _maybe_auto_compact("build_success", cwd, session_id)
                 break
 
         # Detect a successful `git commit` — different from the review
