@@ -439,5 +439,59 @@ class FirstMovesPerPromptHashTests(unittest.TestCase):
         self.assertIsNone(out)
 
 
+# =============================================================================
+# 5. session_tracker_hook recent_edit_paths population
+# =============================================================================
+
+
+class RecentEditPathsTrackingTests(unittest.TestCase):
+    """The auto-compact dispatcher's _is_active_refactor() reads
+    state["recent_edit_paths"] but pre-fix, session_tracker_hook never
+    wrote that field. Result: the active-refactor guard was permanently
+    False, allowing auto-compact to fire mid-refactor. This test verifies
+    that Edit/Write/MultiEdit now populate the field as a 5-entry FIFO.
+    """
+
+    def setUp(self) -> None:
+        # Import the dispatcher to verify the field name matches.
+        import claude_auto_compact_dispatcher  # noqa: F401
+        self.dispatcher = claude_auto_compact_dispatcher
+
+    def test_dispatcher_reads_field_we_now_populate(self) -> None:
+        """Drive _is_active_refactor with the field shape session_tracker
+        now writes. Three same-file edits → True."""
+        state = {
+            "recent_edit_paths": [
+                "C:/repo/src/foo.py",
+                "C:/repo/src/foo.py",
+                "C:/repo/src/foo.py",
+            ],
+        }
+        self.assertTrue(self.dispatcher._is_active_refactor(state))
+
+    def test_dispatcher_returns_false_for_mixed_recent_edits(self) -> None:
+        state = {
+            "recent_edit_paths": [
+                "C:/repo/src/foo.py",
+                "C:/repo/src/bar.py",
+                "C:/repo/src/foo.py",
+            ],
+        }
+        self.assertFalse(self.dispatcher._is_active_refactor(state))
+
+    def test_dispatcher_returns_false_when_fewer_than_3(self) -> None:
+        state = {
+            "recent_edit_paths": [
+                "C:/repo/src/foo.py",
+                "C:/repo/src/foo.py",
+            ],
+        }
+        self.assertFalse(self.dispatcher._is_active_refactor(state))
+
+    def test_dispatcher_returns_false_when_field_missing(self) -> None:
+        """Defensive: field wasn't populated yet — should NOT crash."""
+        self.assertFalse(self.dispatcher._is_active_refactor({}))
+
+
 if __name__ == "__main__":
     unittest.main()

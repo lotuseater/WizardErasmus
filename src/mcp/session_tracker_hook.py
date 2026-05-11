@@ -192,7 +192,7 @@ def main():
         sys.exit(0)
 
     # Track file edits + memory contradiction check
-    if tool_name in ("Edit", "Write"):
+    if tool_name in ("Edit", "Write", "MultiEdit"):
         file_path = ""
         new_content = ""
         if isinstance(tool_input, dict):
@@ -212,6 +212,20 @@ def main():
                 basename = os.path.basename(file_path)
                 file_edits[basename] = file_edits.get(basename, 0) + 1
                 state["file_edits"] = file_edits
+
+                # Track last 5 edited paths so
+                # claude_auto_compact_dispatcher._is_active_refactor()
+                # can detect "3 edits to the same file in a row" (active
+                # multi-step refactor) and skip the /compact dispatch.
+                # Previously this field was never populated → guard was
+                # permanently False → auto-compact could fire mid-refactor
+                # and lose context the orchestrator still needed.
+                recent = state.get("recent_edit_paths") or []
+                if not isinstance(recent, list):
+                    recent = []
+                recent.append(file_path)
+                state["recent_edit_paths"] = recent[-5:]
+
                 save_session_state(state, cwd, session_id)
 
                 # File churn warning at 10+ edits
