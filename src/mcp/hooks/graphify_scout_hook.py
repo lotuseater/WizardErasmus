@@ -1450,11 +1450,144 @@ def _baseline_fallback_paths(root: Path, limit: int = 4) -> list:
     return found
 
 
+_ANAPHORA_MAX_AGE_SECONDS = 10 * 60   # 10 min: prior predictions still relevant
+_ANAPHORA_MIN_PROMPT_LEN = 2
+
+# Anaphora markers — words that signal "this prompt continues the prior
+# turn" so we know it's safe to re-surface predicted_paths. A bare
+# identifier like "pipeline_runner" should NOT trigger anaphora (it's a
+# name, not a reference). Pronouns + continuation verbs ARE anaphoric.
+# Word-boundary anchored to keep the matcher honest.
+_ANAPHORA_MARKER_RE = re.compile(
+    r"\b(?:"
+    # Pronouns + demonstratives
+    r"it|its|they|them|this|that|these|those|there|here|"
+    # Continuation / acknowledgement words
+    r"go|now|next|then|also|continue|continues|continuing|please|ok|okay|"
+    r"yes|yeah|yep|sure|do|done|good|great|"
+    # Common follow-up actions
+    r"commit|push|rebuild|retest|rerun|test|run|build|fix|"
+    # Conjunctions
+    r"and|plus|or|so|too"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _maybe_emit_anaphora(payload: dict, cwd: str, prompt: str) -> int:
+    """Re-surface the prior turn's predicted_paths for a short follow-up
+    prompt that fails the regular ``_should_render`` gate.
+
+    Forensic context (2026-05-11): topdown session had 62 UPS fires and ~0
+    packs emitted because most prompts were anaphoric ("commit, push",
+    "now test", "go on") — they have fewer than 2 prompt-terms or no
+    verb/phrase trigger, so the regular shortlist scorer wisely declines
+    to fabricate a list. But the orchestrator IS continuing the prior
+    task; the prior turn's predicted_paths still describe the right reads.
+    Re-surfacing them keeps the gate engaged across the follow-up turn
+    instead of going dark.
+
+    Returns 0 (the conventional hook exit code) on every path. Emits
+    output only when fresh predicted_paths exist and dedup allows.
+    """
+    if not prompt or len(prompt) < _ANAPHORA_MIN_PROMPT_LEN:
+        return 0
+    if _has_existing_pack(prompt):
+        return 0
+    # Bare identifiers / single tokens are NOT anaphoric — they're names
+    # or symbols. Require an actual anaphora marker (pronoun, continuation
+    # word, or follow-up verb) so we only fire on real follow-up prompts.
+    # Regression from 2026-05-11: without this gate, "run_pipeline_kernel_mode"
+    # as a bare-identifier prompt triggered the anaphora pack (existing
+    # test "test_does_not_fire_on_bare_snake_case_identifier" caught it).
+    if _ANAPHORA_MARKER_RE.search(prompt) is None:
+        return 0
+    try:
+        parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if parent_dir not in sys.path:
+            sys.path.insert(0, parent_dir)
+        from hook_utils import load_session_state, save_session_state  # type: ignore
+        session_id = (payload.get("session_id")
+                      or payload.get("sessionId") or "")
+        state = load_session_state(cwd, session_id) or {}
+    except Exception:
+        return 0
+    pred = state.get("predicted_paths") or {}
+    if not isinstance(pred, dict):
+        return 0
+    ts = pred.get("ts")
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return 0
+    if time.time() - float(ts) > _ANAPHORA_MAX_AGE_SECONDS:
+        return 0
+    paths = pred.get("paths") or []
+    if not isinstance(paths, list) or not paths:
+        return 0
+    # Normalise paths back to repo-relative form for display — they were
+    # persisted absolute (per ``_absolutize_paths``).
+    rel_paths: list[str] = []
+    base = Path(cwd) if cwd else None
+    for p in paths[:8]:
+        if not isinstance(p, str):
+            continue
+        s = p
+        try:
+            if base is not None:
+                pp = Path(p)
+                if pp.is_absolute():
+                    try:
+                        s = str(pp.relative_to(base.resolve())).replace("\\", "/")
+                    except ValueError:
+                        s = p
+        except Exception:
+            pass
+        rel_paths.append(s)
+    if not rel_paths:
+        return 0
+    # Render a slim anaphora variant — labelled differently so the model
+    # knows this is "carried over from prior turn" rather than fresh
+    # term-match scoring.
+    lines = [
+        '<context_pack variant="graphify_scout_pack" '
+        'source="wizard_erasmus_graphify_hook" mode="anaphora">',
+        "PRE-FLIGHT (carried over from a recent turn — the prompt is "
+        "anaphoric).",
+        f"  cwd: {cwd}",
+        "RECENT_CANDIDATE_PATHS (still gate-enforced — the prior fire's "
+        "predictions remain in effect):",
+    ]
+    for p in rel_paths:
+        lines.append(f"- {p}")
+    lines.append(
+        "USAGE: this is a follow-up of a recent turn; the candidate paths "
+        "from that turn still apply. If you've already opened one of them, "
+        "the gate is lifted."
+    )
+    lines.append("</context_pack>")
+    block = "\n".join(lines)
+    if not _dedup_should_emit("graphify_scout_anaphora", block, prompt):
+        return 0
+    try:
+        sys.stdout.write(block)
+        sys.stdout.write("\n")
+    except OSError:
+        return 0
+    _record_emission(cwd, prompt, rel_paths, mode="anaphora")
+    return 0
+
+
 def _handle_user_prompt_submit(payload: dict) -> int:
     prompt = (payload.get("prompt") or "").strip()
     cwd = payload.get("cwd") or os.getcwd()
-    if not prompt or not _should_render(prompt) or _has_existing_pack(prompt):
+    if not prompt or _has_existing_pack(prompt):
         return 0
+    if not _should_render(prompt):
+        # Short follow-up prompts ("commit, push", "go on", "now test")
+        # fail the strict 2-term + verb threshold. Re-surface the prior
+        # turn's predicted_paths if they're still fresh — the gate must
+        # stay engaged across anaphoric turns or it goes dark exactly when
+        # the orch is most likely to act on the prior prediction.
+        return _maybe_emit_anaphora(payload, cwd, prompt)
     root = Path(cwd)
     if not root.is_dir():
         return 0

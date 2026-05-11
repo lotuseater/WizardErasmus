@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""SessionStart + UserPromptSubmit hook — surface pending auto-compact markers.
+
+Forensic context (2026-05-11, three-session audit):
+  - codex      474 turns, 92M  cache_read, /compact fired 0×
+  - topdown   1422 turns, 277M cache_read, /compact fired 0×
+  - applehedge ???   turns,            ?, /compact fired 0×
+
+The dispatcher (claude_auto_compact_dispatcher.py) writes
+``~/.claude/cache/auto_compact_pending.json`` on every milestone (build_success,
+test_pass, git_commit). It tries two delivery channels: wizard pwsh injector
+and WIZARD_PWSH_CONTROL_PIPE. Both require a wizard-managed terminal. In
+user-launched Claude sessions (VS Code terminal, plain pwsh) neither resolves
+→ ``delivered: false`` → marker rotting on disk, orchestrator never aware.
+
+This hook is the structural safety net. On every SessionStart AND
+UserPromptSubmit it reads the marker file. If a pending dispatch exists
+(``delivered=false`` and ``ts`` within the last 60 minutes), it surfaces
+that fact as ``additionalContext`` so the orchestrator can type ``/compact``
+itself. Per-session surface count is tracked to avoid spamming every prompt
+forever — after MAX_SURFACES emissions the marker is cleared.
+
+Why structural-on-input matters (Cognos 2026-04-17 insight):
+  Advisory hooks ~0% effective. The dispatcher already wrote what should
+  happen; this hook just ensures the orchestrator SEES it on the next prompt.
+  Because UserPromptSubmit fires guaranteed before every orch reply, the
+  notice lands in the model's context window where it can actually act.
+
+Bypass: ``WIZARD_AUTO_COMPACT_MARKER=0``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+# UTF-8 stdout — Windows default cp1251 can't encode em-dashes etc.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, ValueError):
+    pass
+
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE.parent))   # src/mcp/
+sys.path.insert(0, str(_HERE))           # src/mcp/hooks/
+
+# A marker becomes irrelevant after this many seconds — the win it represented
+# (deferred /compact opportunity) has passed; new context has accumulated.
+MAX_MARKER_AGE_SECONDS = 60 * 60        # 60 min
+
+# How many times the same marker is surfaced before we give up. The
+# orchestrator either acts on a prompt or doesn't; persistent reminders
+# become noise. Empirically: 3 nudges = enough to catch the next prompt
+# turn, not enough to overwhelm long-form work.
+MAX_SURFACES = 3
+
+# Cache dir mirror — keep in sync with claude_auto_compact_dispatcher.
+_MARKER_PATH = Path.home() / ".claude" / "cache" / "auto_compact_pending.json"
+
+
+def _disabled() -> bool:
+    val = (os.environ.get("WIZARD_AUTO_COMPACT_MARKER") or "on").strip().lower()
+    return val in ("0", "false", "no", "off", "disabled")
+
+
+def _read_marker() -> dict | None:
+    try:
+        text = _MARKER_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def _clear_marker() -> None:
+    try:
+        _MARKER_PATH.unlink()
+    except OSError:
+        pass
+
+
+def _marker_actionable(payload: dict, now: float) -> bool:
+    """A marker is actionable if it's recent, undelivered (or channel
+    failed), and hasn't been already-acted-on by a previous session."""
+    ts = payload.get("ts")
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return False
+    if now - float(ts) > MAX_MARKER_AGE_SECONDS:
+        return False
+    # delivered=True means a pwsh/pipe channel actually typed /compact — no
+    # need to nudge the orch about it (compact already happened or queued).
+    if payload.get("delivered") is True:
+        return False
+    # channel=None corresponds to "tried both, both failed" — exactly the
+    # case this surfacer was built for.
+    return True
+
+
+def _resolve_session(event: dict) -> tuple[str, str]:
+    cwd = (event.get("cwd")
+           or os.environ.get("CLAUDE_PROJECT_DIR")
+           or os.getcwd())
+    session_id = (event.get("session_id") or event.get("sessionId") or "")
+    return cwd, session_id
+
+
+def _build_notice(payload: dict, surface_count: int) -> str:
+    reason = str(payload.get("reason") or "milestone")
+    iso = str(payload.get("iso") or "")
+    turn = payload.get("turn")
+    channels = payload.get("channel_attempts") or {}
+    chan_summary = ", ".join(f"{k}={v}" for k, v in channels.items()) if channels else "n/a"
+    return (
+        f"<auto-compact-pending>\n"
+        f"A /compact opportunity fired at {iso} (reason={reason}, turn={turn})\n"
+        f"but automatic delivery failed (channels: {chan_summary}).\n"
+        f"\n"
+        f"This typically means the dispatcher couldn't find a wizard-managed\n"
+        f"pwsh terminal — common in user-launched Claude sessions.\n"
+        f"\n"
+        f"If you've completed a discrete unit of work since {iso},\n"
+        f"consider typing `/compact` now. /compact collapses prior turns into\n"
+        f"a summary and dramatically reduces per-turn cache_read for the rest\n"
+        f"of this session. Aggregate savings compound across the remaining\n"
+        f"turns (~30K cache_read per following turn for a typical mid-session).\n"
+        f"\n"
+        f"This notice will surface up to {MAX_SURFACES}× then auto-clear\n"
+        f"(seen {surface_count}/{MAX_SURFACES} so far this session).\n"
+        f"</auto-compact-pending>"
+    )
+
+
+def main() -> int:
+    if _disabled():
+        return 0
+    try:
+        event = json.load(sys.stdin)
+    except Exception:
+        return 0
+    if not isinstance(event, dict):
+        return 0
+
+    event_name = (event.get("hook_event_name")
+                  or event.get("hookEventName") or "")
+    # Trigger on both SessionStart and UserPromptSubmit. Don't trigger on
+    # tool events — those have their own hooks, and adding a per-tool surface
+    # would re-fire dozens of times per turn.
+    if event_name not in ("SessionStart", "UserPromptSubmit"):
+        return 0
+
+    payload = _read_marker()
+    if not payload:
+        return 0
+
+    now = time.time()
+    if not _marker_actionable(payload, now):
+        # Marker exists but is stale or already-delivered — clear it so
+        # the file doesn't sit around forever.
+        if payload.get("delivered") is True:
+            _clear_marker()
+        elif (now - float(payload.get("ts") or 0)) > MAX_MARKER_AGE_SECONDS:
+            _clear_marker()
+        return 0
+
+    cwd, session_id = _resolve_session(event)
+
+    # Per-session surface counter — keyed in session_state so multiple
+    # prompts in the same session collaborate.
+    try:
+        from hook_utils import load_session_state, save_session_state  # type: ignore
+        state = load_session_state(cwd, session_id) or {}
+    except Exception:
+        state = {}
+
+    marker_ts = float(payload.get("ts") or 0)
+    seen = state.get("auto_compact_marker_seen") or {}
+    if not isinstance(seen, dict):
+        seen = {}
+    key = f"{int(marker_ts)}"
+    surface_count = int(seen.get(key, 0) or 0)
+
+    if surface_count >= MAX_SURFACES:
+        # We've nudged enough. Clear so future sessions don't see the same
+        # stale marker; orchestrator either acted or chose not to.
+        _clear_marker()
+        return 0
+
+    notice = _build_notice(payload, surface_count + 1)
+
+    # Persist surface count BEFORE emitting so even a downstream failure
+    # doesn't cause double-counting on retry.
+    seen[key] = surface_count + 1
+    state["auto_compact_marker_seen"] = seen
+    try:
+        save_session_state(state, cwd, session_id)
+    except Exception:
+        pass
+
+    out = {
+        "hookSpecificOutput": {
+            "hookEventName": event_name,
+            "additionalContext": notice,
+        }
+    }
+    try:
+        print(json.dumps(out, ensure_ascii=False))
+    except Exception:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

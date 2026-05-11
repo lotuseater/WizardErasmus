@@ -171,6 +171,115 @@ def _mark_fired(session_id: str) -> None:
         pass
 
 
+# Per-prompt-hash gating: after the canonical first-of-session fire, allow a
+# lightweight prediction emit on each NEW prompt in the same session. Without
+# this gate the hook goes dark for follow-up prompts in the same repo —
+# topdown's 1422-turn session fired 0 first_moves after the initial turn
+# because every subsequent prompt routed to the secondary-repo path which
+# requires a different directory mention.
+_MAX_PROMPT_HASHES_PER_SESSION = 32
+
+
+def _prompts_seen_path(session_id: str) -> Path | None:
+    if not session_id:
+        return None
+    return _FIRED_DIR / f"{session_id}.prompts.json"
+
+
+def _load_prompts_seen(session_id: str) -> dict:
+    path = _prompts_seen_path(session_id)
+    if path is None:
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_prompts_seen(session_id: str, seen: dict) -> None:
+    path = _prompts_seen_path(session_id)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(seen, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _already_fired_for_prompt(session_id: str, prompt_sha: str) -> bool:
+    if not prompt_sha:
+        return False
+    seen = _load_prompts_seen(session_id)
+    return prompt_sha in seen
+
+
+def _mark_fired_for_prompt(session_id: str, prompt_sha: str) -> None:
+    if not session_id or not prompt_sha:
+        return
+    seen = _load_prompts_seen(session_id)
+    seen[prompt_sha] = int(time.time())
+    # Trim to the most recent N entries so the file doesn't grow unbounded
+    # across a long session.
+    if len(seen) > _MAX_PROMPT_HASHES_PER_SESSION:
+        ordered = sorted(seen.items(), key=lambda kv: kv[1])
+        keep = ordered[-_MAX_PROMPT_HASHES_PER_SESSION:]
+        seen = dict(keep)
+    _save_prompts_seen(session_id, seen)
+
+
+def _emit_lightweight_prediction(cwd: str, prompt: str, session_id: str) -> dict | None:
+    """Run predict() and emit suggested reads WITHOUT pre-caching contents.
+
+    Used on second-and-later prompts in the same session. The first-fire
+    path does the expensive prefetch (pre-reading files into tool_cache);
+    follow-up prompts just surface predictions as advisory hints. Returns
+    a hookSpecificOutput payload or None when prediction yields nothing.
+    """
+    if move_predictor is None:
+        return None
+    try:
+        bundle = move_predictor.predict(cwd, prompt)
+    except Exception:
+        return None
+    if not bundle.moves or bundle.confidence < 0.30:
+        return None
+    reads = [m for m in bundle.moves if m.kind == "read"]
+    other = [m for m in bundle.moves if m.kind in {"glob", "grep", "bash"}]
+    lines = [
+        f"first_moves follow-up prediction (intent={bundle.intent}, "
+        f"confidence={bundle.confidence:.2f}). New prompt hash this "
+        f"session — not pre-cached, call Read directly if useful:",
+        "",
+    ]
+    for m in reads[:5]:
+        path = m.payload.get("file_path") or ""
+        if path:
+            lines.append(f"  - read {path}  (conf {m.confidence:.2f}; {m.reason})")
+    if other:
+        lines.append("")
+        for m in other[:3]:
+            try:
+                payload_str = json.dumps(m.payload, ensure_ascii=False)
+            except Exception:
+                payload_str = str(m.payload)
+            lines.append(f"  - {m.kind} {payload_str}  (conf {m.confidence:.2f}; {m.reason})")
+    body = "\n".join(lines)
+    if len(body) > MAX_CONTEXT_CHARS:
+        body = body[: MAX_CONTEXT_CHARS - 60] + "\n... (truncated)"
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": body,
+        }
+    }
+
+
 def _read_file_capped(path: str) -> str | None:
     try:
         size = os.path.getsize(path)
@@ -402,9 +511,31 @@ def main() -> None:
     # session's repo, so writing into tool_cache could mislead later turns);
     # we just emit the predictor's suggested moves as a hint.
     if _already_fired(session_id):
+        # First, check if the prompt names a DIFFERENT repo — that path
+        # is unchanged. Same-repo follow-ups fall through to the
+        # per-prompt-hash lightweight predictor below.
         secondary = _maybe_predict_secondary_repo(prompt, cwd)
         if secondary:
             _emit(secondary)
+            sys.exit(0)
+        # Per-prompt-hash gating: emit a lightweight prediction (no
+        # pre-cache writes) for prompts we haven't seen this session.
+        # Topdown forensic (2026-05-11): 1422-turn session fired 0
+        # first_moves after the initial turn because every subsequent
+        # prompt routed to the secondary-repo path (which requires a
+        # different directory mention) and same-repo follow-ups got
+        # nothing. This gate keeps prediction available across follow-ups.
+        try:
+            prompt_sha = hashlib.sha1(
+                prompt.encode("utf-8", "ignore")
+            ).hexdigest()[:12]
+        except Exception:
+            prompt_sha = ""
+        if prompt_sha and not _already_fired_for_prompt(session_id, prompt_sha):
+            light = _emit_lightweight_prediction(cwd, prompt, session_id)
+            if light:
+                _mark_fired_for_prompt(session_id, prompt_sha)
+                _emit(light)
         sys.exit(0)
 
     project_warm = _warm_project_context(cwd, prompt)

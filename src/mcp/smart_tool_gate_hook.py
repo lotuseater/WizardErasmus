@@ -355,14 +355,25 @@ def _build_block_text(tool_name: str, reason: str, predicted_paths: list[str],
             f"     because warm-thread reuse keeps per-iteration cache_read flat.\n"
         )
     else:
+        # Ben elevated to #1 (2026-05-11). The three-session forensic
+        # audit (codex 474t / topdown 1422t / applehedge) found Ben was
+        # spawned <=2x per session despite hundreds of read-heavy moves
+        # the orchestrator made inline. Cognos rule: the FIRST listed
+        # alternative gets picked. With Ben last (#5) it was effectively
+        # invisible. With Ben #1 and a "warm-thread reuse via SendMessage"
+        # explicit nudge, read-heavy survey work routes through Ben.
         alts = [
+            ("Ben — read-heavy survey / triage / inventory", _BEN_REDIRECT),
             ("first_moves_predict", _PREDICT_REDIRECT.format(project_dir=project_dir)),
             ("recall_memories", _RECALL_REDIRECT),
             ("prepare_context", _PREPARE_REDIRECT),
             ("repomix", _REPOMIX_REDIRECT),
-            ("Ben for read-heavy survey / triage / inventory", _BEN_REDIRECT),
         ]
-        loop_note = ""
+        loop_note = (
+            f"  ** Tip: Ben + warm-thread reuse keeps per-iteration\n"
+            f"     cache_read flat. If session_state.ben_agent_id is set,\n"
+            f"     SendMessage(to=<id>, ...) saves the ~12K cold-start cost.\n"
+        )
 
     body_lines = []
     for i, (label, body) in enumerate(alts, start=1):
