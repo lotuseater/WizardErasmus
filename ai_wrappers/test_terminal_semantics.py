@@ -43,6 +43,14 @@ def test_classify_claude_terminal_state_variants():
     assert classify_claude_terminal_state("You've hit your limit · resets 3:50am (Europe/Kiev)") == "rate_limited"
     assert classify_claude_terminal_state("You've hit your weekly limit · resets Mon 12:00am") == "rate_limited"
     assert classify_claude_terminal_state("5-hour limit reached - resets 11:00 PM") == "rate_limited"
+    # Anthropic banner phrasings observed 2026-05-11: bare-hour times
+    # ("8 PM", "8pm"), 24-hour times ("20:00"), and the full
+    # "Your limit will reset at …" sentence. All must classify as
+    # rate_limited so IdleWatchLoop._recover_rate_limit fires.
+    assert classify_claude_terminal_state("Your limit will reset at 8 PM") == "rate_limited"
+    assert classify_claude_terminal_state("Your limit will reset at 8 PM (PT)") == "rate_limited"
+    assert classify_claude_terminal_state("You've reached your usage limit. Try again at 20:00") == "rate_limited"
+    assert classify_claude_terminal_state("Claude Opus\nYour limit will reset at 8pm\nType your message") == "rate_limited"
     assert classify_claude_terminal_state("Claude Code\nPlan mode\nType your message") == "plan_mode"
     assert classify_claude_terminal_state("Claude Opus ready\nType your message") == "claude_ready"
 

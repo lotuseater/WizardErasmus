@@ -96,7 +96,17 @@ _CLAUDE_PLAN_MODE_MARKER = re.compile(
     re.IGNORECASE,
 )
 _CLAUDE_RATE_LIMIT_MARKER = re.compile(
-    r"(?:hit\s+your(?:\s+\w+){0,4}\s+limit|5-hour\s+limit\s+reached|usage\s+limit|rate\s+limit|limit\s+reached|resets?\s+\d{1,2}:\d{2}\s*(?:am|pm)?)",
+    r"(?:"
+    r"hit\s+your(?:\s+\w+){0,4}\s+limit"
+    r"|reached\s+your(?:\s+\w+){0,4}\s+limit"
+    r"|your(?:\s+\w+){0,4}\s+limit\s+(?:will\s+)?resets?"
+    r"|5[-\s]?hour\s+limit\s+reached"
+    r"|weekly\s+limit\s+reached"
+    r"|usage\s+limit"
+    r"|rate\s+limit"
+    r"|limit\s+reached"
+    r"|resets?\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?\b"
+    r")",
     re.IGNORECASE,
 )
 _CLAUDE_PLAIN_POWERSHELL = _CODEX_PLAIN_POWERSHELL
@@ -276,6 +286,13 @@ def classify_claude_terminal_state(snapshot: str) -> str:
     if (snapshot or "") and _CLAUDE_RESUME_PICKER_MARKER.search(snapshot):
         if not _NO_RESUME_TARGETS_MARKER.search(snapshot):
             return "resume_picker"
+    # Anthropic renders the usage-limit banner full-screen, above the
+    # input-divider that current_prompt_region uses as its cut point. A
+    # tail-only scan can miss it, so probe the whole snapshot first
+    # (mirrors the Gemini classifier and the resume_picker block above).
+    if (snapshot or "") and _CLAUDE_RATE_LIMIT_MARKER.search(snapshot):
+        if not _NO_RESUME_TARGETS_MARKER.search(snapshot):
+            return "rate_limited"
     text = current_prompt_region(snapshot).strip()
     if not text:
         return "no_claude"
