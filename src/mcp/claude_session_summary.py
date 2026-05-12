@@ -218,12 +218,17 @@ def _summary_points(summary: dict[str, Any]) -> list[str]:
     )
     top_files = summary.get("top_read_files") or []
     if top_files:
-        file_bits = [f"{Path(item['name']).name} x{item['count']}" for item in top_files[:3]]
+        # 2026-05-12: cut from 3 → 2 entries. The third entry rarely
+        # represents a file the new session will touch; persistent
+        # cache_read cost across the whole session outweighs its info
+        # value. Shaves ~25 chars from the persistent additionalContext.
+        file_bits = [f"{Path(item['name']).name} x{item['count']}" for item in top_files[:2]]
         points.append("hot reads: " + ", ".join(file_bits))
-    top_tools = summary.get("top_tools") or []
-    if top_tools:
-        tool_bits = [f"{item['name']} x{item['count']}" for item in top_tools[:4]]
-        points.append("top tools: " + ", ".join(tool_bits))
+    # 2026-05-12: removed "top tools" line — knowing the previous session
+    # used Bash×415 doesn't drive any orchestrator decision in the new
+    # session. The line persisted ~80 chars × N turns of cache_read for
+    # negligible signal. The data is still available in the sidecar
+    # summary file for explicit lookups.
     prompt = str(summary.get("last_user_prompt") or "").strip()
     if prompt:
         single_line = re.sub(r"\s+", " ", prompt)[:220]
