@@ -55,6 +55,12 @@ def test_session_tracker_records_manual_git_review(tmp_path, monkeypatch):
         str(tmp_path / "claude_cognitive_session.json"),
     )
     monkeypatch.setattr(hook_utils, "CONVERSATION_DB", str(tmp_path / "wizard_conversation.db"))
+    # Isolate live JSONL fallback: commit_guard / session_tracker may
+    # consult the live session transcript at CLAUDE_CODE_CWD or os.getcwd()
+    # for "recent review" detection. Point both at the empty tmp dir so the
+    # fallback finds nothing and the test exercises only state we set up.
+    monkeypatch.setenv("CLAUDE_CODE_CWD", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
     event = {
         "tool_name": "Bash",
@@ -106,6 +112,9 @@ def test_commit_guard_blocks_commit_without_review(tmp_path, monkeypatch):
         "LEGACY_SESSION_STATE_FILE",
         str(tmp_path / "claude_cognitive_session.json"),
     )
+    # Isolate the live-transcript fallback (see test above for context).
+    monkeypatch.setenv("CLAUDE_CODE_CWD", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
     cwd = "C:/Projects/Wizard_Erasmus"
     session_id = "sess-blocked"
@@ -132,6 +141,9 @@ def test_stop_hook_clears_state_after_allow_warning(tmp_path, monkeypatch):
         "LEGACY_SESSION_STATE_FILE",
         str(tmp_path / "claude_cognitive_session.json"),
     )
+    # Isolate the live-transcript fallback (see test above for context).
+    monkeypatch.setenv("CLAUDE_CODE_CWD", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
     cwd = "C:/Projects/Wizard_Erasmus"
     session_id = "sess-stop"

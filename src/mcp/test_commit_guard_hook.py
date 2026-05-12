@@ -15,6 +15,20 @@ from commit_guard_hook import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_live_transcript_fallback(tmp_path, monkeypatch):
+    """_has_recent_review falls back to scanning the live Claude JSONL
+    transcript at CLAUDE_CODE_CWD or os.getcwd() when no in-state review
+    is found. In a test environment that scan can pick up real recent
+    `mcp__wizard__analyze_git_diff` tool_uses from the developer's actual
+    session, falsely reporting "recent review" when the test wants None.
+    Point both at an empty tmp dir so the fallback finds nothing and
+    each test exercises only what it sets up."""
+    monkeypatch.setenv("CLAUDE_CODE_CWD", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    yield
+
+
 class TestCommandSegments:
     def test_simple_command(self):
         assert _command_segments("git commit -m 'test'") == ["git commit -m 'test'"]
