@@ -44,15 +44,21 @@ class CrossDirScopeTests(unittest.TestCase):
         # for .git/ (not present) and falls back to cwd, which doesn't match.
         self._project_path = self.tmp / "proj"
         os.environ["CLAUDE_PROJECT_DIR"] = str(self._project_path)
-        # Drop cached modules so they pick up the env var.
-        for mod in (
-            "tool_cache",
-            "cache_config",
-            "edit_invalidate_hook",
-        ):
-            sys.modules.pop(mod, None)
-        import tool_cache as tc  # noqa: E402
-        import edit_invalidate_hook as H  # noqa: E402
+        # Refresh module-level state to pick up the env vars set above.
+        # IMPORTANT: use importlib.reload, NOT pop+re-import. Other test
+        # files (test_edit_invalidate_hook.py) import these modules at
+        # module-load time and hold a reference; pop+re-import creates a
+        # NEW module object in sys.modules so their later
+        # `importlib.reload(H)` calls raise "module not in sys.modules"
+        # because the H they hold is the OLD object. reload() refreshes
+        # the existing module in place, preserving identity.
+        import importlib as _il
+        import tool_cache as tc
+        import cache_config  # noqa: F401  — touched by edit_invalidate_hook
+        import edit_invalidate_hook as H
+        _il.reload(tc)
+        _il.reload(cache_config)
+        _il.reload(H)
         self.tc = tc
         self.H = H
         # Build a fake project with two sibling dirs.
@@ -69,12 +75,14 @@ class CrossDirScopeTests(unittest.TestCase):
         os.environ.pop("CLAUDE_PROJECT_DIR", None)
         import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
-        for mod in (
-            "tool_cache",
-            "cache_config",
-            "edit_invalidate_hook",
-        ):
-            sys.modules.pop(mod, None)
+        # Do NOT pop these modules from sys.modules here. Other test files
+        # (e.g. test_edit_invalidate_hook.py) import edit_invalidate_hook at
+        # module load time and later call importlib.reload(H) inside tests;
+        # reload() requires the module to still be in sys.modules. Popping
+        # in tearDown breaks those reload calls with "module not in
+        # sys.modules" ImportError. The setUp above re-pops on every test
+        # entry to force fresh state, which is sufficient for this class's
+        # own isolation; cross-test cleanup is the wrong place to do it.
 
     def _seed_grep(self, path_arg: str) -> str:
         """Seed a Grep entry under `path_arg` and return its cache key."""
