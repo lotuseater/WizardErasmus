@@ -117,27 +117,21 @@ def _resolve_session(event: dict) -> tuple[str, str]:
 
 
 def _build_notice(payload: dict, surface_count: int) -> str:
+    """Compact (~180 chars) notice — every char persists for the rest of
+    the session via cache_read, so terseness matters here. The
+    structural fact is "compact is pending"; the orchestrator can look
+    up reason / iso / channel detail from the marker file itself if it
+    needs them.
+    """
     reason = str(payload.get("reason") or "milestone")
     iso = str(payload.get("iso") or "")
-    turn = payload.get("turn")
-    channels = payload.get("channel_attempts") or {}
-    chan_summary = ", ".join(f"{k}={v}" for k, v in channels.items()) if channels else "n/a"
+    # Format: one line summary, one line action prompt. ~180 chars total.
     return (
-        f"<auto-compact-pending>\n"
-        f"A /compact opportunity fired at {iso} (reason={reason}, turn={turn})\n"
-        f"but automatic delivery failed (channels: {chan_summary}).\n"
-        f"\n"
-        f"This typically means the dispatcher couldn't find a wizard-managed\n"
-        f"pwsh terminal — common in user-launched Claude sessions.\n"
-        f"\n"
-        f"If you've completed a discrete unit of work since {iso},\n"
-        f"consider typing `/compact` now. /compact collapses prior turns into\n"
-        f"a summary and dramatically reduces per-turn cache_read for the rest\n"
-        f"of this session. Aggregate savings compound across the remaining\n"
-        f"turns (~30K cache_read per following turn for a typical mid-session).\n"
-        f"\n"
-        f"This notice will surface up to {MAX_SURFACES}× then auto-clear\n"
-        f"(seen {surface_count}/{MAX_SURFACES} so far this session).\n"
+        f"<auto-compact-pending reason={reason} fired={iso} "
+        f"seen={surface_count}/{MAX_SURFACES}>"
+        f"Type `/compact` to reclaim ~30K cache_read/turn — a /compact "
+        f"opportunity fired but automatic delivery failed in this session "
+        f"type. Marker auto-clears after {MAX_SURFACES} surfaces."
         f"</auto-compact-pending>"
     )
 

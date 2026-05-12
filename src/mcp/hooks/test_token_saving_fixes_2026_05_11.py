@@ -104,6 +104,15 @@ class AutoCompactMarkerHookTests(unittest.TestCase):
         self.assertIn("build_success", ctx)
         self.assertIn("/compact", ctx)
 
+    def test_notice_is_terse(self) -> None:
+        """The notice persists in cache_read for the rest of the session,
+        so size matters. Cap at ~400 chars (current target ~270)."""
+        self._write_marker()
+        rc, out = self._run("UserPromptSubmit")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertLess(len(ctx), 400,
+                        f"notice too verbose ({len(ctx)} chars): {ctx[:200]}")
+
     def test_fires_on_session_start_too(self) -> None:
         self._write_marker()
         rc, out = self._run("SessionStart")
