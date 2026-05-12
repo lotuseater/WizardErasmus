@@ -10,11 +10,19 @@ HOOK = Path(__file__).resolve().parent / "large_file_slicing_hint_hook.py"
 
 
 def _run(event: dict) -> subprocess.CompletedProcess[str]:
+    import os
+    env = os.environ.copy()
+    # The hook now uses hook_output_dedup to suppress identical consecutive
+    # emits in production. Tests fire the same content multiple times to
+    # verify trigger logic, so disable dedup here to avoid silencing the
+    # second-and-later test runs.
+    env["WIZARD_HOOK_DEDUP_DISABLE"] = "1"
     return subprocess.run(
         [sys.executable, str(HOOK)],
         input=json.dumps(event),
         text=True,
         capture_output=True,
+        env=env,
         check=False,
     )
 

@@ -21,7 +21,14 @@ def _run(prompt: str, env: dict | None = None) -> tuple[int, dict | None]:
     """Run the hook's main() with a stdin stub of {prompt: prompt}."""
     payload = {"prompt": prompt}
     raw = json.dumps(payload)
-    with mock.patch.dict(os.environ, env or {}, clear=False):
+    # Disable hook_output_dedup in tests — production dedup suppresses
+    # identical consecutive emits from the same trigger class, which is
+    # correct production behaviour but breaks tests that fire the same
+    # prompt-shape multiple times in one process.
+    merged_env = {"WIZARD_HOOK_DEDUP_DISABLE": "1"}
+    if env:
+        merged_env.update(env)
+    with mock.patch.dict(os.environ, merged_env, clear=False):
         with mock.patch("sys.stdin", io.StringIO(raw)):
             buf = io.StringIO()
             with redirect_stdout(buf):

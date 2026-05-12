@@ -84,6 +84,17 @@ def main() -> int:
             f"Candidate paths:\n{file_hint}\n"
             "</large-file-slicing>"
         )
+        # Dedup: same candidate files → same context block. When the
+        # user repeatedly works on the same large file, the hook fires
+        # the same content each turn; suppressing repeats saves
+        # cache_read across the rest of the refactor session.
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
+            from hook_output_dedup import should_emit  # type: ignore
+            if not should_emit("large_file_slicing_hint", context):
+                return 0
+        except Exception:
+            pass
         print(json.dumps({"additionalContext": context}))
         return 0
     except Exception:

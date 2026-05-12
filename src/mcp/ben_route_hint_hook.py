@@ -376,6 +376,18 @@ def main() -> int:
     else:
         block = _build_hint_block(class_name, phrase, default_model, persisted)
 
+    # Dedup identical consecutive emits (same trigger class + model →
+    # same block). Each emit is ~500 chars; suppressing repeats saves
+    # cache_read across turns where the user's prompt repeatedly matches
+    # the same trigger class.
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
+        from hook_output_dedup import should_emit  # type: ignore
+        if not should_emit(f"ben_route_hint:{class_name}", block):
+            return 0
+    except Exception:
+        pass
+
     try:
         print(json.dumps({"additionalContext": block}, ensure_ascii=False))
     except Exception:

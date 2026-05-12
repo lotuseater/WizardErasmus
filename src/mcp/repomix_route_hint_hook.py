@@ -89,6 +89,16 @@ def main() -> int:
         return 0
     if not TRIGGER_RE.search(prompt):
         return 0
+    # Dedup: HINT is a static constant, so consecutive trigger fires emit
+    # IDENTICAL content. Each emit is ~300 chars × N repomix-trigger
+    # prompts × remaining turns of cache_read. Strong dedup candidate.
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
+        from hook_output_dedup import should_emit  # type: ignore
+        if not should_emit("repomix_route_hint", HINT):
+            return 0
+    except Exception:
+        pass
     try:
         print(json.dumps({"additionalContext": HINT}))
     except Exception:
