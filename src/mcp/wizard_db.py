@@ -21,6 +21,13 @@ import wizard_db_reasoning
 import wizard_db_tool_usage
 import wizard_db_working_memory
 
+# Re-export _beta_credible_interval for backward compat: the function was
+# moved into wizard_db_reasoning during the 2026-04-17 Cognos port, but
+# existing callers (test_beta_credible_interval.py and anything that did
+# wizard_db._beta_credible_interval) still expect it here. Keeping the
+# alias is cheaper than touching every caller and preserves API surface.
+_beta_credible_interval = wizard_db_reasoning._beta_credible_interval
+
 DEFAULT_DB_PATH = os.environ.get("WIZARD_DB", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "wizard_state.db"
 ))

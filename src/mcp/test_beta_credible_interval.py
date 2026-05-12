@@ -22,6 +22,10 @@ class BetaCredibleIntervalTests(unittest.TestCase):
         src_mcp = Path(__file__).resolve().parent
         if str(src_mcp) not in sys.path:
             sys.path.insert(0, str(src_mcp))
+        # _beta_credible_interval moved into wizard_db_reasoning during
+        # the 2026-04-17 Cognos port, but wizard_db re-exports it for
+        # backward compat. Keep imports against wizard_db so the test
+        # also exercises that re-export.
         if "wizard_db" in sys.modules:
             self.db_mod = importlib.reload(sys.modules["wizard_db"])
         else:
