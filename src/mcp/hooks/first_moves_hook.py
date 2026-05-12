@@ -233,6 +233,55 @@ def _mark_fired_for_prompt(session_id: str, prompt_sha: str) -> None:
     _save_prompts_seen(session_id, seen)
 
 
+def _persist_followup_predicted_paths(cwd: str, session_id: str,
+                                       reads: list) -> None:
+    """Mirror graphify_scout's predicted_paths convention so the next
+    short anaphoric prompt can re-surface these predictions via
+    graphify_scout_hook._maybe_emit_anaphora. Without this bridge, the
+    anaphora gate has nothing to re-surface unless graphify_scout itself
+    fired on a prior turn — many sessions never trigger graphify (no
+    verb-trigger prompts). Closing the loop here means first_moves
+    predictions ALSO feed anaphora.
+    """
+    if not reads:
+        return
+    paths = []
+    base = Path(cwd) if cwd else None
+    for m in reads[:8]:
+        p = m.payload.get("file_path") or ""
+        if not p:
+            continue
+        # Absolutise to match the smart_tool_gate's compare-shape.
+        try:
+            pp = Path(p)
+            if not pp.is_absolute() and base is not None:
+                pp = base / p
+            paths.append(str(pp))
+        except Exception:
+            paths.append(p)
+    if not paths:
+        return
+    try:
+        parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if parent_dir not in sys.path:
+            sys.path.insert(0, parent_dir)
+        from hook_utils import (  # type: ignore
+            load_session_state, save_session_state,
+        )
+        state = load_session_state(cwd, session_id) or {}
+        state["predicted_paths"] = {
+            "ts": time.time(),
+            "paths": paths,
+            "source": "first_moves_followup",
+        }
+        # Reset graphify's consumption flag so the gate re-engages on the
+        # next Read in this session.
+        state["graphify_path_consumed"] = 0
+        save_session_state(state, cwd, session_id)
+    except Exception:
+        pass
+
+
 def _emit_lightweight_prediction(cwd: str, prompt: str, session_id: str) -> dict | None:
     """Run predict() and emit suggested reads WITHOUT pre-caching contents.
 
@@ -240,6 +289,10 @@ def _emit_lightweight_prediction(cwd: str, prompt: str, session_id: str) -> dict
     path does the expensive prefetch (pre-reading files into tool_cache);
     follow-up prompts just surface predictions as advisory hints. Returns
     a hookSpecificOutput payload or None when prediction yields nothing.
+
+    Also persists predicted_paths in session_state so graphify_scout's
+    anaphora gate can re-surface these predictions on the next short
+    follow-up prompt (closing the prediction → re-surface loop).
     """
     if move_predictor is None:
         return None
@@ -251,6 +304,9 @@ def _emit_lightweight_prediction(cwd: str, prompt: str, session_id: str) -> dict
         return None
     reads = [m for m in bundle.moves if m.kind == "read"]
     other = [m for m in bundle.moves if m.kind in {"glob", "grep", "bash"}]
+    # Persist predictions BEFORE building the body so the state write
+    # happens even if the body assembly raises.
+    _persist_followup_predicted_paths(cwd, session_id, reads)
     lines = [
         f"first_moves follow-up prediction (intent={bundle.intent}, "
         f"confidence={bundle.confidence:.2f}). New prompt hash this "

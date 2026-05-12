@@ -419,6 +419,60 @@ class FirstMovesPerPromptHashTests(unittest.TestCase):
         self.assertIn("first_moves follow-up prediction", ctx)
         self.assertIn("src/foo.py", ctx)
 
+    def test_lightweight_persists_predicted_paths(self) -> None:
+        """Closing the loop: follow-up prediction MUST write
+        predicted_paths so graphify_scout's anaphora gate can re-surface
+        on the next anaphoric prompt."""
+        class _FakeMove:
+            def __init__(self, kind, payload, conf, reason):
+                self.kind = kind
+                self.payload = payload
+                self.confidence = conf
+                self.reason = reason
+
+        class _FakeBundle:
+            intent = "explore"
+            confidence = 0.5
+            moves = [
+                _FakeMove("read", {"file_path": "src/foo.py"}, 0.8, "match"),
+                _FakeMove("read", {"file_path": "src/bar.py"}, 0.7, "match"),
+            ]
+            notes: list[str] = []
+
+        # Stub hook_utils with an in-memory state.
+        captured: dict = {"state": {}}
+
+        def _load(cwd: str = "", session_id: str = "") -> dict:
+            return dict(captured["state"])
+
+        def _save(state: dict, cwd: str = "", session_id: str = "") -> None:
+            captured["state"] = dict(state)
+
+        fake = mock.MagicMock()
+        fake.load_session_state = _load
+        fake.save_session_state = _save
+        sys.modules["hook_utils"] = fake
+        self.addCleanup(lambda: sys.modules.pop("hook_utils", None))
+
+        fake_predictor = mock.MagicMock()
+        fake_predictor.predict.return_value = _FakeBundle()
+        orig = first_moves_hook.move_predictor
+        first_moves_hook.move_predictor = fake_predictor
+        try:
+            out = first_moves_hook._emit_lightweight_prediction(
+                "C:/test", "now improve it", "sess_persist"
+            )
+        finally:
+            first_moves_hook.move_predictor = orig
+        self.assertIsNotNone(out)
+        pred = captured["state"].get("predicted_paths") or {}
+        self.assertEqual(pred.get("source"), "first_moves_followup")
+        paths = pred.get("paths") or []
+        self.assertTrue(any("foo.py" in p for p in paths))
+        self.assertTrue(any("bar.py" in p for p in paths))
+        # Graphify consumed flag must be reset so the gate re-engages.
+        self.assertEqual(captured["state"].get("graphify_path_consumed"), 0)
+
     def test_lightweight_skips_low_confidence(self) -> None:
         class _FakeBundle:
             intent = "explore"
