@@ -159,16 +159,35 @@ class AutoCompactMarkerHookTests(unittest.TestCase):
         marker_ts = json.loads(self.marker_path.read_text(encoding="utf-8"))["ts"]
         key = f"{int(marker_ts)}"
         # First call: surface_count goes 0 -> 1.
-        rc, out = self._run()
+        rc, out = self._run("SessionStart")
         self.assertEqual(rc, 0)
         self.assertIsNotNone(out)
         seen = self.state_capture["state"].get("auto_compact_marker_seen") or {}
         self.assertEqual(seen.get(key), 1)
-        # Second call: surface_count -> 2.
-        rc, _ = self._run()
+        # Different event-type 70s later — coalesce window has expired,
+        # so second emit fires (count → 2).
+        # Simulate elapsed time by editing the stored last_surface_ts.
+        last_ts = self.state_capture["state"].get("auto_compact_marker_last_surface_ts") or {}
+        last_ts[key] = time.time() - 70
+        self.state_capture["state"]["auto_compact_marker_last_surface_ts"] = last_ts
+        rc, _ = self._run("UserPromptSubmit")
         self.assertEqual(rc, 0)
         seen2 = self.state_capture["state"].get("auto_compact_marker_seen") or {}
         self.assertEqual(seen2.get(key), 2)
+
+    def test_same_turn_coalesce_suppresses_ups_after_session_start(self) -> None:
+        """SessionStart + UserPromptSubmit both fire on first prompt.
+        Emitting the same notice twice in the same turn is pure
+        cache_read waste — the UPS emit must be suppressed when
+        SessionStart already surfaced within 60s."""
+        self._write_marker()
+        rc, out1 = self._run("SessionStart")
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(out1)
+        # Now UPS fires <60s later — should NOT emit.
+        rc, out2 = self._run("UserPromptSubmit")
+        self.assertEqual(rc, 0)
+        self.assertIsNone(out2)
 
     def test_disabled_env_var(self) -> None:
         self._write_marker()

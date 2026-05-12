@@ -185,6 +185,18 @@ def main() -> int:
     key = f"{int(marker_ts)}"
     surface_count = int(seen.get(key, 0) or 0)
 
+    # Same-turn coalesce: SessionStart and UserPromptSubmit both fire on
+    # the first prompt of a session — emitting the same notice twice in
+    # the same turn is pure cache_read waste (~500 chars × remaining
+    # turns). Skip the UserPromptSubmit emit when we already surfaced on
+    # SessionStart for THIS marker within the last 60s.
+    last_surface_ts = state.get("auto_compact_marker_last_surface_ts") or {}
+    if not isinstance(last_surface_ts, dict):
+        last_surface_ts = {}
+    last_ts = float(last_surface_ts.get(key, 0) or 0)
+    if event_name == "UserPromptSubmit" and last_ts > 0 and (now - last_ts) < 60:
+        return 0
+
     if surface_count >= MAX_SURFACES:
         # We've nudged enough. Clear so future sessions don't see the same
         # stale marker; orchestrator either acted or chose not to.
@@ -194,9 +206,13 @@ def main() -> int:
     notice = _build_notice(payload, surface_count + 1)
 
     # Persist surface count BEFORE emitting so even a downstream failure
-    # doesn't cause double-counting on retry.
+    # doesn't cause double-counting on retry. Also record last-surface
+    # timestamp so the same-turn coalesce (SessionStart + UserPromptSubmit
+    # within 60s) can suppress the second emit.
     seen[key] = surface_count + 1
     state["auto_compact_marker_seen"] = seen
+    last_surface_ts[key] = now
+    state["auto_compact_marker_last_surface_ts"] = last_surface_ts
     try:
         save_session_state(state, cwd, session_id)
     except Exception:
