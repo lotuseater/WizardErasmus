@@ -565,6 +565,65 @@ class FirstMovesPerPromptHashTests(unittest.TestCase):
 
 
 # =============================================================================
+# 4b. graphify_scout PreToolUse entry-point hint dedup
+# =============================================================================
+
+
+class GraphifyPreToolUseDedupTests(unittest.TestCase):
+    """The PreToolUse Agent/Glob/Grep entry-point hint emitted ~400 chars
+    on every call with identical content (same canonical first-reads).
+    Wiring through hook_output_dedup suppresses identical consecutive
+    emits — production saving across N Agent calls × remaining turns."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        # Run subprocess so we exercise the actual hook code path.
+        self.hook_path = (Path(__file__).resolve().parent
+                          / "graphify_scout_hook.py")
+
+    def _fire(self, tool_name: str, repo: Path, home: Path,
+              dedup_disabled: bool = False) -> str:
+        import subprocess
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool_name,
+            "tool_input": {},
+            "cwd": str(repo),
+        }
+        env = os.environ.copy()
+        env.pop("WIZARD_GRAPHIFY_SCOUT", None)
+        env["USERPROFILE"] = str(home)
+        env["HOMEDRIVE"] = ""
+        env["HOMEPATH"] = str(home)
+        env["HOME"] = str(home)
+        if dedup_disabled:
+            env["WIZARD_HOOK_DEDUP_DISABLE"] = "1"
+        else:
+            env.pop("WIZARD_HOOK_DEDUP_DISABLE", None)
+        proc = subprocess.run(
+            [sys.executable, str(self.hook_path)],
+            input=json.dumps(payload),
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        return proc.stdout
+
+    def test_dedup_suppresses_identical_consecutive_agent_emits(self) -> None:
+        repo = Path(self.tmpdir.name) / "repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        (repo / "CLAUDE.md").write_text("p", encoding="utf-8")
+        (repo / "README.md").write_text("r", encoding="utf-8")
+        home = Path(self.tmpdir.name) / "home"
+        home.mkdir(parents=True, exist_ok=True)
+        first = self._fire("Agent", repo, home)
+        self.assertTrue(first.strip(),
+                        "first Agent fire should emit hint")
+        second = self._fire("Agent", repo, home)
+        self.assertFalse(second.strip(),
+                         "identical second Agent fire should be deduped silent")
+
+
+# =============================================================================
 # 5. session_tracker_hook recent_edit_paths population
 # =============================================================================
 

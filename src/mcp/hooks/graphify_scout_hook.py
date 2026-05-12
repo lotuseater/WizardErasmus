@@ -1230,6 +1230,15 @@ def _handle_pretooluse(payload: dict) -> int:
     hint = _render_preuse_hint(root, tool_name, budget=_resolve_path_budget())
     if not hint:
         return 0
+    # Content-dedup across consecutive emits: the entry-point list rarely
+    # changes within a session, but this hook fires on every Agent call
+    # (no quota) and adds ~400 chars each time. Suppressing identical
+    # consecutive emits saves ~400 chars × Agent_count × remaining_turns
+    # of cache_read. The slot key includes tool_name so a switch from
+    # Agent → Grep (different copy in the hint) still fires once.
+    slot = f"graphify_preuse_hint:{tool_name}"
+    if not _dedup_should_emit(slot, hint):
+        return 0
     out = {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",

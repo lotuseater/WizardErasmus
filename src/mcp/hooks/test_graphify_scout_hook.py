@@ -1166,6 +1166,10 @@ def _run_pretooluse(
     env["HOMEDRIVE"] = ""
     env["HOMEPATH"] = str(home)
     env["HOME"] = str(home)
+    # Dedup respects this kill-switch — tests that fire the hook N times
+    # with identical content (quota tests, "always emits" tests) need
+    # every call to emit. Production dedup is verified separately.
+    env["WIZARD_HOOK_DEDUP_DISABLE"] = "1"
     if env_extra:
         env.update(env_extra)
     proc = subprocess.run(
