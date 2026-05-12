@@ -553,9 +553,18 @@ def main() -> None:
                 total_project = tool_cache.invalidate_by_project(proj, tool_names=None)
             elif paths:
                 # A normal Edit/Write changes tree-observable state. Purge
-                # pathless project entries such as `git status` as well as
-                # path-scoped Grep/Glob entries that overlap the edited dir.
-                total_project += tool_cache.invalidate_by_project(proj)
+                # pathless project entries (such as `git status`) and any
+                # path-scoped Grep/Glob entries whose path overlaps the
+                # edited file's parent directory. Crucially, do NOT
+                # invalidate_by_project unconditionally: that wipes sibling
+                # directories' Grep entries that have nothing to do with
+                # the edit and was the C3 regression test_sibling_dir_grep_survives
+                # is locking in (pre-C3 behaviour drove 44% of cache churn,
+                # per docs/research/token_usage_patterns_2026_04_20.md §C3).
+                # invalidate_by_dir already handles pathless entries
+                # (tool_cache.py:1552-1554 — "Entries without a discoverable
+                # path are conservatively purged"), so the loop below covers
+                # both pathless and path-scoped entries.
                 dirs_seen: set[str] = set()
                 for p in paths:
                     try:
