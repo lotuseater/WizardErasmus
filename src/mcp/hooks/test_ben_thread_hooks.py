@@ -193,12 +193,16 @@ class GuardHookTests(unittest.TestCase):
         self.assertIsNone(out)
 
     def test_warm_thread_denies_fresh_spawn(self) -> None:
+        # Explicit deny mode (default changed to hint on 2026-05-12 because
+        # SendMessage is not exposed in current Claude Code builds —
+        # denying without an available alternative deadlocks the orch).
         prior = {
             "ben_agent_id": "warmid123",
             "ben_agent_spawned_ts": time.time(),
             "ben_reuse_count": 3,
         }
         rc, out, _state = _run_hook(guard_hook, self._ben_event(),
+                                    env={"WIZARD_BEN_REUSE_GUARD_MODE": "deny"},
                                     fake_state=prior)
         self.assertEqual(rc, 0)
         self.assertIsNotNone(out)
@@ -207,6 +211,21 @@ class GuardHookTests(unittest.TestCase):
         reason = out["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn("warmid123", reason)
         self.assertIn("SendMessage", reason)
+
+    def test_default_mode_is_hint_not_deny(self) -> None:
+        """Regression lock: default must be hint until SendMessage is
+        confirmed available in the Claude Code build."""
+        prior = {
+            "ben_agent_id": "warmid",
+            "ben_agent_spawned_ts": time.time(),
+            "ben_reuse_count": 1,
+        }
+        rc, out, _state = _run_hook(guard_hook, self._ben_event(),
+                                    fake_state=prior)
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(out)
+        self.assertIn("additionalContext", out["hookSpecificOutput"])
+        self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
 
     def test_stale_thread_passes_through(self) -> None:
         prior = {

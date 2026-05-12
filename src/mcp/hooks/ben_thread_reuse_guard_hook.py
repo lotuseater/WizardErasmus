@@ -27,8 +27,17 @@ Live thread criteria (must ALL hold)
 
 Modes via ``WIZARD_BEN_REUSE_GUARD_MODE``:
   off   — disable entirely
-  hint  — emit additionalContext, allow fresh spawn
-  deny  — block (DEFAULT — only mode that actually changes behaviour)
+  hint  — emit additionalContext, allow fresh spawn (DEFAULT)
+  deny  — block fresh spawn outright
+
+Default changed 2026-05-12 from ``deny`` to ``hint``: SendMessage is the
+tool the deny redirect points at, but in the current Claude Code build
+SendMessage is not exposed to the orchestrator (verified via ToolSearch
+2026-05-12). Denying a fresh spawn while the suggested alternative is
+unavailable would deadlock the orchestrator. Hint mode preserves the
+"there's a warm thread, here is its agentId" signal without blocking.
+Set ``WIZARD_BEN_REUSE_GUARD_MODE=deny`` explicitly once SendMessage is
+confirmed in your Claude Code version.
 
 Fail-open: any exception emits empty stdout (passthrough).
 """
@@ -62,12 +71,17 @@ MAX_REUSES = 10
 
 
 def _mode() -> str:
-    val = (os.environ.get("WIZARD_BEN_REUSE_GUARD_MODE") or "deny").strip().lower()
+    # Default changed 2026-05-12 from "deny" to "hint" — SendMessage (the
+    # tool the deny redirect points at) is not available in the current
+    # Claude Code build. Denying a fresh spawn while the alternative is
+    # unavailable would deadlock the orchestrator. Set explicitly to "deny"
+    # once SendMessage is confirmed available.
+    val = (os.environ.get("WIZARD_BEN_REUSE_GUARD_MODE") or "hint").strip().lower()
     if val in ("off", "0", "false", "no", "disabled"):
         return "off"
-    if val in ("hint", "warn", "warning"):
-        return "hint"
-    return "deny"
+    if val in ("deny", "block", "blocking"):
+        return "deny"
+    return "hint"
 
 
 def _resolve_session(event: dict) -> tuple[str, str]:
