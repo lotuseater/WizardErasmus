@@ -175,6 +175,49 @@ class AutoCompactMarkerHookTests(unittest.TestCase):
         seen2 = self.state_capture["state"].get("auto_compact_marker_seen") or {}
         self.assertEqual(seen2.get(key), 2)
 
+    def test_cross_project_marker_suppressed(self) -> None:
+        """Marker fired in project A must not surface in project B.
+        The marker file is global; the relevance is per-cwd."""
+        self._write_marker(cwd="C:/Other/Project")
+        event = {
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": "C:/test",  # different cwd
+            "session_id": "sess",
+        }
+        raw = json.dumps(event)
+        with mock.patch("sys.stdin", io.StringIO(raw)):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = marker_hook.main()
+            text = buf.getvalue().strip()
+        self.assertEqual(rc, 0)
+        self.assertEqual(text, "", "expected silent — marker is from a different project")
+
+    def test_same_project_marker_surfaces(self) -> None:
+        """Sanity: when the marker's cwd matches, the notice surfaces."""
+        self._write_marker(cwd="C:/test")
+        rc, out = self._run("UserPromptSubmit")
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(out)
+
+    def test_marker_without_cwd_field_still_surfaces(self) -> None:
+        """Backward compat: pre-fix markers had no cwd field — they
+        still surface everywhere (the audit-trail value outweighs the
+        cross-project noise for legacy markers)."""
+        payload = {
+            "reason": "build_success",
+            "turn": 5,
+            "ts": time.time(),
+            "iso": "2026-05-11T15:33:05",
+            "channel": None,
+            "delivered": False,
+            # NO cwd field.
+        }
+        self.marker_path.write_text(json.dumps(payload), encoding="utf-8")
+        rc, out = self._run("UserPromptSubmit")
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(out)
+
     def test_same_turn_coalesce_suppresses_ups_after_session_start(self) -> None:
         """SessionStart + UserPromptSubmit both fire on first prompt.
         Emitting the same notice twice in the same turn is pure

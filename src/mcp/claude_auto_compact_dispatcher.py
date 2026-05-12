@@ -207,7 +207,8 @@ def _try_control_pipe(text: str) -> bool:
 
 def _write_marker_file(reason: str, current_turn: int, now: float,
                        channel: str | None = None,
-                       channel_attempts: dict[str, bool] | None = None) -> None:
+                       channel_attempts: dict[str, bool] | None = None,
+                       cwd: str = "") -> None:
     """Channel 3: write a marker file for offline poller / telemetry.
 
     Always best-effort. Doesn't block, doesn't raise. Useful even when
@@ -217,6 +218,12 @@ def _write_marker_file(reason: str, current_turn: int, now: float,
     ``channel_attempts`` is a per-channel success map for diagnostics —
     e.g. ``{"pwsh": False, "pipe": True}`` lets you see which channel
     was tried and how it fared.
+
+    ``cwd`` is the working directory the dispatch fired from. The
+    auto_compact_marker_hook reads this and suppresses the notice when
+    the current session's cwd differs — markers are global on disk but
+    semantically per-project (a /compact in project A doesn't help
+    project B's cache_read curve).
     """
     try:
         cache_dir = Path.home() / ".claude" / "cache"
@@ -229,6 +236,7 @@ def _write_marker_file(reason: str, current_turn: int, now: float,
             "iso": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)),
             "channel": channel,
             "delivered": channel is not None,
+            "cwd": str(cwd or ""),
         }
         if channel_attempts is not None:
             payload["channel_attempts"] = channel_attempts
@@ -305,7 +313,8 @@ def maybe_dispatch_compact(
             channel = "pipe"
 
     _write_marker_file(reason, turn_val, now_val,
-                       channel=channel, channel_attempts=attempts)
+                       channel=channel, channel_attempts=attempts,
+                       cwd=cwd)
 
     if channel is None:
         # No managed terminal reachable. Don't update cooldown — let the

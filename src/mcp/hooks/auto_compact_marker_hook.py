@@ -170,6 +170,25 @@ def main() -> int:
 
     cwd, session_id = _resolve_session(event)
 
+    # Cross-project leak suppression: the marker file is global on disk
+    # (~/.claude/cache/auto_compact_pending.json) but a /compact in
+    # project A doesn't reduce project B's cache_read curve — they're
+    # separate Claude sessions with separate conversation histories.
+    # Surface only when the marker's origin cwd matches the current
+    # session's cwd. Markers without a cwd field (older format) still
+    # surface everywhere — backward compat. Compare case-insensitively
+    # on Windows where path casing varies.
+    marker_cwd = str(payload.get("cwd") or "").strip()
+    if marker_cwd:
+        try:
+            cur_norm = os.path.normcase(os.path.normpath(cwd or "")).rstrip(os.sep)
+            mkr_norm = os.path.normcase(os.path.normpath(marker_cwd)).rstrip(os.sep)
+        except Exception:
+            cur_norm, mkr_norm = (cwd or "").lower(), marker_cwd.lower()
+        if cur_norm and mkr_norm and cur_norm != mkr_norm:
+            # Different project — don't surface someone else's compact.
+            return 0
+
     # Per-session surface counter — keyed in session_state so multiple
     # prompts in the same session collaborate.
     try:
