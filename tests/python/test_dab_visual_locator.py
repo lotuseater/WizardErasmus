@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import time
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,16 @@ def canary_image():
     return image
 
 
+def challenge_image():
+    image = Image.new("RGB", (420, 180), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((24, 36, 350, 96), outline=(45, 45, 45), fill=(252, 252, 252), width=2)
+    draw.rectangle((44, 54, 70, 80), outline="black", fill="white", width=2)
+    draw.line((50, 68, 56, 74, 66, 58), fill=(35, 35, 35), width=2)
+    draw.rectangle((84, 54, 304, 80), outline=(215, 215, 215), fill=(246, 246, 246), width=1)
+    return image
+
+
 def assert_near(actual, expected, tolerance=3):
     assert abs(actual - expected) <= tolerance
 
@@ -52,6 +63,8 @@ def test_locate_visual_detects_checkbox_box_and_inner_box():
     assert best["inner_rect"]["left"] > best["rect"]["left"]
     assert best["inner_rect"]["right"] < best["rect"]["right"]
     assert best["center"] == {"x": 39, "y": 53}
+    assert best["outer_rect"] == best["rect"]
+    assert best["click_point"] == best["center"]
 
 
 def test_locate_visual_detects_input_inside_roi():
@@ -70,6 +83,30 @@ def test_locate_visual_detects_input_inside_roi():
     assert_near(rect["top"], 39)
     assert rect["width"] > 200
     assert rect["height"] >= 28
+
+
+def test_locate_visual_detects_capture_outer_inner_click_point_quickly():
+    dab = load_dab()
+    image = challenge_image()
+
+    started = time.perf_counter()
+    candidates = dab._locate_visual_candidates(image, "captcha", max_candidates=3)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+
+    assert candidates
+    best = candidates[0]
+    assert best["kind"] == "captcha"
+    assert_near(best["outer_rect"]["left"], 23)
+    assert_near(best["outer_rect"]["top"], 35)
+    assert_near(best["outer_rect"]["right"], 351)
+    assert_near(best["outer_rect"]["bottom"], 97)
+    assert_near(best["inner_rect"]["left"], 43)
+    assert_near(best["inner_rect"]["top"], 53)
+    assert_near(best["inner_rect"]["width"], 28)
+    assert_near(best["inner_rect"]["height"], 28)
+    assert_near(best["click_point"]["x"], 57)
+    assert_near(best["click_point"]["y"], 67)
+    assert elapsed_ms < 25
 
 
 def test_rect_offscreen_uses_virtual_screen_intersection():

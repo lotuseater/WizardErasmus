@@ -98,7 +98,7 @@ Screen Capture & Mapping:
     screen_map <hwnd> [output_dir] — Capture screenshot + OCR hotspot map + window metadata
     capture_burst <hwnd> <output_dir> [fps] [duration_s]
                                    — Save a low-FPS frame sequence for debugging
-    locate_visual <hwnd|png> [kind] [max] [roi] — Locate checkbox/button/input/generic_box rects
+    locate_visual <hwnd|png> [kind] [max] [roi] — Locate checkbox/button/input/generic_box/captcha rects
 
 Menu & Process:
     menu <hwnd> <path>              — Navigate menu (e.g. "File->Save")
@@ -510,6 +510,13 @@ try:
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
+
+try:
+    import numpy as _np
+    HAS_NUMPY = True
+except ImportError:
+    _np = None
+    HAS_NUMPY = False
 
 
 def j(obj):
@@ -1222,6 +1229,55 @@ def _rect_payload(left, top, right, bottom):
     }
 
 
+def _rect_area(rect):
+    return max(0, int(rect["width"])) * max(0, int(rect["height"]))
+
+
+def _rect_contains(outer, inner, padding=0):
+    return (
+        outer["left"] <= inner["left"] + padding and
+        outer["top"] <= inner["top"] + padding and
+        outer["right"] >= inner["right"] - padding and
+        outer["bottom"] >= inner["bottom"] - padding
+    )
+
+
+def _clip_rect(rect, width, height):
+    return _rect_payload(
+        max(0, rect["left"]),
+        max(0, rect["top"]),
+        min(width, rect["right"]),
+        min(height, rect["bottom"]),
+    )
+
+
+def _add_screen_fields(candidate, source_meta):
+    window = (source_meta or {}).get("window")
+    if not window or not window.get("rect"):
+        return candidate
+    wr = window["rect"]
+    rect = candidate["rect"]
+    candidate["screen_rect"] = _rect_payload(
+        wr["left"] + rect["left"],
+        wr["top"] + rect["top"],
+        wr["left"] + rect["right"],
+        wr["top"] + rect["bottom"],
+    )
+    click = candidate.get("click_point") or candidate.get("center")
+    if click:
+        candidate["screen_click_point"] = {
+            "x": wr["left"] + click["x"],
+            "y": wr["top"] + click["y"],
+        }
+    center = candidate.get("center")
+    if center:
+        candidate["screen_center"] = {
+            "x": wr["left"] + center["x"],
+            "y": wr["top"] + center["y"],
+        }
+    return candidate
+
+
 def _candidate_payload(left, top, right, bottom, score, kind, offset=(0, 0), scale=1.0, source_meta=None):
     ox, oy = offset
     inv = 1.0 / max(scale, 0.0001)
@@ -1241,29 +1297,22 @@ def _candidate_payload(left, top, right, bottom, score, kind, offset=(0, 0), sca
         "kind": kind,
         "score": round(float(score), 3),
         "rect": rect,
+        "outer_rect": rect,
         "inner_rect": inner,
         "center": {
             "x": int(round((rect["left"] + rect["right"]) / 2)),
             "y": int(round((rect["top"] + rect["bottom"]) / 2)),
         },
     }
-    window = (source_meta or {}).get("window")
-    if window and window.get("rect"):
-        wr = window["rect"]
-        candidate["screen_rect"] = _rect_payload(
-            wr["left"] + rect["left"],
-            wr["top"] + rect["top"],
-            wr["left"] + rect["right"],
-            wr["top"] + rect["bottom"],
-        )
-        candidate["screen_center"] = {
-            "x": int(round((candidate["screen_rect"]["left"] + candidate["screen_rect"]["right"]) / 2)),
-            "y": int(round((candidate["screen_rect"]["top"] + candidate["screen_rect"]["bottom"]) / 2)),
-        }
-    return candidate
+    candidate["click_point"] = dict(candidate["center"])
+    return _add_screen_fields(candidate, source_meta)
 
 
 def _visual_edge_components(image):
+    if HAS_NUMPY:
+        components = _visual_edge_components_numpy(image)
+        if components is not None:
+            return components
     gray = image.convert("L")
     width, height = gray.size
     pix = gray.load()
@@ -1319,6 +1368,59 @@ def _visual_edge_components(image):
     return components
 
 
+def _visual_edge_components_numpy(image):
+    try:
+        arr = _np.asarray(image.convert("L"), dtype=_np.int16)
+        height, width = arr.shape
+        if width < 3 or height < 3:
+            return []
+        center = arr[1:-1, 1:-1]
+        mask = _np.zeros((height, width), dtype=_np.bool_)
+        mask[1:-1, 1:-1] = (
+            (center < 95) |
+            (_np.abs(center - arr[1:-1, 2:]) > 45) |
+            (_np.abs(center - arr[2:, 1:-1]) > 45)
+        )
+        ys, xs = _np.nonzero(mask)
+        remaining = set((ys.astype(_np.int64) * width + xs.astype(_np.int64)).tolist())
+        components = []
+        offsets = (-width - 1, -width, -width + 1, -1, 1, width - 1, width, width + 1)
+        while remaining:
+            start = remaining.pop()
+            stack = [start]
+            min_x = max_x = start % width
+            min_y = max_y = start // width
+            count = 0
+            while stack:
+                idx = stack.pop()
+                count += 1
+                y = idx // width
+                x = idx - (y * width)
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+                for offset in offsets:
+                    nidx = idx + offset
+                    if nidx not in remaining:
+                        continue
+                    ny = nidx // width
+                    nx = nidx - (ny * width)
+                    if abs(nx - x) > 1 or abs(ny - y) > 1:
+                        continue
+                    remaining.remove(nidx)
+                    stack.append(nidx)
+            if count >= 16:
+                components.append((min_x, min_y, max_x + 1, max_y + 1, count))
+        return components
+    except Exception:
+        return None
+
+
 def _score_visual_component(kind, width, height, edge_count):
     if width < 8 or height < 8:
         return None
@@ -1345,11 +1447,74 @@ def _score_visual_component(kind, width, height, edge_count):
     return None
 
 
-def _locate_visual_candidates(image, kind="generic_box", max_candidates=5, roi=None, source_meta=None):
-    kind = str(kind or "generic_box").strip().lower()
-    if kind not in ("checkbox", "button", "input", "generic_box"):
-        raise ValueError("kind must be checkbox, button, input, or generic_box")
+def _is_challenge_kind(kind):
+    return kind in ("captcha", "capture", "challenge", "turnstile")
 
+
+def _challenge_candidate_payload(outer, checkbox, score, kind, source_meta=None):
+    click = dict(checkbox.get("center") or {
+        "x": int(round((checkbox["rect"]["left"] + checkbox["rect"]["right"]) / 2)),
+        "y": int(round((checkbox["rect"]["top"] + checkbox["rect"]["bottom"]) / 2)),
+    })
+    candidate = {
+        "kind": kind,
+        "score": round(float(score), 3),
+        "rect": outer,
+        "outer_rect": outer,
+        "inner_rect": checkbox["rect"],
+        "checkbox_rect": checkbox["rect"],
+        "checkbox_inner_rect": checkbox.get("inner_rect"),
+        "center": {
+            "x": int(round((outer["left"] + outer["right"]) / 2)),
+            "y": int(round((outer["top"] + outer["bottom"]) / 2)),
+        },
+        "click_point": click,
+    }
+    return _add_screen_fields(candidate, source_meta)
+
+
+def _locate_visual_challenge_candidates(image, kind="captcha", max_candidates=5, roi=None, source_meta=None):
+    work, offset, scale = _visual_work_for_roi(image, roi)
+    checkboxes = []
+    boxes = []
+    for left, top, right, bottom, count in _visual_edge_components(work):
+        width = right - left
+        height = bottom - top
+        checkbox_score = _score_visual_component("checkbox", width, height, count)
+        if checkbox_score is not None:
+            checkboxes.append(_candidate_payload(left, top, right, bottom, checkbox_score, "checkbox", offset, scale, source_meta))
+        box_score = _score_visual_component("generic_box", width, height, count)
+        if box_score is not None:
+            boxes.append(_candidate_payload(left, top, right, bottom, box_score, "generic_box", offset, scale, source_meta))
+    checkboxes.sort(key=lambda item: item["score"], reverse=True)
+    boxes.sort(key=lambda item: item["score"], reverse=True)
+    checkboxes = checkboxes[:25]
+    boxes = boxes[:80]
+    candidates = []
+    for checkbox in checkboxes:
+        cb = checkbox["rect"]
+        cb_area = max(1, _rect_area(cb))
+        containers = [
+            box["rect"] for box in boxes
+            if _rect_area(box["rect"]) >= cb_area * 3 and _rect_contains(box["rect"], cb, padding=2)
+        ]
+        if containers:
+            outer = sorted(containers, key=_rect_area)[0]
+        else:
+            outer = _clip_rect(
+                _rect_payload(cb["left"] - 16, cb["top"] - 16, cb["right"] + 260, cb["bottom"] + 34),
+                image.width,
+                image.height,
+            )
+        area_bonus = min(0.12, _rect_area(outer) / max(1, image.width * image.height) * 0.30)
+        score = min(1.0, checkbox["score"] + area_bonus)
+        candidates.append(_challenge_candidate_payload(outer, checkbox, score, kind, source_meta))
+
+    candidates.sort(key=lambda item: item["score"], reverse=True)
+    return candidates[:max(1, int(max_candidates))]
+
+
+def _visual_work_for_roi(image, roi=None):
     offset = (0, 0)
     work = image
     if roi:
@@ -1366,7 +1531,17 @@ def _locate_visual_candidates(image, kind="generic_box", max_candidates=5, roi=N
     if max_dim > 1600:
         scale = 1600.0 / max_dim
         work = work.resize((max(1, int(work.width * scale)), max(1, int(work.height * scale))))
+    return work, offset, scale
 
+
+def _locate_visual_candidates(image, kind="generic_box", max_candidates=5, roi=None, source_meta=None):
+    kind = str(kind or "generic_box").strip().lower()
+    if _is_challenge_kind(kind):
+        return _locate_visual_challenge_candidates(image, kind, max_candidates, roi, source_meta)
+    if kind not in ("checkbox", "button", "input", "generic_box"):
+        raise ValueError("kind must be checkbox, button, input, generic_box, captcha, capture, challenge, or turnstile")
+
+    work, offset, scale = _visual_work_for_roi(image, roi)
     candidates = []
     for left, top, right, bottom, count in _visual_edge_components(work):
         width = right - left
