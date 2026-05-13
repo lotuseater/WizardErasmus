@@ -72,6 +72,7 @@ def _init_dab():
                 # Window management
                 "focus":            (_dab.cmd_focus, 1),
                 "get_window_rect":  (_dab.cmd_get_window_rect, 1),
+                "prepare_window":   (_dab.cmd_prepare_window, [1, 6]),
                 "minimize":         (_dab.cmd_minimize, 1),
                 "maximize":         (_dab.cmd_maximize, 1),
                 "restore":          (_dab.cmd_restore, 1),
@@ -128,6 +129,7 @@ def _init_dab():
                 # Image matching
                 "find_image":       (_dab.cmd_find_image, [2, 3]),
                 "click_image":      (_dab.cmd_click_image, [2, 3]),
+                "locate_visual":    (_dab.cmd_locate_visual, [1, 4]),
                 # Chrome DevTools Protocol
                 "cdp_list":         (_dab.cmd_cdp_list, [0, 1]),
                 "cdp_eval":         (_dab.cmd_cdp_eval, 2),

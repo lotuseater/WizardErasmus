@@ -50,3 +50,24 @@ def test_inline_dab_preserves_optional_force_flag_for_type_text():
     finally:
         dab_inline._dab = original_dab
         dab_inline._dab_commands = original_commands
+
+
+def test_inline_dab_exposes_visual_window_helpers():
+    original_dab = dab_inline._dab
+    original_commands = dab_inline._dab_commands
+    try:
+        dab_inline._dab = types.SimpleNamespace(
+            j=lambda obj: None,
+            cmd_prepare_window=lambda *args: None,
+            cmd_locate_visual=lambda *args: None,
+        )
+        dab_inline._dab_commands = {
+            "prepare_window": (dab_inline._dab.cmd_prepare_window, [1, 6]),
+            "locate_visual": (dab_inline._dab.cmd_locate_visual, [1, 4]),
+        }
+
+        assert dab_inline._inline_dab_for_vscode("prepare_window", "123", "80", "80") is not None
+        assert dab_inline._inline_dab_for_vscode("locate_visual", "123", "checkbox") is not None
+    finally:
+        dab_inline._dab = original_dab
+        dab_inline._dab_commands = original_commands

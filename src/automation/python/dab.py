@@ -17,6 +17,7 @@ Window Management:
     focus <hwnd>                    — Bring window to foreground
     screenshot <hwnd> <path>        — Capture window to PNG
     get_window_rect <hwnd>          — Get window position and size
+    prepare_window <hwnd> [x y w h focus] — Restore/move window on-screen for visual inspection
     minimize <hwnd>                 — Minimize window
     maximize <hwnd>                 — Maximize window
     restore <hwnd>                  — Restore window from min/max
@@ -97,6 +98,7 @@ Screen Capture & Mapping:
     screen_map <hwnd> [output_dir] — Capture screenshot + OCR hotspot map + window metadata
     capture_burst <hwnd> <output_dir> [fps] [duration_s]
                                    — Save a low-FPS frame sequence for debugging
+    locate_visual <hwnd|png> [kind] [max] [roi] — Locate checkbox/button/input/generic_box rects
 
 Menu & Process:
     menu <hwnd> <path>              — Navigate menu (e.g. "File->Save")
@@ -332,6 +334,17 @@ user32.VkKeyScanW.argtypes = [ctypes.wintypes.WCHAR]
 user32.VkKeyScanW.restype = ctypes.c_short
 user32.MapVirtualKeyW.argtypes = [ctypes.wintypes.UINT, ctypes.wintypes.UINT]
 user32.MapVirtualKeyW.restype = ctypes.wintypes.UINT
+user32.IsIconic.argtypes = [ctypes.wintypes.HWND]
+user32.IsIconic.restype = ctypes.wintypes.BOOL
+user32.MoveWindow.argtypes = [
+    ctypes.wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.wintypes.BOOL,
+]
+user32.MoveWindow.restype = ctypes.wintypes.BOOL
 
 
 def _virtual_screen():
@@ -525,6 +538,39 @@ def _get_window_rect_raw(hwnd):
     return None
 
 
+def _rect_with_size(rect):
+    """Return a copy of a rect with width and height fields."""
+    if not rect:
+        return None
+    result = dict(rect)
+    result["width"] = int(result["right"]) - int(result["left"])
+    result["height"] = int(result["bottom"]) - int(result["top"])
+    return result
+
+
+def _virtual_screen_rect():
+    x, y, w, h = _virtual_screen()
+    return {"left": x, "top": y, "right": x + w, "bottom": y + h, "width": w, "height": h}
+
+
+def _rect_intersects(a, b):
+    if not a or not b:
+        return False
+    return not (
+        int(a["right"]) <= int(b["left"]) or
+        int(a["left"]) >= int(b["right"]) or
+        int(a["bottom"]) <= int(b["top"]) or
+        int(a["top"]) >= int(b["bottom"])
+    )
+
+
+def _rect_is_offscreen(rect):
+    rect = _rect_with_size(rect)
+    if not rect or rect["width"] <= 0 or rect["height"] <= 0:
+        return True
+    return not _rect_intersects(rect, _virtual_screen_rect())
+
+
 def _get_window_text(hwnd):
     """Read a window title safely."""
     hwnd = int(hwnd)
@@ -568,7 +614,7 @@ def _describe_window(hwnd):
         return None
     if not user32.IsWindow(hwnd):
         return None
-    rect = _get_window_rect_raw(hwnd)
+    rect = _rect_with_size(_get_window_rect_raw(hwnd))
     return {
         "hwnd": hwnd,
         "root_hwnd": _get_root_hwnd(hwnd),
@@ -576,8 +622,11 @@ def _describe_window(hwnd):
         "class": _get_window_class(hwnd),
         "pid": _get_window_pid(hwnd),
         "visible": bool(user32.IsWindowVisible(hwnd)),
+        "is_minimized": bool(user32.IsIconic(hwnd)),
+        "is_offscreen": _rect_is_offscreen(rect),
         "is_foreground": int(user32.GetForegroundWindow() or 0) == hwnd,
         "rect": rect,
+        "virtual_screen": _virtual_screen_rect(),
     }
 
 
@@ -946,17 +995,94 @@ def cmd_focus(hwnd):
 
 def cmd_get_window_rect(hwnd):
     """Get window position and size, plus DPI scale."""
-    rect = _get_window_rect_raw(hwnd)
+    rect = _rect_with_size(_get_window_rect_raw(hwnd))
     if rect:
-        rect["width"] = rect["right"] - rect["left"]
-        rect["height"] = rect["bottom"] - rect["top"]
         scale = _get_dpi_scale(hwnd)
         j({"status": "ok", "rect": rect, "dpi_scale": scale,
+           "is_minimized": bool(user32.IsIconic(int(hwnd))),
+           "is_offscreen": _rect_is_offscreen(rect),
+           "virtual_screen": _virtual_screen_rect(),
            "window_dpi": _get_dpi_for_window(hwnd),
            "system_dpi": _get_system_dpi(),
            "process_dpi_awareness": _PROCESS_DPI_AWARENESS})
     else:
         j({"status": "error", "msg": f"Window {hwnd} not found"})
+
+
+def _truthy_flag(value):
+    return str(value).strip().lower() not in ("0", "false", "no", "off")
+
+
+def cmd_prepare_window(hwnd, x="80", y="80", w="1280", h="900", focus="1"):
+    """Restore a window and move it on-screen when it is minimized/off-screen/tiny."""
+    hwnd_int = int(hwnd)
+    if hwnd_int <= 0 or not user32.IsWindow(hwnd_int):
+        j({"status": "error", "msg": f"Window {hwnd} not found"})
+        return
+
+    before = _describe_window(hwnd_int)
+    restored = False
+    moved = False
+    focused = False
+    move_error = None
+
+    if bool(user32.IsIconic(hwnd_int)):
+        user32.ShowWindow(hwnd_int, SW_RESTORE)
+        restored = True
+        time.sleep(0.25)
+
+    rect = _rect_with_size(_get_window_rect_raw(hwnd_int))
+    too_small = not rect or rect["width"] < 200 or rect["height"] < 100
+    if _rect_is_offscreen(rect) or too_small:
+        target = {
+            "left": int(float(x)),
+            "top": int(float(y)),
+            "width": max(200, int(float(w))),
+            "height": max(100, int(float(h))),
+        }
+        ok = bool(user32.MoveWindow(
+            hwnd_int,
+            target["left"],
+            target["top"],
+            target["width"],
+            target["height"],
+            True,
+        ))
+        moved = ok
+        if not ok:
+            move_error = ctypes.get_last_error()
+        time.sleep(0.2)
+    else:
+        target = None
+
+    if _truthy_flag(focus):
+        try:
+            _focus_window(hwnd_int)
+            focused = True
+        except Exception as e:
+            j({
+                "status": "error",
+                "msg": f"Window prepared but focus failed: {e}",
+                "before": before,
+                "after": _describe_window(hwnd_int),
+                "restored": restored,
+                "moved": moved,
+                "move_error": move_error,
+                "target_rect": target,
+            })
+            return
+
+    j({
+        "status": "ok",
+        "hwnd": hwnd_int,
+        "before": before,
+        "after": _describe_window(hwnd_int),
+        "restored": restored,
+        "moved": moved,
+        "focused": focused,
+        "move_error": move_error,
+        "target_rect": target,
+    })
 
 
 def cmd_minimize(hwnd):
@@ -1016,6 +1142,260 @@ def cmd_screenshot(hwnd, path):
     try:
         result = _capture_png(int(hwnd), path)
         j({"status": "ok", **result})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def _is_hwnd_source(source):
+    try:
+        hwnd = int(str(source), 0)
+    except Exception:
+        return False, 0
+    return bool(hwnd > 0 and user32.IsWindow(hwnd)), hwnd
+
+
+def _load_visual_source(source):
+    if not HAS_PIL:
+        raise RuntimeError("Pillow required for visual location. Install: pip install Pillow")
+    from PIL import Image
+
+    is_hwnd, hwnd = _is_hwnd_source(source)
+    if is_hwnd:
+        width, height, pixels = _capture_window_pixels(hwnd)
+        if not pixels:
+            raise RuntimeError(f"Failed to capture window {hwnd}")
+        image = Image.frombuffer("RGBA", (width, height), pixels, "raw", "BGRA", 0, 1).convert("RGB")
+        return image, {
+            "type": "window",
+            "hwnd": hwnd,
+            "window": _describe_window(hwnd),
+            "coordinate_space": "window",
+        }
+
+    path = os.path.abspath(source)
+    image = Image.open(path).convert("RGB")
+    return image, {"type": "image", "path": path, "coordinate_space": "image"}
+
+
+def _parse_visual_roi(roi):
+    if not roi:
+        return None
+    text = str(roi).strip()
+    if not text:
+        return None
+    try:
+        if text.startswith("{"):
+            data = json.loads(text)
+            if all(k in data for k in ("left", "top", "right", "bottom")):
+                return (
+                    int(float(data["left"])),
+                    int(float(data["top"])),
+                    int(float(data["right"])) - int(float(data["left"])),
+                    int(float(data["bottom"])) - int(float(data["top"])),
+                )
+            return (
+                int(float(data.get("x", data.get("left", 0)))),
+                int(float(data.get("y", data.get("top", 0)))),
+                int(float(data.get("w", data.get("width")))),
+                int(float(data.get("h", data.get("height")))),
+            )
+        parts = [int(float(p.strip())) for p in re.split(r"[,x ]+", text) if p.strip()]
+        if len(parts) == 4:
+            return tuple(parts)
+    except Exception:
+        return None
+    return None
+
+
+def _rect_payload(left, top, right, bottom):
+    left = int(round(left))
+    top = int(round(top))
+    right = int(round(right))
+    bottom = int(round(bottom))
+    return {
+        "left": left,
+        "top": top,
+        "right": right,
+        "bottom": bottom,
+        "width": right - left,
+        "height": bottom - top,
+    }
+
+
+def _candidate_payload(left, top, right, bottom, score, kind, offset=(0, 0), scale=1.0, source_meta=None):
+    ox, oy = offset
+    inv = 1.0 / max(scale, 0.0001)
+    left = ox + left * inv
+    top = oy + top * inv
+    right = ox + right * inv
+    bottom = oy + bottom * inv
+    rect = _rect_payload(left, top, right, bottom)
+    inset = max(2, min(8, int(min(rect["width"], rect["height"]) * 0.16)))
+    inner = _rect_payload(
+        rect["left"] + inset,
+        rect["top"] + inset,
+        rect["right"] - inset,
+        rect["bottom"] - inset,
+    )
+    candidate = {
+        "kind": kind,
+        "score": round(float(score), 3),
+        "rect": rect,
+        "inner_rect": inner,
+        "center": {
+            "x": int(round((rect["left"] + rect["right"]) / 2)),
+            "y": int(round((rect["top"] + rect["bottom"]) / 2)),
+        },
+    }
+    window = (source_meta or {}).get("window")
+    if window and window.get("rect"):
+        wr = window["rect"]
+        candidate["screen_rect"] = _rect_payload(
+            wr["left"] + rect["left"],
+            wr["top"] + rect["top"],
+            wr["left"] + rect["right"],
+            wr["top"] + rect["bottom"],
+        )
+        candidate["screen_center"] = {
+            "x": int(round((candidate["screen_rect"]["left"] + candidate["screen_rect"]["right"]) / 2)),
+            "y": int(round((candidate["screen_rect"]["top"] + candidate["screen_rect"]["bottom"]) / 2)),
+        }
+    return candidate
+
+
+def _visual_edge_components(image):
+    gray = image.convert("L")
+    width, height = gray.size
+    pix = gray.load()
+    mask = bytearray(width * height)
+
+    for y in range(1, height - 1):
+        row = y * width
+        for x in range(1, width - 1):
+            g = pix[x, y]
+            if (
+                g < 95 or
+                abs(g - pix[x + 1, y]) > 45 or
+                abs(g - pix[x, y + 1]) > 45
+            ):
+                mask[row + x] = 1
+
+    seen = bytearray(width * height)
+    components = []
+    for y in range(height):
+        for x in range(width):
+            start = y * width + x
+            if not mask[start] or seen[start]:
+                continue
+            stack = [(x, y)]
+            seen[start] = 1
+            min_x = max_x = x
+            min_y = max_y = y
+            count = 0
+            while stack:
+                cx, cy = stack.pop()
+                count += 1
+                if cx < min_x:
+                    min_x = cx
+                if cx > max_x:
+                    max_x = cx
+                if cy < min_y:
+                    min_y = cy
+                if cy > max_y:
+                    max_y = cy
+                for ny in (cy - 1, cy, cy + 1):
+                    if ny < 0 or ny >= height:
+                        continue
+                    base = ny * width
+                    for nx in (cx - 1, cx, cx + 1):
+                        if nx < 0 or nx >= width:
+                            continue
+                        idx = base + nx
+                        if mask[idx] and not seen[idx]:
+                            seen[idx] = 1
+                            stack.append((nx, ny))
+            if count >= 16:
+                components.append((min_x, min_y, max_x + 1, max_y + 1, count))
+    return components
+
+
+def _score_visual_component(kind, width, height, edge_count):
+    if width < 8 or height < 8:
+        return None
+    aspect = width / max(1, height)
+    perimeter = max(1, 2 * (width + height))
+    edge_density = min(1.0, edge_count / perimeter)
+
+    if kind == "checkbox":
+        if 10 <= width <= 80 and 10 <= height <= 80 and 0.70 <= aspect <= 1.35:
+            return 0.65 + 0.25 * (1.0 - min(abs(width - height) / max(width, height), 1.0)) + 0.10 * edge_density
+        return None
+    if kind == "input":
+        if width >= 60 and 14 <= height <= 80 and aspect >= 2.0:
+            return min(1.0, 0.50 + aspect / 10.0 + 0.10 * edge_density)
+        return None
+    if kind == "button":
+        if width >= 40 and 16 <= height <= 90 and aspect >= 1.2:
+            return min(1.0, 0.45 + aspect / 8.0 + 0.10 * edge_density)
+        return None
+    if kind == "generic_box":
+        if width >= 8 and height >= 8:
+            return min(1.0, 0.35 + min(width * height, 50000) / 100000.0 + 0.15 * edge_density)
+        return None
+    return None
+
+
+def _locate_visual_candidates(image, kind="generic_box", max_candidates=5, roi=None, source_meta=None):
+    kind = str(kind or "generic_box").strip().lower()
+    if kind not in ("checkbox", "button", "input", "generic_box"):
+        raise ValueError("kind must be checkbox, button, input, or generic_box")
+
+    offset = (0, 0)
+    work = image
+    if roi:
+        rx, ry, rw, rh = roi
+        rx = max(0, int(rx))
+        ry = max(0, int(ry))
+        rw = max(1, int(rw))
+        rh = max(1, int(rh))
+        work = image.crop((rx, ry, min(image.width, rx + rw), min(image.height, ry + rh)))
+        offset = (rx, ry)
+
+    scale = 1.0
+    max_dim = max(work.size)
+    if max_dim > 1600:
+        scale = 1600.0 / max_dim
+        work = work.resize((max(1, int(work.width * scale)), max(1, int(work.height * scale))))
+
+    candidates = []
+    for left, top, right, bottom, count in _visual_edge_components(work):
+        width = right - left
+        height = bottom - top
+        score = _score_visual_component(kind, width, height, count)
+        if score is None:
+            continue
+        candidates.append(_candidate_payload(left, top, right, bottom, score, kind, offset, scale, source_meta))
+
+    candidates.sort(key=lambda item: item["score"], reverse=True)
+    return candidates[:max(1, int(max_candidates))]
+
+
+def cmd_locate_visual(source, kind="generic_box", max_candidates="5", roi=""):
+    """Locate simple visual element rectangles from a window capture or image file."""
+    try:
+        image, source_meta = _load_visual_source(source)
+        parsed_roi = _parse_visual_roi(roi)
+        max_count = max(1, min(50, int(float(max_candidates))))
+        candidates = _locate_visual_candidates(image, kind, max_count, parsed_roi, source_meta)
+        j({
+            "status": "ok",
+            "kind": str(kind or "generic_box").strip().lower(),
+            "source": source_meta,
+            "coordinate_space": source_meta["coordinate_space"],
+            "size": {"width": image.width, "height": image.height},
+            "roi": parsed_roi,
+            "candidates": candidates,
+        })
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -3541,6 +3921,7 @@ def main():
         # Window management
         "focus":           (cmd_focus, 1),
         "get_window_rect": (cmd_get_window_rect, 1),
+        "prepare_window":  (cmd_prepare_window, [1, 6]),
         "minimize":        (cmd_minimize, 1),
         "maximize":        (cmd_maximize, 1),
         "restore":         (cmd_restore, 1),
@@ -3600,6 +3981,7 @@ def main():
         # Image matching
         "find_image":      (cmd_find_image, [2, 3]),
         "click_image":     (cmd_click_image, [2, 3]),
+        "locate_visual":   (cmd_locate_visual, [1, 4]),
         # Chrome DevTools Protocol
         "cdp_list":        (cmd_cdp_list, [0, 1]),
         "cdp_eval":        (cmd_cdp_eval, 2),
