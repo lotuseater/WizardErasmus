@@ -375,6 +375,7 @@ std::string Governor::categorize(const std::string& tool_name) const {
         tool_name == "dab_screenshot" || tool_name == "dab_ocr" ||
         tool_name == "dab_visual_scan" || tool_name == "dab_element_map" ||
         tool_name == "dab_navigate" || tool_name == "dab_smart_click" ||
+        tool_name == "dab_select_dropdown" ||
         tool_name == "dab_click" || tool_name == "dab_drag" || tool_name == "dab_bg_click" ||
         tool_name == "dab_send_keys" || tool_name == "dab_shortcut") {
         return "window";

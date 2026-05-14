@@ -60,14 +60,17 @@ def test_inline_dab_exposes_visual_window_helpers():
             j=lambda obj: None,
             cmd_prepare_window=lambda *args: None,
             cmd_locate_visual=lambda *args: None,
+            cmd_element_map=lambda *args: None,
         )
         dab_inline._dab_commands = {
             "prepare_window": (dab_inline._dab.cmd_prepare_window, [1, 6]),
             "locate_visual": (dab_inline._dab.cmd_locate_visual, [1, 4]),
+            "element_map": (dab_inline._dab.cmd_element_map, [1, 4]),
         }
 
         assert dab_inline._inline_dab_for_vscode("prepare_window", "123", "80", "80") is not None
         assert dab_inline._inline_dab_for_vscode("locate_visual", "123", "checkbox") is not None
+        assert dab_inline._inline_dab_for_vscode("element_map", "123", "all") is not None
     finally:
         dab_inline._dab = original_dab
         dab_inline._dab_commands = original_commands

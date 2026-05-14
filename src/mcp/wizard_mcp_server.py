@@ -7491,100 +7491,81 @@ def tool_dab_window_check(args):
     }
 
 
-@tool("dab_smart_click",
-      "Click on a UI element by its text label. Uses the visual element map from OCR — "
-      "no need to guess coordinates. First scans the window, finds the text, clicks its center. "
-      "Much more reliable than dab_click with manual coordinates or dab_ocr_click. "
-      "Falls back to fuzzy matching if exact text not found. "
-      "AUTO-INVOKE when: need to click a button, tab, menu item, or any labeled UI element.",
-      {"hwnd": {"type": "number", "description": "Window handle"},
-       "text": {"type": "string", "description": "Text to find and click (case-insensitive, fuzzy)"},
-       "occurrence": {"type": "integer",
-                      "description": "Which occurrence to click if multiple matches (default 1, first)"}},
-      ["hwnd", "text"])
-def tool_dab_smart_click(args):
-    hwnd = args["hwnd"]
-    target = args["text"].lower().strip()
-    occurrence = args.get("occurrence", 1)
+def _semantic_element_text(elem: dict) -> str:
+    for key in ("name", "text", "label", "value"):
+        value = elem.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
-    # Scan the window to get element map
-    ocr_result = run_dab("ocr", str(hwnd))
-    if isinstance(ocr_result, dict) and ocr_result.get("status") == "error":
-        return ocr_result
 
-    size = ocr_result.get("size", [1920, 1080])
-    scene = _build_scene_graph(ocr_result, tuple(size) if size else None)
-    elements = scene.get("element_map", [])
+def _semantic_element_search_blob(elem: dict) -> str:
+    parts = []
+    for key in ("name", "text", "label", "value", "kind"):
+        value = elem.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
+    return " ".join(parts).lower()
 
-    if not elements:
-        return {"status": "error", "msg": "No elements found in window"}
 
-    # Find matching elements — exact first, then fuzzy
-    matches = []
+def _semantic_element_click(elem: dict):
+    if isinstance(elem.get("click"), (list, tuple)) and len(elem["click"]) >= 2:
+        return [int(elem["click"][0]), int(elem["click"][1])]
+    point = elem.get("click_point") or elem.get("center")
+    if isinstance(point, dict) and "x" in point and "y" in point:
+        return [int(point["x"]), int(point["y"])]
+    rect = elem.get("outer_rect") or elem.get("rect")
+    if isinstance(rect, dict) and all(k in rect for k in ("left", "top", "right", "bottom")):
+        return [int((rect["left"] + rect["right"]) / 2), int((rect["top"] + rect["bottom"]) / 2)]
+    if isinstance(rect, (list, tuple)) and len(rect) >= 4:
+        return [int((rect[0] + rect[2]) / 2), int((rect[1] + rect[3]) / 2)]
+    return None
 
-    # Pass 1: exact match
+
+def _dropdown_value_navigation_keys(value) -> str:
+    text = str(value or "").strip()
+    for ch in text:
+        if ch.isalnum():
+            return f"{{HOME}}{ch.lower()}{{ENTER}}"
+    return f"{text}{{ENTER}}" if text else "{ENTER}"
+
+
+def _semantic_compact_map(elements):
+    rows = {}
     for elem in elements:
-        if elem["text"].lower().strip() == target:
-            matches.append(elem)
-
-    # Pass 2: contains match
-    if not matches:
-        for elem in elements:
-            if target in elem["text"].lower():
-                matches.append(elem)
-
-    # Pass 3: fuzzy — any word in target matches
-    if not matches:
-        target_words = target.split()
-        for elem in elements:
-            if any(tw in elem["text"].lower() for tw in target_words if len(tw) >= 3):
-                matches.append(elem)
-
-    if not matches:
-        # Return the available elements so user can pick
-        available = [{"text": e["text"], "click": e["click"]}
-                     for e in scene.get("ui_elements", elements[:30])]
-        return {"status": "not_found",
-                "msg": f"Text '{args['text']}' not found. Available elements:",
-                "available_elements": available[:20]}
-
-    # Pick the right occurrence
-    idx = min(occurrence - 1, len(matches) - 1)
-    target_elem = matches[idx]
-    cx, cy = target_elem["click"]
-
-    # Click it (with pre-flight validation + auto-focus)
-    click_result = safe_dab(hwnd, "click", cx, cy)
-
-    return {
-        "status": "ok",
-        "clicked": target_elem["text"],
-        "coordinates": [cx, cy],
-        "rect": target_elem.get("rect"),
-        "total_matches": len(matches),
-        "click_result": click_result,
-    }
+        click = _semantic_element_click(elem)
+        if not click:
+            continue
+        row_y = click[1] // 30 * 30
+        rows.setdefault(row_y, []).append({
+            "text": _semantic_element_text(elem) or elem.get("kind", "control"),
+            "x": click[0],
+            "y": click[1],
+            "kind": elem.get("kind", "element"),
+        })
+    compact = []
+    for y in sorted(rows.keys()):
+        items = sorted(rows[y], key=lambda e: e["x"])
+        compact.append(
+            f"y≈{y}: " +
+            "  ".join(f"{e['text']}[{e['kind']}]({e['x']},{e['y']})" for e in items)
+        )
+    return compact
 
 
-@tool("dab_element_map",
-      "Get a structured map of all visible UI elements with click coordinates. "
-      "Returns categorized elements: ui_controls (menus, buttons, tabs), "
-      "interactive (prompts, checkboxes), and all text with coordinates. "
-      "Use this to plan multi-step UI interactions without guessing coordinates. "
-      "AUTO-INVOKE when: planning a sequence of clicks; need to find a specific element; "
-      "building a UI automation workflow.",
-      {"hwnd": {"type": "number", "description": "Window handle"},
-       "filter": {"type": "string",
-                  "description": "Optional filter text — only return elements matching this (case-insensitive)"},
-       "category": {"type": "string", "enum": ["all", "ui_controls", "interactive"],
-                    "description": "Filter by element category (default: all)"}},
-      ["hwnd"])
-def tool_dab_element_map(args):
-    hwnd = args["hwnd"]
-    filter_text = args.get("filter", "").lower()
-    category = args.get("category", "all")
+def _filter_semantic_elements(elements, filter_text="", category="all"):
+    result = list(elements or [])
+    if category == "interactive":
+        result = [e for e in result if e.get("kind") in ("checkbox", "dropdown", "button", "input")]
+    elif category == "ui_controls":
+        result = [e for e in result if e.get("kind") in ("checkbox", "dropdown", "button", "input")]
+    if filter_text:
+        needle = filter_text.lower()
+        result = [e for e in result if needle in _semantic_element_search_blob(e)]
+    return result
 
-    # Scan window
+
+def _legacy_ocr_element_map(hwnd, filter_text="", category="all"):
     ocr_result = run_dab("ocr", str(hwnd))
     if isinstance(ocr_result, dict) and ocr_result.get("status") == "error":
         return ocr_result
@@ -7599,33 +7580,210 @@ def tool_dab_element_map(args):
     else:
         elements = scene.get("element_map", [])
 
-    # Apply text filter
     if filter_text:
         elements = [e for e in elements if filter_text in e["text"].lower()]
-
-    # Group by vertical position for readability
-    rows = {}
-    for elem in elements:
-        row_y = elem["click"][1] // 30 * 30  # Group into 30px rows
-        if row_y not in rows:
-            rows[row_y] = []
-        rows[row_y].append({"text": elem["text"], "x": elem["click"][0], "y": elem["click"][1]})
-
-    # Compact format: "y=120: File(101) Edit(165) View(230)"
-    compact = []
-    for y in sorted(rows.keys()):
-        items = sorted(rows[y], key=lambda e: e["x"])
-        line = f"y≈{y}: " + "  ".join(f"{e['text']}({e['x']},{e['y']})" for e in items)
-        compact.append(line)
 
     return {
         "status": "ok",
         "total_elements": len(elements),
         "ui_controls": len(scene.get("ui_elements", [])),
-        "compact_map": compact,
-        "elements": elements[:50],  # Cap at 50 for context size
+        "compact_map": _semantic_compact_map(elements),
+        "elements": elements[:50],
         "patterns": scene.get("patterns", {}),
-        "tip": "Use dab_smart_click(hwnd, 'text') to click any element by name. "
+        "source": "ocr_legacy",
+    }
+
+
+@tool("dab_smart_click",
+      "Click on a UI element by its text label. Uses the combined semantic control map "
+      "from visual geometry, UIA, and OCR text, so labels beside checkboxes/dropdowns "
+      "can be clicked without guessing coordinates. Falls back to fuzzy matching. "
+      "AUTO-INVOKE when: need to click a button, tab, menu item, or any labeled UI element.",
+      {"hwnd": {"type": "number", "description": "Window handle"},
+       "text": {"type": "string", "description": "Text to find and click (case-insensitive, fuzzy)"},
+       "occurrence": {"type": "integer",
+                      "description": "Which occurrence to click if multiple matches (default 1, first)"}},
+      ["hwnd", "text"])
+def tool_dab_smart_click(args):
+    hwnd = args["hwnd"]
+    target = args["text"].lower().strip()
+    occurrence = args.get("occurrence", 1)
+
+    map_result = run_dab("element_map", str(hwnd), "all", "120")
+    elements = []
+    if isinstance(map_result, dict) and map_result.get("status") == "ok":
+        elements = map_result.get("controls") or map_result.get("elements") or []
+    if not elements:
+        legacy = _legacy_ocr_element_map(hwnd)
+        if isinstance(legacy, dict) and legacy.get("status") == "error":
+            return legacy
+        elements = legacy.get("elements", [])
+
+    if not elements:
+        return {"status": "error", "msg": "No elements found in window"}
+
+    # Find matching elements — exact first, then fuzzy
+    matches = []
+
+    # Pass 1: exact match
+    for elem in elements:
+        if _semantic_element_text(elem).lower().strip() == target:
+            matches.append(elem)
+
+    # Pass 2: contains match
+    if not matches:
+        for elem in elements:
+            if target in _semantic_element_search_blob(elem):
+                matches.append(elem)
+
+    # Pass 3: fuzzy — any word in target matches
+    if not matches:
+        target_words = target.split()
+        for elem in elements:
+            blob = _semantic_element_search_blob(elem)
+            if any(tw in blob for tw in target_words if len(tw) >= 3):
+                matches.append(elem)
+
+    if not matches:
+        # Return the available elements so user can pick
+        available = [{"text": _semantic_element_text(e), "kind": e.get("kind"), "click": _semantic_element_click(e)}
+                     for e in elements[:30]]
+        return {"status": "not_found",
+                "msg": f"Text '{args['text']}' not found. Available elements:",
+                "available_elements": available[:20]}
+
+    # Pick the right occurrence
+    idx = min(occurrence - 1, len(matches) - 1)
+    target_elem = matches[idx]
+    click = _semantic_element_click(target_elem)
+    if not click:
+        return {"status": "error", "msg": f"Matched '{args['text']}' but no click point was available"}
+    cx, cy = click
+
+    # Click it (with pre-flight validation + auto-focus)
+    click_result = safe_dab(hwnd, "click", cx, cy)
+
+    return {
+        "status": "ok",
+        "clicked": _semantic_element_text(target_elem),
+        "kind": target_elem.get("kind"),
+        "source_layers": target_elem.get("source_layers", []),
+        "coordinates": [cx, cy],
+        "rect": target_elem.get("outer_rect") or target_elem.get("rect"),
+        "total_matches": len(matches),
+        "click_result": click_result,
+    }
+
+
+@tool("dab_select_dropdown",
+      "Select an item from a labeled dropdown/combobox using the semantic control map. "
+      "Clicks the inferred dropdown by label, then selects by typed value or zero-based index "
+      "with normal keyboard interaction. "
+      "AUTO-INVOKE when: need to change a combo box/dropdown/list selection by label.",
+      {"hwnd": {"type": "number", "description": "Window handle"},
+       "label": {"type": "string", "description": "Dropdown label or visible current value"},
+       "value": {"type": "string", "description": "Visible value to type/select"},
+       "index": {"type": "integer", "description": "Zero-based index to select if value is omitted"},
+       "occurrence": {"type": "integer",
+                      "description": "Which matching dropdown to use if multiple match (default 1)"}},
+      ["hwnd", "label"])
+def tool_dab_select_dropdown(args):
+    hwnd = args["hwnd"]
+    label = str(args.get("label", "")).lower().strip()
+    value = args.get("value")
+    index = args.get("index")
+    occurrence = args.get("occurrence", 1)
+
+    if (value is None or str(value) == "") and index is None:
+        return {"status": "error", "msg": "Provide either value or index for dab_select_dropdown"}
+
+    map_result = run_dab("element_map", str(hwnd), "all", "120")
+    if not isinstance(map_result, dict) or map_result.get("status") != "ok":
+        return map_result if isinstance(map_result, dict) else {"status": "error", "msg": "element_map failed"}
+
+    dropdowns = [e for e in (map_result.get("controls") or map_result.get("elements") or [])
+                 if e.get("kind") == "dropdown"]
+    matches = [e for e in dropdowns if label in _semantic_element_search_blob(e)]
+    if not matches:
+        available = [{"text": _semantic_element_text(e), "value": e.get("value"), "click": _semantic_element_click(e)}
+                     for e in dropdowns[:20]]
+        return {
+            "status": "not_found",
+            "msg": f"Dropdown '{args.get('label', '')}' not found",
+            "available_dropdowns": available,
+        }
+
+    target = matches[min(max(int(occurrence), 1) - 1, len(matches) - 1)]
+    click = _semantic_element_click(target)
+    if not click:
+        return {"status": "error", "msg": f"Matched dropdown '{args.get('label', '')}' but no click point was available"}
+
+    click_result = safe_dab(hwnd, "click", click[0], click[1])
+    if isinstance(click_result, dict) and click_result.get("status") == "error":
+        return {"status": "error", "stage": "open", "dropdown": _semantic_element_text(target), "click_result": click_result}
+
+    key_results = []
+    if value is not None and str(value) != "":
+        key_results.append(safe_dab(hwnd, "send_keys", _dropdown_value_navigation_keys(value)))
+    else:
+        idx = max(0, int(index))
+        key_results.append(safe_dab(hwnd, "send_keys", "{HOME}"))
+        for _ in range(idx):
+            key_results.append(safe_dab(hwnd, "send_keys", "{DOWN}"))
+        key_results.append(safe_dab(hwnd, "send_keys", "{ENTER}"))
+    time.sleep(0.15)
+
+    failed = [r for r in key_results if isinstance(r, dict) and r.get("status") == "error"]
+    return {
+        "status": "error" if failed else "ok",
+        "dropdown": _semantic_element_text(target),
+        "selected": value if value is not None else index,
+        "coordinates": click,
+        "kind": target.get("kind"),
+        "source_layers": target.get("source_layers", []),
+        "click_result": click_result,
+        "key_results": key_results,
+    }
+
+
+@tool("dab_element_map",
+      "Get a structured semantic map of visible controls with click coordinates. "
+      "Combines visual geometry, UIA metadata, and OCR text labels so non-text "
+      "controls such as checkboxes and dropdowns inherit nearby labels. "
+      "Use this to plan multi-step UI interactions without guessing coordinates. "
+      "AUTO-INVOKE when: planning a sequence of clicks; need to find a specific element; "
+      "building a UI automation workflow.",
+      {"hwnd": {"type": "number", "description": "Window handle"},
+       "filter": {"type": "string",
+                  "description": "Optional filter text — only return elements matching this (case-insensitive)"},
+       "category": {"type": "string", "enum": ["all", "ui_controls", "interactive"],
+                    "description": "Filter by element category (default: all)"}},
+      ["hwnd"])
+def tool_dab_element_map(args):
+    hwnd = args["hwnd"]
+    filter_text = args.get("filter", "").lower()
+    category = args.get("category", "all")
+
+    map_result = run_dab("element_map", str(hwnd), "all", "120")
+    if not isinstance(map_result, dict) or map_result.get("status") != "ok":
+        return _legacy_ocr_element_map(hwnd, filter_text, category)
+
+    controls = map_result.get("controls") or map_result.get("elements") or []
+    elements = _filter_semantic_elements(controls, filter_text, category)
+    compact = _semantic_compact_map(elements)
+
+    return {
+        "status": "ok",
+        "total_elements": len(elements),
+        "ui_controls": len(controls),
+        "compact_map": compact,
+        "elements": elements[:50],
+        "controls": elements[:50],
+        "patterns": {},
+        "timing_ms": map_result.get("timing_ms", {}),
+        "text_element_count": map_result.get("text_element_count", 0),
+        "source": map_result.get("source"),
+        "tip": "Use dab_smart_click(hwnd, 'text') to click any inferred control by name. "
                "Or dab_click(hwnd, x, y) with coordinates from this map.",
     }
 

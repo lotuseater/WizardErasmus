@@ -33,6 +33,7 @@ constexpr auto kCodexApprovedTools = std::to_array<std::string_view>({
     "dab_element_map",
     "dab_navigate",
     "dab_smart_click",
+    "dab_select_dropdown",
     "dab_click",
     "dab_drag",
     "dab_bg_click",

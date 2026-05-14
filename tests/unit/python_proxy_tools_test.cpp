@@ -93,6 +93,7 @@ TEST(CodexProfileTest, ProfileContainsOnlyApprovedSubset) {
     EXPECT_TRUE(isCodexApprovedTool("dab_visual_scan"));
     EXPECT_TRUE(isCodexApprovedTool("dab_navigate"));
     EXPECT_TRUE(isCodexApprovedTool("dab_send_keys"));
+    EXPECT_TRUE(isCodexApprovedTool("dab_select_dropdown"));
     EXPECT_TRUE(isCodexApprovedTool("dab_drag"));
     EXPECT_TRUE(isCodexApprovedTool("dab_shortcut"));
     EXPECT_FALSE(isCodexApprovedTool("take_screenshot"));

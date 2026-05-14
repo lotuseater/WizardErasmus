@@ -98,7 +98,8 @@ Screen Capture & Mapping:
     screen_map <hwnd> [output_dir] — Capture screenshot + OCR hotspot map + window metadata
     capture_burst <hwnd> <output_dir> [fps] [duration_s]
                                    — Save a low-FPS frame sequence for debugging
-    locate_visual <hwnd|png> [kind] [max] [roi] — Locate checkbox/button/input/generic_box/captcha rects
+    locate_visual <hwnd|png> [kind] [max] [roi] — Locate checkbox/button/input/dropdown/generic_box/captcha rects
+    element_map <hwnd|png> [kind] [max] [roi]   — Combined visual/UIA/OCR control map
 
 Menu & Process:
     menu <hwnd> <path>              — Navigate menu (e.g. "File->Save")
@@ -1229,8 +1230,62 @@ def _rect_payload(left, top, right, bottom):
     }
 
 
+def _rect_from_any(rect):
+    if not rect:
+        return None
+    if isinstance(rect, (list, tuple)) and len(rect) >= 4:
+        return _rect_payload(rect[0], rect[1], rect[2], rect[3])
+    if isinstance(rect, dict):
+        if all(k in rect for k in ("left", "top", "right", "bottom")):
+            return _rect_payload(rect["left"], rect["top"], rect["right"], rect["bottom"])
+        if all(k in rect for k in ("x", "y", "w", "h")):
+            return _rect_payload(rect["x"], rect["y"], rect["x"] + rect["w"], rect["y"] + rect["h"])
+        if all(k in rect for k in ("x", "y", "width", "height")):
+            return _rect_payload(rect["x"], rect["y"], rect["x"] + rect["width"], rect["y"] + rect["height"])
+    return None
+
+
 def _rect_area(rect):
     return max(0, int(rect["width"])) * max(0, int(rect["height"]))
+
+
+def _rect_intersection_area(a, b):
+    if not a or not b:
+        return 0
+    left = max(int(a["left"]), int(b["left"]))
+    top = max(int(a["top"]), int(b["top"]))
+    right = min(int(a["right"]), int(b["right"]))
+    bottom = min(int(a["bottom"]), int(b["bottom"]))
+    return max(0, right - left) * max(0, bottom - top)
+
+
+def _rect_iou(a, b):
+    inter = _rect_intersection_area(a, b)
+    if inter <= 0:
+        return 0.0
+    union = max(1, _rect_area(a) + _rect_area(b) - inter)
+    return inter / union
+
+
+def _rect_center_point(rect):
+    return {
+        "x": int(round((rect["left"] + rect["right"]) / 2)),
+        "y": int(round((rect["top"] + rect["bottom"]) / 2)),
+    }
+
+
+def _rect_overlap_ratio_y(a, b):
+    if not a or not b:
+        return 0.0
+    overlap = max(0, min(a["bottom"], b["bottom"]) - max(a["top"], b["top"]))
+    return overlap / max(1, min(a["height"], b["height"]))
+
+
+def _rect_overlap_ratio_x(a, b):
+    if not a or not b:
+        return 0.0
+    overlap = max(0, min(a["right"], b["right"]) - max(a["left"], b["left"]))
+    return overlap / max(1, min(a["width"], b["width"]))
 
 
 def _rect_contains(outer, inner, padding=0):
@@ -1300,12 +1355,299 @@ def _candidate_payload(left, top, right, bottom, score, kind, offset=(0, 0), sca
         "outer_rect": rect,
         "inner_rect": inner,
         "center": {
-            "x": int(round((rect["left"] + rect["right"]) / 2)),
-            "y": int(round((rect["top"] + rect["bottom"]) / 2)),
+            "x": int((rect["left"] + rect["right"]) / 2),
+            "y": int((rect["top"] + rect["bottom"]) / 2),
         },
     }
     candidate["click_point"] = dict(candidate["center"])
+    candidate["confidence"] = candidate["score"]
+    candidate["source_layers"] = ["visual"]
+    candidate["label_source"] = "none"
     return _add_screen_fields(candidate, source_meta)
+
+
+def _normalize_visual_kind(kind):
+    kind = str(kind or "generic_box").strip().lower().replace("-", "_")
+    aliases = {
+        "combo": "dropdown",
+        "combo_box": "dropdown",
+        "combobox": "dropdown",
+        "dropdown_list": "dropdown",
+        "drop_down": "dropdown",
+        "select": "dropdown",
+        "selectbox": "dropdown",
+        "textbox": "input",
+        "text_box": "input",
+        "edit": "input",
+        "field": "input",
+        "check_box": "checkbox",
+        "control": "all",
+        "controls": "all",
+        "standard_controls": "all",
+    }
+    return aliases.get(kind, kind)
+
+
+def _visual_kind_constraints(kind):
+    kind = _normalize_visual_kind(kind)
+    if kind == "checkbox":
+        return {"min_w": 8, "max_w": 82, "min_h": 8, "max_h": 82, "min_aspect": 0.65, "max_aspect": 1.45}
+    if kind == "input":
+        return {"min_w": 48, "max_w": 6000, "min_h": 13, "max_h": 96, "min_aspect": 1.75, "max_aspect": 80.0}
+    if kind == "dropdown":
+        return {"min_w": 48, "max_w": 6000, "min_h": 13, "max_h": 96, "min_aspect": 1.45, "max_aspect": 80.0}
+    if kind == "button":
+        return {"min_w": 30, "max_w": 6000, "min_h": 14, "max_h": 110, "min_aspect": 0.95, "max_aspect": 80.0}
+    return {"min_w": 8, "max_w": 6000, "min_h": 8, "max_h": 6000, "min_aspect": 0.05, "max_aspect": 80.0}
+
+
+def _visual_dims_match(kind, width, height):
+    c = _visual_kind_constraints(kind)
+    if width < c["min_w"] or width > c["max_w"] or height < c["min_h"] or height > c["max_h"]:
+        return False
+    aspect = width / max(1, height)
+    return c["min_aspect"] <= aspect <= c["max_aspect"]
+
+
+def _line_runs_from_mask(mask, min_len):
+    if not HAS_NUMPY:
+        return []
+    coords = _np.flatnonzero(mask)
+    if coords.size == 0:
+        return []
+    breaks = _np.flatnonzero(_np.diff(coords) > 1) + 1
+    starts = _np.r_[0, breaks]
+    ends = _np.r_[breaks - 1, coords.size - 1]
+    runs = []
+    for start, end in zip(starts, ends):
+        left = int(coords[int(start)])
+        right = int(coords[int(end)]) + 1
+        if right - left >= min_len:
+            runs.append((left, right))
+    return runs
+
+
+def _visual_edge_mask_numpy(image):
+    if not HAS_NUMPY:
+        return None
+    try:
+        arr = _np.asarray(image.convert("L"), dtype=_np.int16)
+        height, width = arr.shape
+        if width < 3 or height < 3:
+            return _np.zeros((height, width), dtype=_np.bool_)
+        center = arr[1:-1, 1:-1]
+        mask = _np.zeros((height, width), dtype=_np.bool_)
+        mask[1:-1, 1:-1] = (
+            (center < 95) |
+            (_np.abs(center - arr[1:-1, 2:]) > 45) |
+            (_np.abs(center - arr[2:, 1:-1]) > 45)
+        )
+        return mask
+    except Exception:
+        return None
+
+
+def _horizontal_runs_numpy(mask, min_len, max_len):
+    try:
+        padded = _np.pad(mask, ((0, 0), (1, 1)), mode="constant", constant_values=False)
+        starts_y, starts_x = _np.nonzero(padded[:, 1:] & ~padded[:, :-1])
+        ends_y, ends_x = _np.nonzero(~padded[:, 1:] & padded[:, :-1])
+        if starts_x.size == 0 or starts_x.size != ends_x.size:
+            return []
+        lengths = ends_x - starts_x
+        keep = (lengths >= int(min_len)) & (lengths <= int(max_len))
+        if not keep.any():
+            return []
+        return list(zip(
+            starts_y[keep].astype(_np.int64).tolist(),
+            starts_x[keep].astype(_np.int64).tolist(),
+            ends_x[keep].astype(_np.int64).tolist(),
+        ))
+    except Exception:
+        return []
+
+
+def _fast_visual_rect_components_numpy(image, kind):
+    """Find rectangular controls from horizontal/vertical edge projections.
+
+    This avoids full connected-component walks for standard controls. It is
+    intentionally conservative and falls back to the older component path when
+    the image does not contain line-like control borders.
+    """
+    if not HAS_NUMPY:
+        return None
+    mask = _visual_edge_mask_numpy(image)
+    if mask is None:
+        return None
+    height, width = mask.shape
+    if width < 8 or height < 8:
+        return []
+
+    c = _visual_kind_constraints(kind)
+    kind = _normalize_visual_kind(kind)
+    if kind == "checkbox":
+        min_run = 8
+        max_run = c["max_w"] + 8
+    elif kind in ("input", "dropdown"):
+        min_run = 40
+        max_run = c["max_w"]
+    elif kind == "button":
+        min_run = 24
+        max_run = c["max_w"]
+    else:
+        min_run = max(8, min(24, int(c["min_w"] * 0.45)))
+        max_run = c["max_w"]
+    h_runs = _horizontal_runs_numpy(mask, min_run, max_run)
+    if not h_runs:
+        return []
+
+    buckets = {}
+    quantum = 6
+    for run in h_runs:
+        _, left, right = run
+        key = (int(round(left / quantum)), int(round(right / quantum)))
+        buckets.setdefault(key, []).append(run)
+    max_height = min(height, c["max_h"] + 6)
+    min_height = max(6, c["min_h"] - 3)
+    components = []
+
+    for runs in buckets.values():
+        runs.sort(key=lambda run: (run[0], run[1], run[2]))
+        groups = []
+        for y, left, right in runs:
+            if groups and y <= groups[-1]["bottom"] + 2:
+                groups[-1]["bottom"] = y
+                groups[-1]["left"] = min(groups[-1]["left"], left)
+                groups[-1]["right"] = max(groups[-1]["right"], right)
+            else:
+                groups.append({"top": y, "bottom": y, "left": left, "right": right})
+
+        for idx, top_group in enumerate(groups[:-1]):
+            for bottom_group in groups[idx + 1:idx + 2]:
+                top_y = top_group["top"]
+                bottom_y = bottom_group["bottom"]
+                rect_h = bottom_y - top_y + 1
+                if rect_h < min_height:
+                    continue
+                if rect_h > max_height:
+                    break
+
+                top_left, top_right = top_group["left"], top_group["right"]
+                bottom_left, bottom_right = bottom_group["left"], bottom_group["right"]
+                left_delta = abs(top_left - bottom_left)
+                right_delta = abs(top_right - bottom_right)
+                left = min(top_left, bottom_left)
+                right = max(top_right, bottom_right)
+                rect_w = right - left
+                if rect_w <= 0 or not _visual_dims_match(kind, rect_w, rect_h):
+                    continue
+                tolerance = max(5, int(rect_w * 0.08))
+                overlap = min(top_right, bottom_right) - max(top_left, bottom_left)
+                if overlap < max(c["min_w"] * 0.6, rect_w * 0.55):
+                    continue
+                if left_delta > tolerance or right_delta > tolerance:
+                    continue
+
+                y1 = max(0, top_y)
+                y2 = min(height, bottom_y + 1)
+                left_band = mask[y1:y2, max(0, left - 2):min(width, left + 3)]
+                right_band = mask[y1:y2, max(0, right - 3):min(width, right + 2)]
+                if left_band.size == 0 or right_band.size == 0:
+                    continue
+                left_coverage = int(left_band.any(axis=1).sum())
+                right_coverage = int(right_band.any(axis=1).sum())
+                min_vertical = max(5, int(rect_h * 0.42))
+                if left_coverage < min_vertical or right_coverage < min_vertical:
+                    continue
+
+                top_coverage = int(mask[max(0, top_y - 1):min(height, top_y + 2), left:right].any(axis=0).sum())
+                bottom_coverage = int(mask[max(0, bottom_y - 1):min(height, bottom_y + 2), left:right].any(axis=0).sum())
+                count = max(16, top_coverage + bottom_coverage + left_coverage + right_coverage)
+                components.append((left, top_y, right, bottom_y + 1, count))
+
+    return _dedupe_visual_components(components)
+
+
+def _dedupe_visual_components(components):
+    deduped = []
+    for left, top, right, bottom, count in sorted(
+        components,
+        key=lambda item: (-(item[4]), item[1], item[0])
+    ):
+        rect = _rect_payload(left, top, right, bottom)
+        duplicate = False
+        for existing in deduped:
+            er = _rect_payload(existing[0], existing[1], existing[2], existing[3])
+            if _rect_iou(rect, er) >= 0.78:
+                duplicate = True
+                break
+        if not duplicate:
+            deduped.append((left, top, right, bottom, count))
+    return deduped
+
+
+def _rect_has_dropdown_arrow(image, rect):
+    if not HAS_NUMPY or not rect:
+        return False
+    try:
+        left = max(rect["left"] + 4, rect["right"] - max(18, min(34, rect["width"] // 3)))
+        right = max(left + 1, rect["right"] - 4)
+        top = rect["top"] + max(3, rect["height"] // 5)
+        bottom = rect["bottom"] - max(3, rect["height"] // 5)
+        if right <= left or bottom <= top:
+            return False
+        crop = image.crop((left, top, right, bottom)).convert("L")
+        arr = _np.asarray(crop, dtype=_np.int16)
+        dark = arr < 120
+        dark_count = int(dark.sum())
+        if dark_count < 3:
+            return False
+        ys, xs = _np.nonzero(dark)
+        if xs.size == 0 or ys.size == 0:
+            return False
+        w = int(xs.max() - xs.min() + 1)
+        h = int(ys.max() - ys.min() + 1)
+        return 3 <= w <= 18 and 2 <= h <= 18 and dark_count <= max(60, arr.size * 0.30)
+    except Exception:
+        return False
+
+
+def _dark_mask_numpy(image):
+    if not HAS_NUMPY:
+        return None
+    try:
+        return _np.asarray(image.convert("L"), dtype=_np.int16) < 120
+    except Exception:
+        return None
+
+
+def _rect_has_dropdown_arrow_in_dark_mask(dark_mask, rect):
+    if dark_mask is None or not rect:
+        return False
+    try:
+        height, width = dark_mask.shape
+        left = max(rect["left"] + 4, rect["right"] - max(18, min(34, rect["width"] // 3)))
+        right = max(left + 1, rect["right"] - 4)
+        top = rect["top"] + max(3, rect["height"] // 5)
+        bottom = rect["bottom"] - max(3, rect["height"] // 5)
+        left = max(0, min(width, int(left)))
+        right = max(0, min(width, int(right)))
+        top = max(0, min(height, int(top)))
+        bottom = max(0, min(height, int(bottom)))
+        if right <= left or bottom <= top:
+            return False
+        dark = dark_mask[top:bottom, left:right]
+        dark_count = int(dark.sum())
+        if dark_count < 3:
+            return False
+        ys, xs = _np.nonzero(dark)
+        if xs.size == 0 or ys.size == 0:
+            return False
+        w = int(xs.max() - xs.min() + 1)
+        h = int(ys.max() - ys.min() + 1)
+        return 3 <= w <= 18 and 2 <= h <= 18 and dark_count <= max(60, dark.size * 0.30)
+    except Exception:
+        return False
 
 
 def _visual_edge_components(image):
@@ -1422,6 +1764,7 @@ def _visual_edge_components_numpy(image):
 
 
 def _score_visual_component(kind, width, height, edge_count):
+    kind = _normalize_visual_kind(kind)
     if width < 8 or height < 8:
         return None
     aspect = width / max(1, height)
@@ -1435,6 +1778,10 @@ def _score_visual_component(kind, width, height, edge_count):
     if kind == "input":
         if width >= 60 and 14 <= height <= 80 and aspect >= 2.0:
             return min(1.0, 0.50 + aspect / 10.0 + 0.10 * edge_density)
+        return None
+    if kind == "dropdown":
+        if width >= 54 and 14 <= height <= 88 and aspect >= 1.45:
+            return min(1.0, 0.54 + aspect / 11.0 + 0.10 * edge_density)
         return None
     if kind == "button":
         if width >= 40 and 16 <= height <= 90 and aspect >= 1.2:
@@ -1535,21 +1882,44 @@ def _visual_work_for_roi(image, roi=None):
 
 
 def _locate_visual_candidates(image, kind="generic_box", max_candidates=5, roi=None, source_meta=None):
-    kind = str(kind or "generic_box").strip().lower()
+    kind = _normalize_visual_kind(kind)
+    if kind in ("all", "*"):
+        candidates = []
+        per_kind_max = max(5, int(max_candidates))
+        for visual_kind in ("checkbox", "dropdown", "input", "button"):
+            candidates.extend(_locate_visual_candidates(image, visual_kind, per_kind_max, roi, source_meta))
+        # Visual-only classification is intentionally raw here: without text or
+        # UIA, the same rectangle can plausibly be an input, dropdown, or button.
+        # element_map performs semantic dedupe after label/UIA fusion.
+        candidates.sort(key=lambda item: item.get("score", 0.0), reverse=True)
+        return candidates[:max(1, int(max_candidates))]
     if _is_challenge_kind(kind):
         return _locate_visual_challenge_candidates(image, kind, max_candidates, roi, source_meta)
-    if kind not in ("checkbox", "button", "input", "generic_box"):
-        raise ValueError("kind must be checkbox, button, input, generic_box, captcha, capture, challenge, or turnstile")
+    if kind not in ("checkbox", "button", "input", "dropdown", "generic_box"):
+        raise ValueError("kind must be all, checkbox, button, input, dropdown, combobox, generic_box, captcha, capture, challenge, or turnstile")
 
     work, offset, scale = _visual_work_for_roi(image, roi)
     candidates = []
-    for left, top, right, bottom, count in _visual_edge_components(work):
+    components = _fast_visual_rect_components_numpy(work, kind)
+    if components is None or not components:
+        components = _visual_edge_components(work)
+    for left, top, right, bottom, count in components:
         width = right - left
         height = bottom - top
         score = _score_visual_component(kind, width, height, count)
         if score is None:
             continue
-        candidates.append(_candidate_payload(left, top, right, bottom, score, kind, offset, scale, source_meta))
+        candidate = _candidate_payload(left, top, right, bottom, score, kind, offset, scale, source_meta)
+        if kind in ("dropdown", "input"):
+            has_arrow = _rect_has_dropdown_arrow(image, candidate["rect"])
+            candidate["has_dropdown_arrow"] = has_arrow
+            if kind == "dropdown":
+                candidate["score"] = round(min(1.0, candidate["score"] + (0.08 if has_arrow else -0.04)), 3)
+                candidate["confidence"] = candidate["score"]
+            elif has_arrow:
+                candidate["score"] = round(max(0.0, candidate["score"] - 0.10), 3)
+                candidate["confidence"] = candidate["score"]
+        candidates.append(candidate)
 
     candidates.sort(key=lambda item: item["score"], reverse=True)
     return candidates[:max(1, int(max_candidates))]
@@ -1561,15 +1931,498 @@ def cmd_locate_visual(source, kind="generic_box", max_candidates="5", roi=""):
         image, source_meta = _load_visual_source(source)
         parsed_roi = _parse_visual_roi(roi)
         max_count = max(1, min(50, int(float(max_candidates))))
+        algorithm_started = time.perf_counter()
         candidates = _locate_visual_candidates(image, kind, max_count, parsed_roi, source_meta)
+        algorithm_ms = (time.perf_counter() - algorithm_started) * 1000
         j({
             "status": "ok",
-            "kind": str(kind or "generic_box").strip().lower(),
+            "kind": _normalize_visual_kind(kind),
             "source": source_meta,
             "coordinate_space": source_meta["coordinate_space"],
             "size": {"width": image.width, "height": image.height},
             "roi": parsed_roi,
+            "timing_ms": {"algorithm": round(algorithm_ms, 3)},
             "candidates": candidates,
+        })
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def _ocr_text_elements(ocr_result):
+    if not isinstance(ocr_result, dict) or ocr_result.get("status") != "ok":
+        return []
+    offset = ocr_result.get("offset") or [0, 0]
+    try:
+        ox, oy = int(offset[0]), int(offset[1])
+    except Exception:
+        ox, oy = 0, 0
+    elements = []
+    for line in ocr_result.get("lines", []):
+        words = [w for w in line.get("words", []) if w.get("rect") and w.get("text", "").strip()]
+        if not words:
+            continue
+        left = min(w["rect"]["left"] for w in words) + ox
+        top = min(w["rect"]["top"] for w in words) + oy
+        right = max(w["rect"]["right"] for w in words) + ox
+        bottom = max(w["rect"]["bottom"] for w in words) + oy
+        text = (line.get("text") or " ".join(w.get("text", "") for w in words)).strip()
+        if text:
+            elements.append({
+                "text": text,
+                "rect": _rect_payload(left, top, right, bottom),
+                "source": "ocr_line",
+            })
+        for word in words:
+            text = word.get("text", "").strip()
+            if not text:
+                continue
+            r = word["rect"]
+            elements.append({
+                "text": text,
+                "rect": _rect_payload(r["left"] + ox, r["top"] + oy, r["right"] + ox, r["bottom"] + oy),
+                "source": "ocr_word",
+            })
+    return elements
+
+
+def _normalize_text_elements(text_elements):
+    normalized = []
+    for item in text_elements or []:
+        text = str(item.get("text", "")).strip() if isinstance(item, dict) else ""
+        rect = _rect_from_any(item.get("rect") if isinstance(item, dict) else None)
+        if not text or not rect:
+            continue
+        normalized.append({
+            "text": text,
+            "rect": rect,
+            "source": item.get("source", "text") if isinstance(item, dict) else "text",
+        })
+    return normalized
+
+
+def _text_inside_rect(text_elements, rect):
+    matches = []
+    for text in text_elements:
+        tr = text["rect"]
+        if _rect_intersection_area(rect, tr) <= 0:
+            continue
+        if _rect_contains(rect, tr, padding=3) or _rect_iou(rect, tr) > 0.05:
+            matches.append(text)
+    matches.sort(key=lambda item: (item["rect"]["top"], item["rect"]["left"]))
+    return matches
+
+
+def _best_checkbox_label(rect, text_elements):
+    best = None
+    best_score = None
+    center_y = (rect["top"] + rect["bottom"]) / 2
+    for text in text_elements:
+        tr = text["rect"]
+        if tr["left"] < rect["right"] - 3:
+            continue
+        dx = tr["left"] - rect["right"]
+        if dx > 320:
+            continue
+        dy = abs(((tr["top"] + tr["bottom"]) / 2) - center_y)
+        if _rect_overlap_ratio_y(rect, tr) < 0.12 and dy > max(rect["height"], tr["height"], 12):
+            continue
+        score = dx + dy * 2
+        if best_score is None or score < best_score:
+            best = text
+            best_score = score
+    return best
+
+
+def _best_field_label(rect, text_elements):
+    best = None
+    best_score = None
+    center_y = (rect["top"] + rect["bottom"]) / 2
+    for text in text_elements:
+        tr = text["rect"]
+        # Conventional label directly to the left of a field.
+        if tr["right"] <= rect["left"] + 5:
+            dx = rect["left"] - tr["right"]
+            dy = abs(((tr["top"] + tr["bottom"]) / 2) - center_y)
+            if dx <= 240 and (_rect_overlap_ratio_y(rect, tr) >= 0.12 or dy <= max(rect["height"], tr["height"])):
+                score = dx + dy * 2
+                if best_score is None or score < best_score:
+                    best = text
+                    best_score = score
+                continue
+        # Label above a wider field.
+        if tr["bottom"] <= rect["top"] + 6:
+            dy = rect["top"] - tr["bottom"]
+            if dy <= 80 and _rect_overlap_ratio_x(rect, tr) >= 0.12:
+                dx = abs(((tr["left"] + tr["right"]) / 2) - ((rect["left"] + rect["right"]) / 2))
+                score = dy + dx * 0.35
+                if best_score is None or score < best_score:
+                    best = text
+                    best_score = score
+    return best
+
+
+def _apply_visual_label(control, text_elements):
+    rect = control["outer_rect"]
+    inside = _text_inside_rect(text_elements, rect)
+    kind = control["kind"]
+    if kind == "button" and inside:
+        label = " ".join(item["text"] for item in inside if item["source"] == "ocr_line") or inside[0]["text"]
+        control["name"] = label
+        control["text"] = label
+        control["label"] = label
+        control["label_rect"] = inside[0]["rect"]
+        control["label_source"] = inside[0]["source"]
+    elif kind == "checkbox":
+        label = _best_checkbox_label(rect, text_elements)
+        if label:
+            control["name"] = label["text"]
+            control["text"] = label["text"]
+            control["label"] = label["text"]
+            control["label_rect"] = label["rect"]
+            control["label_source"] = label["source"]
+    elif kind in ("input", "dropdown"):
+        value = inside[0] if inside else None
+        label = _best_field_label(rect, text_elements)
+        if label:
+            control["name"] = label["text"]
+            control["text"] = label["text"]
+            control["label"] = label["text"]
+            control["label_rect"] = label["rect"]
+            control["label_source"] = label["source"]
+        elif value:
+            control["name"] = value["text"]
+            control["text"] = value["text"]
+            control["label"] = value["text"]
+            control["label_rect"] = value["rect"]
+            control["label_source"] = value["source"]
+        if value and kind == "dropdown":
+            control["value"] = value["text"]
+            control["value_rect"] = value["rect"]
+    return control
+
+
+def _semantic_control_from_visual(candidate, image=None):
+    rect = candidate["outer_rect"]
+    control = {
+        "kind": candidate["kind"],
+        "name": "",
+        "text": "",
+        "confidence": candidate.get("confidence", candidate.get("score", 0.0)),
+        "score": candidate.get("score", 0.0),
+        "source_layers": list(candidate.get("source_layers", ["visual"])),
+        "label_source": candidate.get("label_source", "none"),
+        "rect": rect,
+        "outer_rect": rect,
+        "inner_rect": candidate.get("inner_rect"),
+        "click_point": candidate.get("click_point") or candidate.get("center"),
+        "center": candidate.get("center"),
+    }
+    if control["click_point"]:
+        control["click"] = [control["click_point"]["x"], control["click_point"]["y"]]
+    if "screen_rect" in candidate:
+        control["screen_rect"] = candidate["screen_rect"]
+    if "screen_click_point" in candidate:
+        control["screen_click_point"] = candidate["screen_click_point"]
+    if "screen_center" in candidate:
+        control["screen_center"] = candidate["screen_center"]
+    if "has_dropdown_arrow" in candidate:
+        control["has_dropdown_arrow"] = bool(candidate.get("has_dropdown_arrow"))
+    elif image is not None and candidate["kind"] in ("dropdown", "input"):
+        control["has_dropdown_arrow"] = _rect_has_dropdown_arrow(image, rect)
+    return control
+
+
+def _uia_kind(type_name):
+    text = str(type_name or "").lower()
+    if "check" in text:
+        return "checkbox"
+    if "combo" in text or "listbox" in text:
+        return "dropdown"
+    if "edit" in text or "text" in text:
+        return "input"
+    if "button" in text:
+        return "button"
+    return None
+
+
+def _collect_uia_controls(hwnd, source_meta=None, max_depth=8):
+    controls = []
+    try:
+        _require_pywinauto()
+        window = _get_window(int(hwnd))
+        wr = ((source_meta or {}).get("window") or {}).get("rect") or _rect_with_size(_get_window_rect_raw(int(hwnd)))
+
+        def walk(el, depth=0):
+            if depth > max_depth:
+                return
+            try:
+                type_name = el.friendly_class_name()
+            except Exception:
+                type_name = ""
+            kind = _uia_kind(type_name)
+            if kind:
+                try:
+                    raw = el.rectangle()
+                    rect = _rect_payload(raw.left - wr["left"], raw.top - wr["top"], raw.right - wr["left"], raw.bottom - wr["top"])
+                except Exception:
+                    rect = None
+                if rect and rect["width"] > 0 and rect["height"] > 0:
+                    name = ""
+                    try:
+                        name = el.window_text() or ""
+                    except Exception:
+                        pass
+                    center = _rect_center_point(rect)
+                    control = {
+                        "kind": kind,
+                        "name": name,
+                        "text": name,
+                        "confidence": 0.92,
+                        "score": 0.92,
+                        "source_layers": ["uia"],
+                        "label_source": "uia" if name else "none",
+                        "rect": rect,
+                        "outer_rect": rect,
+                        "inner_rect": rect,
+                        "center": center,
+                        "click_point": center,
+                        "click": [center["x"], center["y"]],
+                        "uia_type": type_name,
+                    }
+                    controls.append(_add_screen_fields(control, source_meta))
+            try:
+                for child in el.children():
+                    walk(child, depth + 1)
+            except Exception:
+                pass
+
+        walk(window)
+    except Exception:
+        return []
+    return controls
+
+
+def _merge_control_layers(visual_controls, uia_controls):
+    merged = list(visual_controls)
+    for uia in uia_controls:
+        match = None
+        for control in merged:
+            same_kind = control.get("kind") == uia.get("kind")
+            iou = _rect_iou(control.get("outer_rect"), uia.get("outer_rect"))
+            center_dist = 999999
+            if control.get("center") and uia.get("center"):
+                center_dist = abs(control["center"]["x"] - uia["center"]["x"]) + abs(control["center"]["y"] - uia["center"]["y"])
+            if iou >= 0.35 or (same_kind and center_dist <= max(control["outer_rect"]["width"], control["outer_rect"]["height"], 20)):
+                match = control
+                break
+        if not match:
+            merged.append(uia)
+            continue
+        layers = set(match.get("source_layers", []))
+        layers.update(uia.get("source_layers", []))
+        match["source_layers"] = sorted(layers)
+        match["confidence"] = max(match.get("confidence", 0.0), uia.get("confidence", 0.0))
+        match["score"] = max(match.get("score", 0.0), uia.get("score", 0.0))
+        if uia.get("name") and not match.get("name"):
+            match["name"] = uia["name"]
+            match["text"] = uia["name"]
+            match["label_source"] = "uia"
+        if uia.get("uia_type"):
+            match["uia_type"] = uia["uia_type"]
+    return merged
+
+
+def _dedupe_controls(controls):
+    result = []
+    kind_priority = {"dropdown": 4, "checkbox": 3, "button": 2, "input": 1, "generic_box": 0}
+    for control in sorted(
+        controls,
+        key=lambda item: (
+            item.get("confidence", item.get("score", 0.0)),
+            kind_priority.get(item.get("kind"), 0),
+            1 if item.get("has_dropdown_arrow") else 0,
+        ),
+        reverse=True,
+    ):
+        duplicate = None
+        for existing in result:
+            if _rect_iou(control.get("outer_rect"), existing.get("outer_rect")) >= 0.80:
+                duplicate = existing
+                break
+        if duplicate:
+            layers = set(duplicate.get("source_layers", []))
+            layers.update(control.get("source_layers", []))
+            duplicate["source_layers"] = sorted(layers)
+            if control.get("kind") == "dropdown" and control.get("has_dropdown_arrow"):
+                duplicate["kind"] = "dropdown"
+            if control.get("name") and not duplicate.get("name"):
+                duplicate["name"] = control["name"]
+                duplicate["text"] = control["text"]
+            continue
+        result.append(control)
+    result.sort(key=lambda item: (item["outer_rect"]["top"], item["outer_rect"]["left"]))
+    return result
+
+
+def _build_semantic_control_map(
+    image,
+    kind="all",
+    max_candidates=80,
+    roi=None,
+    source_meta=None,
+    text_elements=None,
+    uia_controls=None,
+):
+    started = time.perf_counter()
+    requested = _normalize_visual_kind(kind)
+    if requested in ("all", "*", "controls", "control"):
+        kinds = ["checkbox", "dropdown", "input", "button"]
+    else:
+        kinds = [requested]
+    visual_controls = []
+    per_kind_max = max(10, min(80, int(max_candidates)))
+    normalized_text = _normalize_text_elements(text_elements)
+
+    # Native apps can expose many precise UIA controls. On large dense windows
+    # (Explorer, terminals), exhaustive visual pairing can spend time on text
+    # grid lines that UIA already describes better, so use UIA as the fast map.
+    if (
+        requested in ("all", "*", "controls", "control") and
+        uia_controls and
+        len(uia_controls) >= min(12, max(4, int(max_candidates) // 4)) and
+        image.width * image.height >= 900000
+    ):
+        controls = _dedupe_controls(uia_controls or [])
+        controls = controls[:max(1, int(max_candidates))]
+        elapsed = (time.perf_counter() - started) * 1000
+        return {
+            "controls": controls,
+            "text_elements": normalized_text,
+            "timing_ms": {"algorithm": round(elapsed, 3), "visual": 0.0, "fusion": round(elapsed, 3)},
+        }
+
+    if requested in ("all", "*", "controls", "control"):
+        work, offset, scale = _visual_work_for_roi(image, roi)
+        components = _fast_visual_rect_components_numpy(work, "generic_box")
+        dark_mask = _dark_mask_numpy(image)
+        if components:
+            for left, top, right, bottom, count in components:
+                width = right - left
+                height = bottom - top
+                kind_score = _score_visual_component("checkbox", width, height, count)
+                visual_kind = None
+                has_arrow = False
+                if kind_score is not None:
+                    visual_kind = "checkbox"
+                else:
+                    candidate_rect = _candidate_payload(left, top, right, bottom, 0.5, "generic_box", offset, scale, source_meta)["rect"]
+                    has_arrow = _rect_has_dropdown_arrow_in_dark_mask(dark_mask, candidate_rect)
+                    inside = _text_inside_rect(normalized_text, candidate_rect)
+                    field_label = _best_field_label(candidate_rect, normalized_text)
+                    dropdown_score = _score_visual_component("dropdown", width, height, count)
+                    input_score = _score_visual_component("input", width, height, count)
+                    button_score = _score_visual_component("button", width, height, count)
+                    if has_arrow and dropdown_score is not None:
+                        visual_kind = "dropdown"
+                        kind_score = min(1.0, dropdown_score + 0.08)
+                    elif inside and button_score is not None and (candidate_rect["width"] <= 180 or not field_label):
+                        visual_kind = "button"
+                        kind_score = button_score
+                    elif field_label and input_score is not None:
+                        visual_kind = "input"
+                        kind_score = input_score
+                    elif input_score is not None:
+                        visual_kind = "input"
+                        kind_score = input_score
+                    elif button_score is not None:
+                        visual_kind = "button"
+                        kind_score = button_score
+                if visual_kind is None or kind_score is None:
+                    continue
+                candidate = _candidate_payload(left, top, right, bottom, kind_score, visual_kind, offset, scale, source_meta)
+                if visual_kind in ("dropdown", "input"):
+                    candidate["has_dropdown_arrow"] = has_arrow
+                visual_controls.append(_semantic_control_from_visual(candidate, image))
+        else:
+            for visual_kind in kinds:
+                for candidate in _locate_visual_candidates(image, visual_kind, per_kind_max, roi, source_meta):
+                    if visual_kind == "input" and candidate.get("has_dropdown_arrow"):
+                        continue
+                    visual_controls.append(_semantic_control_from_visual(candidate, image))
+    else:
+        for visual_kind in kinds:
+            if visual_kind not in ("checkbox", "dropdown", "input", "button", "generic_box"):
+                continue
+            for candidate in _locate_visual_candidates(image, visual_kind, per_kind_max, roi, source_meta):
+                if visual_kind == "input" and candidate.get("has_dropdown_arrow"):
+                    continue
+                visual_controls.append(_semantic_control_from_visual(candidate, image))
+
+    if normalized_text:
+        for control in visual_controls:
+            _apply_visual_label(control, normalized_text)
+
+    controls = _merge_control_layers(visual_controls, uia_controls or [])
+    controls = _dedupe_controls(controls)
+    controls = controls[:max(1, int(max_candidates))]
+    elapsed = (time.perf_counter() - started) * 1000
+    return {
+        "controls": controls,
+        "text_elements": normalized_text,
+        "timing_ms": {"algorithm": round(elapsed, 3)},
+    }
+
+
+def cmd_element_map(source, kind="all", max_candidates="80", roi=""):
+    """Return a combined semantic map of visible controls."""
+    try:
+        total_started = time.perf_counter()
+        image, source_meta = _load_visual_source(source)
+        parsed_roi = _parse_visual_roi(roi)
+        max_count = max(1, min(200, int(float(max_candidates))))
+
+        ocr_result = None
+        text_elements = []
+        ocr_ms = None
+        uia_controls = []
+        uia_ms = None
+        is_hwnd, hwnd = _is_hwnd_source(source)
+        if is_hwnd:
+            ocr_started = time.perf_counter()
+            ocr_result = _ocr_window_capture(hwnd)
+            ocr_ms = (time.perf_counter() - ocr_started) * 1000
+            text_elements = _ocr_text_elements(ocr_result)
+            uia_started = time.perf_counter()
+            uia_controls = _collect_uia_controls(hwnd, source_meta)
+            uia_ms = (time.perf_counter() - uia_started) * 1000
+
+        semantic = _build_semantic_control_map(
+            image,
+            kind=kind,
+            max_candidates=max_count,
+            roi=parsed_roi,
+            source_meta=source_meta,
+            text_elements=text_elements,
+            uia_controls=uia_controls,
+        )
+        timings = dict(semantic.get("timing_ms", {}))
+        if ocr_ms is not None:
+            timings["ocr"] = round(ocr_ms, 3)
+        if uia_ms is not None:
+            timings["uia"] = round(uia_ms, 3)
+        timings["total"] = round((time.perf_counter() - total_started) * 1000, 3)
+        j({
+            "status": "ok",
+            "kind": _normalize_visual_kind(kind),
+            "source": source_meta,
+            "coordinate_space": source_meta["coordinate_space"],
+            "size": {"width": image.width, "height": image.height},
+            "roi": parsed_roi,
+            "timing_ms": timings,
+            "ocr_status": (ocr_result or {}).get("status") if ocr_result is not None else "not_run",
+            "text_element_count": len(semantic.get("text_elements", [])),
+            "controls": semantic["controls"],
+            "elements": semantic["controls"],
         })
     except Exception as e:
         j({"status": "error", "msg": str(e)})
@@ -4157,6 +5010,7 @@ def main():
         "find_image":      (cmd_find_image, [2, 3]),
         "click_image":     (cmd_click_image, [2, 3]),
         "locate_visual":   (cmd_locate_visual, [1, 4]),
+        "element_map":     (cmd_element_map, [1, 4]),
         # Chrome DevTools Protocol
         "cdp_list":        (cmd_cdp_list, [0, 1]),
         "cdp_eval":        (cmd_cdp_eval, 2),

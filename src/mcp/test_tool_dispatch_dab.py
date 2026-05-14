@@ -366,6 +366,94 @@ class TestDabOcr:
         assert result["status"] == "ok"
 
 
+class TestDabSemanticControlMap:
+
+    @patch("wizard_mcp_server.run_dab")
+    def test_element_map_uses_low_level_semantic_controls(self, mock_run):
+        mock_run.return_value = {
+            "status": "ok",
+            "controls": [
+                {
+                    "kind": "checkbox",
+                    "name": "Enable logs",
+                    "text": "Enable logs",
+                    "click_point": {"x": 40, "y": 50},
+                    "outer_rect": {"left": 28, "top": 38, "right": 52, "bottom": 62},
+                    "source_layers": ["visual", "ocr"],
+                },
+                {
+                    "kind": "dropdown",
+                    "name": "Mode",
+                    "value": "Automatic",
+                    "click_point": {"x": 160, "y": 90},
+                    "outer_rect": {"left": 100, "top": 75, "right": 220, "bottom": 105},
+                    "source_layers": ["visual"],
+                },
+            ],
+            "timing_ms": {"algorithm": 9.5},
+            "text_element_count": 2,
+        }
+
+        result = mcp.tool_dab_element_map({"hwnd": 100, "filter": "logs"})
+
+        assert result["status"] == "ok"
+        assert result["total_elements"] == 1
+        assert result["elements"][0]["kind"] == "checkbox"
+        assert "Enable logs" in result["compact_map"][0]
+        mock_run.assert_called_once_with("element_map", "100", "all", "120")
+
+    @patch("wizard_mcp_server.safe_dab")
+    @patch("wizard_mcp_server.run_dab")
+    def test_smart_click_uses_inferred_non_text_control_label(self, mock_run, mock_safe_dab):
+        mock_run.return_value = {
+            "status": "ok",
+            "controls": [
+                {
+                    "kind": "checkbox",
+                    "name": "Enable logs",
+                    "text": "Enable logs",
+                    "click_point": {"x": 40, "y": 50},
+                    "outer_rect": {"left": 28, "top": 38, "right": 52, "bottom": 62},
+                    "source_layers": ["visual", "ocr"],
+                }
+            ],
+        }
+        mock_safe_dab.return_value = {"status": "ok"}
+
+        result = mcp.tool_dab_smart_click({"hwnd": 100, "text": "Enable logs"})
+
+        assert result["status"] == "ok"
+        assert result["clicked"] == "Enable logs"
+        assert result["kind"] == "checkbox"
+        mock_safe_dab.assert_called_once_with(100, "click", 40, 50)
+
+    @patch("wizard_mcp_server.safe_dab")
+    @patch("wizard_mcp_server.run_dab")
+    def test_select_dropdown_uses_semantic_dropdown_and_keyboard_value(self, mock_run, mock_safe_dab):
+        mock_run.return_value = {
+            "status": "ok",
+            "controls": [
+                {
+                    "kind": "dropdown",
+                    "name": "Mode",
+                    "value": "Automatic",
+                    "click_point": {"x": 160, "y": 90},
+                    "outer_rect": {"left": 100, "top": 75, "right": 220, "bottom": 105},
+                    "source_layers": ["visual", "ocr"],
+                }
+            ],
+        }
+        mock_safe_dab.return_value = {"status": "ok"}
+
+        result = mcp.tool_dab_select_dropdown({"hwnd": 100, "label": "Mode", "value": "Manual"})
+
+        assert result["status"] == "ok"
+        assert result["dropdown"] == "Mode"
+        assert result["selected"] == "Manual"
+        assert mock_safe_dab.call_args_list[0].args == (100, "click", 160, 90)
+        assert mock_safe_dab.call_args_list[1].args == (100, "send_keys", "{HOME}m{ENTER}")
+
+
 # ═══════════════════════════════════════════════════════════════════════
 #  DAB WINDOW INSPECTION
 # ═══════════════════════════════════════════════════════════════════════

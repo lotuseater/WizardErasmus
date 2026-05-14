@@ -130,6 +130,7 @@ def _init_dab():
                 "find_image":       (_dab.cmd_find_image, [2, 3]),
                 "click_image":      (_dab.cmd_click_image, [2, 3]),
                 "locate_visual":    (_dab.cmd_locate_visual, [1, 4]),
+                "element_map":      (_dab.cmd_element_map, [1, 4]),
                 # Chrome DevTools Protocol
                 "cdp_list":         (_dab.cmd_cdp_list, [0, 1]),
                 "cdp_eval":         (_dab.cmd_cdp_eval, 2),
