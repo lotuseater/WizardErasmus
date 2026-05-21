@@ -21,6 +21,44 @@ WRAPPER_PATH = REPO_ROOT / "src" / "mcp" / "codex_cli_wrapper.py"
 AGENT_BRIDGE_PATH = REPO_ROOT / "src" / "mcp" / "codex_agent_bridge.py"
 
 
+def _path_env_key(env: dict[str, str]) -> str:
+    for key in env:
+        if key.upper() == "PATH":
+            return key
+    return "PATH"
+
+
+def _normalized_path_entry(entry: str) -> str:
+    return entry.strip().rstrip("\\/").casefold()
+
+
+def prefer_short_pwsh_on_windows(env: dict[str, str]) -> None:
+    if os.name != "nt":
+        return
+
+    userprofile = env.get("USERPROFILE")
+    if not userprofile:
+        return
+
+    user_bin = Path(userprofile) / "bin"
+    if not (user_bin / "pwsh.exe").exists() and not (user_bin / "pwsh.cmd").exists():
+        return
+
+    key = _path_env_key(env)
+    entries = [entry for entry in env.get(key, "").split(os.pathsep) if entry]
+    user_bin_norm = _normalized_path_entry(str(user_bin))
+    remaining = [
+        entry
+        for entry in entries
+        if _normalized_path_entry(entry) != user_bin_norm
+    ]
+
+    # Codex records the resolved shell path in session logs. Keep the local pwsh
+    # shim ahead of long PowerShell build/publish directories inherited from
+    # stale terminals so new sessions stay readable.
+    env[key] = os.pathsep.join([str(user_bin), *remaining])
+
+
 def load_wrapper_env(path: Path) -> dict[str, str]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
@@ -81,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     env = os.environ.copy()
     env.update(load_wrapper_env(Path(parsed.env_json)))
     env = sanitize_loop_controller_env(env, forwarded_args)
+    prefer_short_pwsh_on_windows(env)
     command = build_exec_command(parsed.python, forwarded_args, agent_bridge=parsed.agent_bridge)
     if os.name == "nt":
         completed = subprocess.run(command, env=env, check=False)
