@@ -47,6 +47,42 @@ def run_exe(exe: Path, name: str, stdin: str, args: list[str], env: dict | None 
     return p.stdout.decode("utf-8", "replace"), p.returncode
 
 
+# Guard-aware runners: also capture returncode + stderr so block/allow parity
+# (exit code + human reason) can be asserted, not just the parsed stdout JSON.
+def run_py_guard(script: Path, stdin: str, args: list[str],
+                 env: dict | None = None) -> tuple[str, int, str]:
+    p = subprocess.run([sys.executable, str(script), *args],
+                       input=stdin.encode("utf-8"),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    return (p.stdout.decode("utf-8", "replace"),
+            p.returncode,
+            p.stderr.decode("utf-8", "replace"))
+
+
+def run_exe_guard(exe: Path, name: str, stdin: str, args: list[str],
+                  env: dict | None = None) -> tuple[str, int, str]:
+    p = subprocess.run([str(exe), name, *args],
+                       input=stdin.encode("utf-8"),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    return (p.stdout.decode("utf-8", "replace"),
+            p.returncode,
+            p.stderr.decode("utf-8", "replace"))
+
+
+def _decision(out: str) -> str | None:
+    """Extract the PreToolUse permissionDecision (deny/allow/ask) if present."""
+    try:
+        j = json.loads(out) if out.strip() else None
+    except Exception:
+        return None
+    if not isinstance(j, dict):
+        return None
+    hso = j.get("hookSpecificOutput")
+    if isinstance(hso, dict) and "permissionDecision" in hso:
+        return hso.get("permissionDecision")
+    return None
+
+
 def jeq(a: str, b: str) -> bool:
     """True if both are empty/blank, or parse to equal JSON."""
     a, b = a.strip(), b.strip()
@@ -186,6 +222,147 @@ def main() -> int:
                  json.dumps({"prompt": "please refactor this large file into modules"}))
     repeat_check("ben", MCP / "ben_route_hint_hook.py", "ben_route_hint",
                  json.dumps({"prompt": "who calls this function in the module"}))
+
+    # ============================================================
+    # PreToolUse GUARDS — assert stdout JSON + exit-code + stderr parity.
+    # These hooks BLOCK tool calls, so a guard that emits the wrong
+    # decision/exit is a correctness bug, not just a cosmetic diff.
+    # ============================================================
+
+    def guard_case(label: str, pyf: Path, name: str, stdin: str,
+                   env: dict | None = None):
+        """Full parity: parsed stdout JSON == , returncode == , and the
+        block/allow *decision* + stderr-emptiness match across engines."""
+        nonlocal fails
+        po, prc, pe = run_py_guard(pyf, stdin, [], env=env)
+        eo, erc, ee = run_exe_guard(exe, name, stdin, [], env=env)
+        out_ok = jeq(po, eo)
+        rc_ok = (prc == erc)
+        dec_ok = (_decision(po) == _decision(eo))
+        # stderr parity: both engines should stay silent on stderr for these
+        # hooks (deny is signaled in the JSON payload, not via stderr/exit 2).
+        err_ok = (bool(pe.strip()) == bool(ee.strip()))
+        ok = out_ok and rc_ok and dec_ok and err_ok
+        print(f"  {label:24} : {'OK ' if ok else 'DIFF'}  "
+              f"rc(py={prc},exe={erc}) dec(py={_decision(po)},exe={_decision(eo)}) "
+              f"err(py={bool(pe.strip())},exe={bool(ee.strip())}) "
+              f"out_match={out_ok}")
+        if not ok:
+            fails += 1
+
+    # ---- bash_bloat_guard: no session/home dependence; plain env. ----
+    bbg_py = MCP / "hooks" / "bash_bloat_guard_hook.py"
+
+    def bash_event(cmd: str) -> str:
+        return json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})
+
+    # BLOCK paths (one per rule family) + ALLOW + non-Bash + override + empty.
+    guard_case("bbg/block_lsR", bbg_py, "bash_bloat_guard", bash_event("ls -R"))
+    guard_case("bbg/block_gci", bbg_py, "bash_bloat_guard",
+               bash_event("Get-ChildItem src -Recurse"))
+    guard_case("bbg/block_dirs", bbg_py, "bash_bloat_guard", bash_event("dir /s"))
+    guard_case("bbg/block_grepr", bbg_py, "bash_bloat_guard",
+               bash_event("grep -r pattern ."))
+    guard_case("bbg/block_find", bbg_py, "bash_bloat_guard", bash_event("find ."))
+    guard_case("bbg/allow_narrow", bbg_py, "bash_bloat_guard",
+               bash_event("find . -name '*.py'"))
+    guard_case("bbg/allow_rg", bbg_py, "bash_bloat_guard", bash_event("rg pattern"))
+    guard_case("bbg/allow_override", bbg_py, "bash_bloat_guard",
+               bash_event("# WIZARD_NO_LIMIT\nls -R"))
+    guard_case("bbg/non_bash", bbg_py, "bash_bloat_guard",
+               json.dumps({"tool_name": "Read", "tool_input": {"file_path": "foo.py"}}))
+    guard_case("bbg/empty_stdin", bbg_py, "bash_bloat_guard", "")
+    guard_case("bbg/malformed", bbg_py, "bash_bloat_guard", "not json at all")
+    # Truthy NON-string command (number). Python used to crash on .strip()
+    # (AttributeError -> exit 1); C++ guarded with is_string(). Both must now
+    # fail open: parsed {"continue": true}, exit 0, empty stderr.
+    guard_case("bbg/nonstr_command", bbg_py, "bash_bloat_guard",
+               json.dumps({"tool_name": "Bash", "tool_input": {"command": 5}}))
+
+    # ---- large_read_to_ben: needs a real file + hermetic home/TEMP so loop
+    # marker / session-state / allowlist resolve identically for both engines.
+    lrb_py = MCP / "large_read_to_ben_hook.py"
+
+    def guard_case_fs(label: str, stdin_event_builder, env_extra: dict,
+                      n_lines: int, suffix: str = ".cpp"):
+        """Materialize a temp file of n_lines, then run both engines under a
+        fresh isolated home+TEMP (so loop signals are off and nothing leaks)."""
+        nonlocal fails
+        with tempfile.TemporaryDirectory() as work, \
+             tempfile.TemporaryDirectory() as hp, \
+             tempfile.TemporaryDirectory() as he:
+            f = Path(work) / f"target{suffix}"
+            f.write_text("\n".join(f"line {i}" for i in range(n_lines)),
+                         encoding="utf-8")
+            stdin = stdin_event_builder(str(f))
+
+            def mkenv(home, temp):
+                env = {**os.environ, **env_extra,
+                       "USERPROFILE": home, "TEMP": temp, "TMP": temp}
+                # Force loop OFF deterministically unless a case opts in.
+                env.pop("WIZARD_LOOP_MODE", None)
+                env.pop("CLAUDE_LOOP_ACTIVE", None)
+                if env_extra.get("__loop_on__"):
+                    env["WIZARD_LOOP_MODE"] = "1"
+                env.pop("__loop_on__", None)
+                return env
+
+            # Separate temps per engine so neither's state writes affect the other.
+            tp = tempfile.mkdtemp(dir=hp)
+            te = tempfile.mkdtemp(dir=he)
+            po, prc, pe = run_py_guard(lrb_py, stdin, [], env=mkenv(hp, tp))
+            eo, erc, ee = run_exe_guard(exe, "large_read_to_ben", stdin, [],
+                                        env=mkenv(he, te))
+        out_ok = jeq(po, eo)
+        rc_ok = (prc == erc)
+        dec_ok = (_decision(po) == _decision(eo))
+        err_ok = (bool(pe.strip()) == bool(ee.strip()))
+        ok = out_ok and rc_ok and dec_ok and err_ok
+        print(f"  {label:24} : {'OK ' if ok else 'DIFF'}  "
+              f"rc(py={prc},exe={erc}) dec(py={_decision(po)},exe={_decision(eo)}) "
+              f"err(py={bool(pe.strip())},exe={bool(ee.strip())}) out_match={out_ok}")
+        if not ok:
+            fails += 1
+
+    def read_event(fp: str) -> str:
+        return json.dumps({"tool_name": "Read", "tool_input": {"file_path": fp}})
+
+    def read_event_limit(limit):
+        return lambda fp: json.dumps(
+            {"tool_name": "Read", "tool_input": {"file_path": fp, "limit": limit}})
+
+    # hint mode: large file trips -> additionalContext (allow).
+    guard_case_fs("lrb/hint_big", read_event,
+                  {"WIZARD_BEN_LARGE_READ_MODE": "hint"}, 1500)
+    # deny mode: large file -> permissionDecision=deny.
+    guard_case_fs("lrb/deny_big", read_event,
+                  {"WIZARD_BEN_LARGE_READ_MODE": "deny"}, 2500)
+    # off mode: silent passthrough even on a huge file.
+    guard_case_fs("lrb/off_big", read_event,
+                  {"WIZARD_BEN_LARGE_READ_MODE": "off"}, 2000)
+    # small file: passthrough (under 400).
+    guard_case_fs("lrb/small", read_event, {}, 200)
+    # explicit small limit: passthrough on a big file.
+    guard_case_fs("lrb/small_limit", read_event_limit(100), {}, 1500)
+    # explicit large limit: still trips.
+    guard_case_fs("lrb/large_limit", read_event_limit(1500),
+                  {"WIZARD_BEN_LARGE_READ_MODE": "hint"}, 1500)
+    # config under ceiling: passthrough even though large.
+    guard_case_fs("lrb/cfg_under", read_event, {}, 2000, suffix=".json")
+    # config over ceiling: trips.
+    guard_case_fs("lrb/cfg_over", read_event,
+                  {"WIZARD_BEN_LARGE_READ_MODE": "hint"}, 6000, suffix=".json")
+    # loop mode lowers threshold to 200 and defaults to deny (env unset for mode).
+    guard_case_fs("lrb/loop_deny", read_event, {"__loop_on__": True}, 250)
+    # off mode with a trailing vertical tab: Python str.strip() drops \x0b so
+    # mode resolves to "off" (silent). C++ strip() used to keep \x0b -> unknown
+    # mode -> loop-default "hint" on this >400-line non-config file (wrong gate).
+    # After the strip() \v/\f fix both must agree: empty stdout, exit 0, no stderr.
+    guard_case_fs("lrb/off_vtab", read_event,
+                  {"WIZARD_BEN_LARGE_READ_MODE": "off\x0b"}, 1500)
+    # empty + malformed stdin: silent passthrough.
+    guard_case("lrb/empty_stdin", lrb_py, "large_read_to_ben", "")
+    guard_case("lrb/malformed", lrb_py, "large_read_to_ben", "not json at all")
 
     print(f"\n{'ALL PASS' if fails == 0 else str(fails) + ' FAILURES'}")
     return 0 if fails == 0 else 1

@@ -231,7 +231,11 @@ def main() -> None:
         _emit_allow()
         return
 
-    command = (tool_input.get("command") or "").strip()
+    # A truthy non-string command (e.g. 5, True, [...]) would survive
+    # ``(x or "")`` and crash on ``.strip()``. Coerce non-str to "" so we
+    # fail open, matching the native C++ handler's is_string() guard.
+    _cmd = tool_input.get("command")
+    command = (_cmd if isinstance(_cmd, str) else "").strip()
     reason = _is_bloaty(command)
     if not reason:
         _emit_allow()
