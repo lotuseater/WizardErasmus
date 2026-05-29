@@ -51,6 +51,8 @@ import time
 from pathlib import Path
 
 DISCOVERY_PATH = Path.home() / ".claude" / "cache" / "wizard_embed_service.json"
+LOCK_PATH = DISCOVERY_PATH.with_suffix(".lock")  # cold-start spawn lock
+BOOT_LOCK_TTL = 90                       # seconds; reclaim a stale boot lock after this
 IDLE_SHUTDOWN_SECONDS = 30 * 60          # exit after 30 min of inactivity
 MAX_TEXT_BYTES = 64 * 1024                # one prompt won't exceed this
 
@@ -261,6 +263,10 @@ def serve(port: int = 0) -> None:
     server = _ThreadedServer((LISTEN_HOST, port), _Handler)
     bound_port = server.server_address[1]
     _publish_discovery(bound_port)
+    try:
+        LOCK_PATH.unlink()  # release the cold-start spawn lock; we're now discoverable
+    except OSError:
+        pass
     print(f"wizard_embed_service listening on {LISTEN_HOST}:{bound_port} "
           f"(pid={os.getpid()})", file=sys.stderr, flush=True)
     threading.Thread(target=_idle_watchdog, args=(server,),
@@ -271,9 +277,77 @@ def serve(port: int = 0) -> None:
         _retract_discovery()
 
 
+def _ping_existing(timeout: float = 0.3) -> int:
+    """Return a live daemon's PID from the discovery file, or 0.
+
+    Used to make detach_and_serve idempotent so per-session warmers
+    (e.g. session_start_hook) don't accumulate orphaned daemons — each
+    holds the MiniLM model and can grow to ~150-540 MB."""
+    try:
+        with DISCOVERY_PATH.open("r", encoding="utf-8") as fh:
+            info = json.load(fh)
+    except Exception:
+        return 0
+    host = info.get("host") or LISTEN_HOST
+    port = int(info.get("port") or 0)
+    pid = int(info.get("pid") or 0)
+    if not port:
+        return 0
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            data = json.dumps({"action": "ping"}).encode("utf-8")
+            sock.sendall(struct.pack("!I", len(data)) + data)
+            header = sock.recv(4)
+            if not header or len(header) < 4:
+                return 0
+            (length,) = struct.unpack("!I", header)
+            buf = bytearray()
+            while len(buf) < length:
+                chunk = sock.recv(min(65536, length - len(buf)))
+                if not chunk:
+                    return 0
+                buf.extend(chunk)
+            resp = json.loads(buf.decode("utf-8", errors="replace"))
+            if isinstance(resp, dict) and resp.get("pong"):
+                return pid or -1
+    except Exception:
+        return 0
+    return 0
+
+
 def detach_and_serve(port: int = 0) -> int:
     """Spawn a fully detached child running serve(). Returns the child PID
-    on success, 0 on failure. Parent process returns immediately."""
+    on success, 0 on failure. Parent process returns immediately.
+
+    Idempotent: if a live daemon is already published in the discovery
+    file (responds to ping), return its PID WITHOUT spawning a second
+    one. This stops per-session warmers from piling up orphaned daemons."""
+    existing = _ping_existing()
+    if existing:
+        return existing
+    # Cold-start race guard: serialize concurrent boots (many sessions opening
+    # at once) so only ONE daemon loads the model. Held until the child
+    # publishes discovery (released in serve()); a stale lock is reclaimed
+    # after BOOT_LOCK_TTL.
+    try:
+        _fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            _age = time.time() - LOCK_PATH.stat().st_mtime
+        except OSError:
+            _age = BOOT_LOCK_TTL + 1
+        if _age < BOOT_LOCK_TTL:
+            return -1  # another process is already booting one; it'll be up shortly
+        try:
+            LOCK_PATH.unlink()
+            _fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except OSError:
+            return -1
+    try:
+        os.write(_fd, str(os.getpid()).encode("ascii"))
+    finally:
+        os.close(_fd)
     try:
         # On Windows: subprocess.Popen with DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP
         # On Unix: double-fork.
