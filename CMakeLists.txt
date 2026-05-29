@@ -115,6 +115,18 @@ if(NOT WIZARD_BUILD_TEAM_APP_ONLY)
     # CLI executable
     add_executable(wizard_erasmus src/main.cpp)
     target_link_libraries(wizard_erasmus PRIVATE wizard_core)
+
+    # Wizard hooks dispatcher — one fast exe replacing ~35 per-message Python
+    # hook cold-spawns. Native C++ handlers for ported hooks; transparent
+    # fallback to the original .py for the rest. See src/mcp/hooks_cpp/.
+    add_executable(wizard_hooks src/mcp/hooks_cpp/main.cpp)
+    target_link_libraries(wizard_hooks PRIVATE nlohmann_json::nlohmann_json)
+    if(WIN32)
+        target_compile_definitions(wizard_hooks PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+    if(MSVC)
+        target_compile_options(wizard_hooks PRIVATE /utf-8)
+    endif()
 endif()
 
 # Team App (GUI on Windows/macOS, console on all platforms)
