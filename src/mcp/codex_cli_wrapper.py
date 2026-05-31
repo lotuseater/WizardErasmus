@@ -657,9 +657,14 @@ def _load_session_index(limit: int | None = None) -> dict[str, dict[str, Any]]:
     return rows
 
 
+def _codex_session_roots() -> tuple[Path, ...]:
+    home = _codex_home()
+    return (home / "sessions", home / "archived_sessions")
+
+
 def _newest_session_jsonl_mtime() -> float | None:
     latest_mtime: float | None = None
-    for root in (_codex_home() / "sessions", _codex_home() / "archived_sessions"):
+    for root in _codex_session_roots():
         if not root.is_dir():
             continue
         try:
@@ -702,11 +707,13 @@ def _latest_existing_path(paths: list[Path]) -> Path | None:
 def _find_rollout_path(thread_id: str) -> Path | None:
     if not thread_id:
         return None
-    root = _codex_home() / "sessions"
-    if not root.is_dir():
+    candidates: list[Path] = []
+    roots = [root for root in _codex_session_roots() if root.is_dir()]
+    if not roots:
         return None
     try:
-        candidates = list(root.rglob(f"*{thread_id}.jsonl"))
+        for root in roots:
+            candidates.extend(root.rglob(f"*{thread_id}.jsonl"))
     except OSError:
         return None
     return _latest_existing_path(candidates)
