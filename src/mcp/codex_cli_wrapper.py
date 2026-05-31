@@ -634,6 +634,8 @@ def _load_session_index(limit: int | None = None) -> dict[str, dict[str, Any]]:
     path = _session_index_path()
     if not path.is_file():
         return {}
+    if _session_index_is_stale(path):
+        return {}
     rows: dict[str, dict[str, Any]] = {}
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -655,22 +657,138 @@ def _load_session_index(limit: int | None = None) -> dict[str, dict[str, Any]]:
     return rows
 
 
+def _newest_session_jsonl_mtime() -> float | None:
+    latest_mtime: float | None = None
+    for root in (_codex_home() / "sessions", _codex_home() / "archived_sessions"):
+        if not root.is_dir():
+            continue
+        try:
+            paths = root.rglob("*.jsonl")
+            for path in paths:
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+                if latest_mtime is None or mtime > latest_mtime:
+                    latest_mtime = mtime
+        except OSError:
+            continue
+    return latest_mtime
+
+
+def _session_index_is_stale(path: Path) -> bool:
+    try:
+        index_mtime = path.stat().st_mtime
+    except OSError:
+        return True
+    newest_session_mtime = _newest_session_jsonl_mtime()
+    return newest_session_mtime is not None and index_mtime < newest_session_mtime
+
+
+def _latest_existing_path(paths: list[Path]) -> Path | None:
+    latest_path: Path | None = None
+    latest_mtime = -1.0
+    for path in paths:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime > latest_mtime:
+            latest_path = path
+            latest_mtime = mtime
+    return latest_path
+
+
+def _find_rollout_path(thread_id: str) -> Path | None:
+    if not thread_id:
+        return None
+    root = _codex_home() / "sessions"
+    if not root.is_dir():
+        return None
+    try:
+        candidates = list(root.rglob(f"*{thread_id}.jsonl"))
+    except OSError:
+        return None
+    return _latest_existing_path(candidates)
+
+
+def _load_rollout_session_record(thread_id: str) -> dict[str, Any] | None:
+    path = _find_rollout_path(thread_id)
+    if not path:
+        return None
+    record: dict[str, Any] = {
+        "id": thread_id,
+        "title": "",
+        "updated_at": "",
+        "cwd": "",
+        "rollout_path": str(path),
+    }
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line_number, line in enumerate(handle, start=1):
+                if line_number > 80:
+                    break
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") != "session_meta":
+                    continue
+                payload = event.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                payload_id = str(payload.get("id") or "").strip()
+                if payload_id and payload_id != thread_id:
+                    return None
+                cwd = payload.get("cwd")
+                if isinstance(cwd, str):
+                    record["cwd"] = cwd
+                record["updated_at"] = event.get("timestamp") or payload.get("timestamp") or ""
+                record["created_at"] = payload.get("timestamp") or event.get("timestamp") or ""
+                record["cli_version"] = payload.get("cli_version") or ""
+                break
+        if not record["updated_at"]:
+            record["updated_at"] = str(path.stat().st_mtime)
+    except OSError:
+        return None
+    return record
+
+
+def _merge_session_records(primary: dict[str, Any], fallback: dict[str, Any] | None) -> dict[str, Any]:
+    if not fallback:
+        return primary
+    merged = dict(primary)
+    for key, value in fallback.items():
+        if merged.get(key) in (None, "") and value not in (None, ""):
+            merged[key] = value
+    return merged
+
+
 def _load_session_record(thread_id: str) -> dict[str, Any] | None:
     if not thread_id:
         return None
     threads = _load_state_threads()
     for row in threads:
         if str(row.get("id") or "") == thread_id:
-            return row
+            if row.get("cwd") and row.get("rollout_path"):
+                return row
+            return _merge_session_records(row, _load_rollout_session_record(thread_id))
     index_row = _load_session_index().get(thread_id)
+    rollout_row = _load_rollout_session_record(thread_id)
     if not index_row:
-        return None
-    return {
-        "id": thread_id,
-        "title": index_row.get("thread_name") or "",
-        "updated_at": index_row.get("updated_at") or "",
-        "cwd": "",
-    }
+        return rollout_row
+    return _merge_session_records(
+        {
+            "id": thread_id,
+            "title": index_row.get("thread_name") or "",
+            "updated_at": index_row.get("updated_at") or "",
+            "cwd": "",
+        },
+        rollout_row,
+    )
 
 
 def _count_saved_summaries(kind: str) -> int:
@@ -741,8 +859,13 @@ def _load_latest_summary(kind: str, *, thread_id: str = "", cwd: str = "") -> di
     candidates: list[Path] = []
     if thread_id:
         candidates.append(_summary_paths(kind, thread_id=thread_id).get("thread"))
-    if cwd:
-        project_key = _encode_project_cwd(cwd)
+    summary_cwd = cwd
+    if not summary_cwd and thread_id:
+        session = _load_session_record(thread_id)
+        if session:
+            summary_cwd = str(session.get("cwd") or "")
+    if summary_cwd:
+        project_key = _encode_project_cwd(summary_cwd)
         if project_key:
             candidates.append(_sidecar_root() / kind / "projects" / project_key / "latest.json")
     for path in candidates:
