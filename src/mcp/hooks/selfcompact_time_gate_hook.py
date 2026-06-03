@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Stop hook — guarantee an hourly self-compaction via keystroke injection.
 
+DISABLED BY DEFAULT (2026-06-03): native auto-compact (settings.json env
+``CLAUDE_CODE_AUTO_COMPACT_WINDOW=222000`` x ``CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=79``
+=> ~175k tokens) now owns compaction with zero keystrokes. This keystroke path
+cannot deliver in WindowsTerminal/ConPTY and only runs if explicitly re-enabled
+with ``SELFCOMPACT_TIME_GATE=on`` (e.g. a VS Code integrated terminal).
+
 Wired to the **Stop** event in ``~/.claude/settings.json``. On every Stop it
 checks how long it has been since the last self-compact (stamp written by
 ``self_compact.ps1``). When enough wall-clock time (default 60 min) has elapsed
@@ -21,7 +27,9 @@ keystrokes miss the input box, ``auto_compact_marker_hook.py`` will still
 surface a "/compact pending" notice on the next prompt as a fallback.
 
 Thresholds via SELFCOMPACT_* env vars (lower them for testing):
-  SELFCOMPACT_TIME_GATE       off/0/false/no -> disable this hook entirely
+  SELFCOMPACT_TIME_GATE       DEFAULT off (native auto-compact owns compaction);
+                              on/1/true/yes -> re-enable keystroke self-compact
+                              (only useful where SendKeys works, e.g. VS Code terminal)
   SELFCOMPACT_TIME_LIMIT_MIN  minutes of elapsed time that make a compact due (default 60)
   SELFCOMPACT_COOLDOWN_MIN    anti-loop cooldown; skip if last compact was newer (default 15)
   SELFCOMPACT_TOKEN_LIMIT     ctx-token threshold; 0 disables the token path (default 0,
@@ -69,7 +77,13 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _disabled() -> bool:
-    val = (os.environ.get("SELFCOMPACT_TIME_GATE") or "on").strip().lower()
+    # Default OFF (2026-06-03): native auto-compact (settings.json env
+    # CLAUDE_CODE_AUTO_COMPACT_WINDOW=222000 x CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=79
+    # => ~175k) now owns compaction with zero keystrokes. The keystroke path below
+    # physically cannot deliver in WindowsTerminal/ConPTY, so it stays off unless a
+    # session where SendKeys works (e.g. VS Code integrated terminal) opts back in
+    # with SELFCOMPACT_TIME_GATE=on.
+    val = (os.environ.get("SELFCOMPACT_TIME_GATE") or "off").strip().lower()
     return val in ("0", "off", "false", "no")
 
 

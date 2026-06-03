@@ -26,7 +26,10 @@ Why structural-on-input matters (Cognos 2026-04-17 insight):
   Because UserPromptSubmit fires guaranteed before every orch reply, the
   notice lands in the model's context window where it can actually act.
 
-Bypass: ``WIZARD_AUTO_COMPACT_MARKER=0``.
+DISABLED BY DEFAULT (2026-06-03): native auto-compact now succeeds with zero
+keystrokes, so the "delivery failed -> type /compact" notice below is obsolete.
+Re-enable with ``WIZARD_AUTO_COMPACT_MARKER=on`` only where automatic /compact
+delivery genuinely fails (bypass to force-off: ``WIZARD_AUTO_COMPACT_MARKER=0``).
 """
 
 from __future__ import annotations
@@ -66,7 +69,13 @@ _MARKER_PATH = Path.home() / ".claude" / "cache" / "auto_compact_pending.json"
 
 
 def _disabled() -> bool:
-    val = (os.environ.get("WIZARD_AUTO_COMPACT_MARKER") or "on").strip().lower()
+    # Default OFF (2026-06-03): native auto-compact (settings.json env
+    # CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=79 x window 222000 => ~175k) now succeeds with
+    # zero keystrokes, so the "automatic delivery failed -> type /compact" notice this
+    # hook surfaces is obsolete and actively misleading. Re-enable with
+    # WIZARD_AUTO_COMPACT_MARKER=on only in session types where automatic /compact
+    # delivery genuinely fails.
+    val = (os.environ.get("WIZARD_AUTO_COMPACT_MARKER") or "off").strip().lower()
     return val in ("0", "false", "no", "off", "disabled")
 
 
