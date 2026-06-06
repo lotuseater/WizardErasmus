@@ -63,6 +63,12 @@ class AutoCompactMarkerHookTests(unittest.TestCase):
         self.fake_hook_utils.save_session_state = _save
         sys.modules["hook_utils"] = self.fake_hook_utils
         self.addCleanup(lambda: sys.modules.pop("hook_utils", None))
+        self._patch_enabled = mock.patch.dict(
+            os.environ,
+            {"WIZARD_AUTO_COMPACT_MARKER": "on"},
+        )
+        self._patch_enabled.start()
+        self.addCleanup(self._patch_enabled.stop)
 
     def _write_marker(self, **overrides) -> None:
         payload = {
