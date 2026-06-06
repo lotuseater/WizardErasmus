@@ -106,7 +106,14 @@ def _sanitized_cache_config() -> str:
     text = re.sub(r".*mcp__plugin_[^\n]*\n", "", text)
     text = text.replace("MCP side", "adapter side")
     text = re.sub(r".*\bMCP\b.*\n", "", text)
-    return _sanitize_generic_text(text)
+    text = _sanitize_generic_text(text)
+    text = re.sub(
+        r".*(get-aicontext|find-code|get-wizardlog).*?\n",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text
 
 
 def _sanitized_pretool_hook() -> str:

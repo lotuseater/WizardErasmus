@@ -48,8 +48,23 @@ These are the current auto-enabled `SafeFiltered` tools:
 - `memory_hygiene_report`
 - `cache_hotspots`
 - `cache_stats`
+- `first_moves_predict`
+- `first_moves_logic_advice`
+- `first_moves_stats`
 
 This is the verified read-mostly plus project-aware tier.
+
+## Verification Canary
+
+After provisioning or repairing the Codex MCP bridge, run:
+
+```powershell
+python scripts/verify_codex_first_moves_mcp.py --project-root "C:\Users\Oleh\Documents\GitHub\DonutGame" --prompt "fix workshop panel consistency"
+```
+
+The canary checks `codex mcp get wizard-codex --json`, starts the bridge with
+the configured environment, verifies `tools/list` contains the `first_moves_*`
+tools, and calls `first_moves_predict` against the target project.
 
 ## Broad Mode
 
