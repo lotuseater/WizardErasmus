@@ -229,6 +229,41 @@ def _predicted_paths(state: dict) -> list[str]:
     return [str(p) for p in paths[:8]]
 
 
+def _all_predicted_are_large(predicted_paths: list[str], threshold: int = 1500) -> bool:
+    """True only if EVERY readable predicted path is a "large hub" file
+    (> ``threshold`` lines), and at least one path was readable.
+
+    Rationale: a god-module / dependency hub (e.g. game-runtime.js, ~8.5k
+    lines) gets predicted by graphify for almost every prompt in its repo,
+    even for unrelated tasks. Force-binding the first Read to such a file
+    just to consume the gate is pure context burn with no signal. When the
+    ONLY fresh predictions are large hubs, the Read gate passes through
+    instead of denying — we never force a god-module detour just to consume
+    the gate.
+
+    Fail-open: any exception → return False so normal gating still applies.
+    Missing/unreadable paths are treated as NOT large (they don't count
+    toward "all large"), so a missing prediction can't spuriously pass the
+    gate. Returns False unless there is at least one readable path AND every
+    readable path exceeds ``threshold`` lines.
+    """
+    try:
+        saw_readable = False
+        for path in predicted_paths:
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    line_count = sum(1 for _ in fh)
+            except Exception:
+                # Unreadable / missing — not large, doesn't count.
+                continue
+            saw_readable = True
+            if line_count <= threshold:
+                return False
+        return saw_readable
+    except Exception:
+        return False
+
+
 def _graphify_consumed(state: dict) -> bool:
     """True if a graphify-predicted path has been read since the last
     graphify fire — set by session_tracker_hook when Read targets a
@@ -268,6 +303,18 @@ def _read_target_allowlisted(file_path: str) -> bool:
     # so just allow common config suffixes by extension.
     ext = os.path.splitext(norm)[1]
     if ext in (".gitignore", ".gitattributes", ".editorconfig"):
+        return True
+    # Prosaic in-repo config / launcher scripts — small, self-contained, and
+    # rarely the thing graphify predicted; let them pass without graphify
+    # pressure (e.g. a PowerShell launcher unrelated to the predicted hub).
+    if ext in (".ps1", ".psm1", ".psd1", ".toml", ".cfg", ".ini"):
+        return True
+    # Images / binaries: the Read tool renders these specially (images are
+    # downscaled to a fixed token cost; graphify path predictions don't apply
+    # to a screenshot or crop), so the read-gate must never block them.
+    if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico",
+               ".svg", ".pdf", ".mp4", ".mov", ".webm",
+               ".woff", ".woff2", ".ttf", ".otf"):
         return True
     return False
 
@@ -447,6 +494,13 @@ def main() -> int:
             return 0  # gate already consumed this window; let everything through
         if _read_target_matches_predicted(file_path, predicted_paths):
             return 0  # the orchestrator IS reading a predicted path; let it
+        if _all_predicted_are_large(predicted_paths):
+            # Every fresh prediction is a large "hub" file (god-module /
+            # dependency hub like an 8k-line game-runtime.js) that graphify
+            # surfaces for almost any prompt in its repo. Don't force-march
+            # the orchestrator into reading one just to consume the gate —
+            # that's pure context burn with no signal. Pass through.
+            return 0
         # Otherwise: a non-predicted Read while graphify predictions are fresh
         # and unconsumed — deny (or hint) with redirect.
         block = _build_read_gate_block(file_path, predicted_paths)
