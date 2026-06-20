@@ -1,0 +1,69 @@
+--- a/donut-defense/src/styles/game.css
++++ b/donut-defense/src/styles/game.css
+@@ -9919,7 +9919,7 @@ @@ #hud-wave[data-threat="high"] {
+ #hud-wave[data-threat="high"] {
+     border-color: rgba(230, 90, 40, 0.9);
+     animation: hudWaveHigh 0.9s ease-in-out infinite;
+ }
+
+-.hud-wave.critical {
++#hud-wave[data-threat="critical"] {
+     border-color: rgba(210, 40, 30, 1);
+     animation: hudWaveCritical 0.5s ease-in-out infinite;
+ }
+--- a/tests/donut-defense.threat-cue.spec.js
++++ b/tests/donut-defense.threat-cue.spec.js
+@@ -146,3 +146,39 @@ @@ test.describe('donut-defense real-time threat cue', () => {
+         expect(phases.afterKill.enemies).toBe(0);
+         expect(phases.afterKill.threat).toBe('');
+     });
++
++    test('#hud-wave receives data-threat="critical" when lives=1 and enemies=2', async ({ page }) => {
++        // Regression guard for the CSS selector bug: the pulsing animation on #hud-wave
++        // is keyed on the attribute selector [data-threat="critical"], NOT the class
++        // .hud-wave.critical. This test confirms the runtime SETS the attribute (so the
++        // selector works) and that the value is exactly 'critical' for the critical-tier
++        // inputs: lives <= 1 AND enemyCount >= 2.
++        await page.setViewportSize({ width: 1366, height: 768 });
++        await startGameSession(page, baseUrl, {
++            difficulty: 'easy',
++            enableAutomation: false,
++            boardFixture: {
++                waveNum: 0,
++                phase: 'PLAYING',
++                sugar: 120,
++                lives: 1,    // critical-tier lives threshold (lives <= 1)
++                defenders: [],
++            },
++        });
++
++        // Drive the board inside a single page.evaluate so the RAF loop cannot refill
++        // the spawn queue between mutations and reads (same pattern as the other tests).
++        const result = await page.evaluate(() => {
++            const chip = document.getElementById('hud-wave');
++
++            // Drain the auto-built spawn queue so only live-enemy count drives the tier.
++            window.GAME.skipWave();
++
++            // With lives=1 and 0 enemies the board is still calm (lives guard needs enemies>=2).
++            const beforeSpawn = chip.dataset.threat || '';
++
++            // Spawn exactly 2 enemies. computeThreatTier: lives<=1 && enemies>=2 -> 'critical'.
++            window.GAME.spawnTest('basic', { row: 1, x: 5.0 });
++            window.GAME.spawnTest('basic', { row: 2, x: 5.4 });
++            const afterSpawn = chip.dataset.threat || '';
++            const enemyCount = window.GAME.getSnapshot().enemyUnits.length;
++
++            return { beforeSpawn, afterSpawn, enemyCount };
++        });
++
++        // Pre-spawn: lives=1 but 0 enemies -> not yet critical (both conditions needed).
++        expect(result.beforeSpawn).toBe('');
++        // Post-spawn: 2 live enemies with lives=1 -> critical tier.
++        expect(result.enemyCount).toBe(2);
++        expect(result.afterSpawn).toBe('critical');
++        // Confirm the attribute selector form exists on the element (not a class).
++        const attrVal = await page.locator('#hud-wave').getAttribute('data-threat');
++        expect(attrVal).toBe('critical');
++    });
+ });

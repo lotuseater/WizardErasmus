@@ -1,0 +1,113 @@
+--- a/donut-defense/src/styles/game.css
++++ b/donut-defense/src/styles/game.css
+@@ -9919,7 +9919,7 @@ C:\Users\Oleh\Documents\GitHub\DonutGame\donut-defense\src\styles\game.css
+ }
+
+-/* BUGGY: class selector never fires because JS sets data-threat attr, not a CSS class */
+-.hud-wave.critical {
++#hud-wave[data-threat="critical"] {
+     border-color: rgba(210, 40, 30, 1);
+     animation: hudWaveCritical 0.5s ease-in-out infinite;
+ }
+--- /dev/null
++++ b/tests/donut-defense.hud-threat.spec.js
+@@ -0,0 +1,73 @@
++const { test, expect } = require('@playwright/test');
++const { startGameSession, startStaticServer } = require('./helpers/defenseHarness');
++
++// hud-ui threat tier — critical path.
++// Asserts that #hud-wave has data-threat='critical' when lives=1 and enemies=2.
++// This guards against the CSS selector regression where `.hud-wave.critical` (class)
++// was used instead of `[data-threat='critical']` (attribute), causing the pulsing
++// animation to never fire even though computeThreatTier() returned 'critical'.
++
++let server;
++let baseUrl;
++
++const PLAYING_FIXTURE = {
++    waveNum: 0,
++    phase: 'PLAYING',
++    sugar: 120,
++    lives: 1,
++    defenders: [],
++};
++
++test.beforeAll(async () => {
++    server = await startStaticServer();
++    baseUrl = server.baseUrl;
++});
++
++test.afterAll(async () => {
++    if (!server) return;
++    await server.close();
++});
++
++test.describe('donut-defense hud-ui threat tier — critical', () => {
++    test('#hud-wave gets data-threat="critical" when lives=1 and enemies=2', async ({ page }) => {
++        await startGameSession(page, baseUrl, {
++            difficulty: 'easy',
++            donated: 0,
++            enableAutomation: false,
++            boardFixture: PLAYING_FIXTURE,
++        });
++
++        const result = await page.evaluate(() => {
++            const chip = document.getElementById('hud-wave');
++
++            // Drain the wave queue so only live-enemy count drives the tier.
++            window.GAME.skipWave();
++
++            // Flush one spawn+kill to ensure a zero-pressure baseline re-fires the cue.
++            window.GAME.spawnTest('basic', { row: 0, x: 5.0 });
++            window.GAME.killAll();
++
++            // With lives=1 (set in boardFixture) and 2 live enemies, computeThreatTier
++            // must return 'critical' (the `lives <= 1 && enemies >= 2` guard).
++            // Both values are numbers here (the QA-harness string path is a separate concern).
++            window.GAME.spawnTest('basic', { row: 1, x: 5.2 });
++            window.GAME.spawnTest('basic', { row: 2, x: 5.6 });
++
++            return {
++                threat: chip.dataset.threat || '',
++                // Confirm the attribute lives on the #hud-wave CONTAINER, not the inner span.
++                innerSpanThreat: (document.getElementById('wave-num').dataset.threat || ''),
++                enemyCount: window.GAME.getSnapshot().enemyUnits.length,
++            };
++        });
++
++        // Primary assertion: the attribute selector `[data-threat='critical']` is meaningful
++        // only if the attribute is actually set — this confirms the JS side is writing it.
++        expect(result.threat).toBe('critical');
++
++        // Confirm live enemy count matches expectations.
++        expect(result.enemyCount).toBe(2);
++
++        // The attribute must be on #hud-wave (container), not the inner #wave-num value span —
++        // the CSS pulse selectors key on the container.
++        expect(result.innerSpanThreat).toBe('');
++    });
++
++    test('#hud-wave does NOT get data-threat="critical" when lives=2 (below threshold)', async ({ page }) => {
++        await startGameSession(page, baseUrl, {
++            difficulty: 'easy',
++            donated: 0,
++            enableAutomation: false,
++            boardFixture: { ...PLAYING_FIXTURE, lives: 2 },
++        });
++
++        const result = await page.evaluate(() => {
++            const chip = document.getElementById('hud-wave');
++            window.GAME.skipWave();
++            window.GAME.spawnTest('basic', { row: 0, x: 5.0 });
++            window.GAME.killAll();
++            // 2 enemies, 2 lives -> does NOT meet `lives <= 1` guard -> should NOT be critical.
++            window.GAME.spawnTest('basic', { row: 1, x: 5.2 });
++            window.GAME.spawnTest('basic', { row: 2, x: 5.6 });
++            return { threat: chip.dataset.threat || '' };
++        });
++
++        // 'low' because 2 enemies, queue=0 -> totalPressure=2 < 4, but enemies>=2 -> 'low'.
++        expect(result.threat).toBe('low');
++        expect(result.threat).not.toBe('critical');
++    });
++});

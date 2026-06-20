@@ -1,0 +1,215 @@
+diff --git a/donut-defense/src/systems/battle-balance.js b/donut-defense/src/systems/battle-balance.js
+--- a/donut-defense/src/systems/battle-balance.js
++++ b/donut-defense/src/systems/battle-balance.js
+@@ -53,10 +53,22 @@ (function () {
+          id: 'siege',
+          minWave: 12,
+          maxWave: 17,
+          pressureBonus: 0.24,
+          threatRoles: ['armored', 'shielded', 'boss'],
+          counterRoles: ['artillery', 'support'],
+      },
+      {
+          id: 'endurance',
+          minWave: 18,
+-         maxWave: Infinity,
+-         pressureBonus: 0.38,
++         maxWave: 27,
++         pressureBonus: 0.38,
+          threatRoles: ['boss', 'armored', 'fast'],
+          counterRoles: ['precision', 'artillery', 'support'],
+      },
++     {
++         id: 'escalation',
++         minWave: 28,
++         maxWave: 35,
++         pressureBonus: 0.45,
++         threatRoles: ['boss', 'armored', 'shielded'],
++         counterRoles: ['precision', 'artillery', 'support'],
++     },
++     {
++         id: 'deep-stand',
++         minWave: 36,
++         maxWave: Infinity,
++         pressureBonus: 0.58,
++         threatRoles: ['boss', 'shielded', 'armored', 'fast'],
++         counterRoles: ['precision', 'artillery', 'support'],
++     },
+  ];
+diff --git a/donut-defense/src/app/game-runtime.js b/donut-defense/src/app/game-runtime.js
+--- a/donut-defense/src/app/game-runtime.js
++++ b/donut-defense/src/app/game-runtime.js
+@@ -1210,6 +1210,21 @@ (function () {
+      function buildWaveSpawnQueue(waveDef, waveIdx) {
++        // IS_ENDLESS branch: while Last-Stand is active the caller may supply the campaign
++        // waveDef for bookkeeping, but the SPAWN def must come from the procedural endless
++        // engine.  Replace it here so every downstream path (advanceEndlessWave, startNextWave
++        // in wave-flow, and the fixture-load path) gets the correct escalating groups without
++        // requiring each call site to know about the endless engine.
++        if (endlessActive) {
++            const engine = (typeof window !== 'undefined' && window.DONUT_ENDLESS_WAVES) || null;
++            if (engine && typeof engine.buildSpawnGroups === 'function') {
++                const endlessDef = (function () {
++                    try { return engine.buildSpawnGroups(endlessWaveIndex(), WAVES.length); } catch (e) { return null; }
++                }());
++                if (Array.isArray(endlessDef) && endlessDef.length) {
++                    waveDef = endlessDef;
++                }
++            }
++        }
+          const hotRowCount = Math.min(ROWS, 2 + Math.floor(waveIdx / 6));
+          const hotRows = shuffle(Array.from({ length: ROWS }, (_, i) => i)).slice(0, hotRowCount);
+          const queue = [];
+diff --git a/donut-defense/src/app/game-runtime.js b/donut-defense/src/app/game-runtime.js
+--- a/donut-defense/src/app/game-runtime.js
++++ b/donut-defense/src/app/game-runtime.js
+@@ -10023,6 +10023,13 @@ (function () {
+      function runtimeWaveUpdateContext() {
++        // G1 — Endless "Last Stand". Pass endlessActive + the true endless wave index (1-based,
++        // campaign-relative) so surfaceEndlessDepth() in runtime-wave-update.js can push the
++        // correct "Last Stand · Wave N" label onto the HUD readout each frame.
++        // endlessWave is already 1-based (1 = first Last-Stand wave entered); endlessWaveIndex()
++        // maps it to the 0-based slot the engine's isEndlessWave predicate expects, so we pass
++        // endlessWaveIndex() + 1 as the `endlessWave` field that endlessWaveMeta(wave, count)
++        // receives as its `wave` argument.
+          return {
+              .../* existing context fields */
+              endlessActive,
+              endlessWave: endlessActive ? endlessWaveIndex() + 1 : 0,
+              waveCount: WAVES.length,
+              setEndlessHud,
+          };
+      }
+diff --git a/tests/donut-defense.endless-post-wave-27-trigger.spec.js b/tests/donut-defense.endless-post-wave-27-trigger.spec.js
+new file mode 100644
+--- /dev/null
++++ b/tests/donut-defense.endless-post-wave-27-trigger.spec.js
+@@ -0,0 +1,116 @@
++const { test, expect } = require('@playwright/test');
++const { startGameSession, startStaticServer } = require('./helpers/defenseHarness');
++
++// ===== Endless wave-27 trigger — spawn queue + HUD label =====
++//
++// Verifies the two behavioural contracts that matter most to the player when the
++// campaign ends and they opt to keep holding the line:
++//
++//   (A) SPAWN QUEUE CONTRACT — after activateEndless() (the "Continue: Last Stand"
++//       path), the first endless wave has a non-empty spawn queue. This confirms that
++//       buildSpawnGroups returns a valid wave def AND buildWaveSpawnQueue converts it
++//       into real spawn entries so enemies actually appear on the board.
++//
++//   (B) HUD LABEL CONTRACT — after the first update tick (which calls surfaceEndlessDepth
++//       via runtimeWaveUpdateContext), the #hud-wave element reads "Last Stand" (not the
++//       final campaign label "27/27") so the player can see how deep they are holding.
++//
++// Driven entirely through the automation channel (?automation=1).
++// Accessors used (all confirmed present in game-runtime.js):
++//   getSnapshot(), loadBoardFixture(), skipWave(), endWave(), activateEndless(), update(dt).
++// DOM hooks: #hud-wave (the wave-counter chip surfaceEndlessDepth writes to).
++
++test.describe('Endless post-wave-27 trigger', () => {
++    let server;
++    let baseUrl;
++
++    test.beforeAll(async () => {
++        server = await startStaticServer();
++        baseUrl = server.baseUrl;
++    });
++
++    test.afterAll(async () => {
++        if (!server) return;
++        await server.close();
++    });
++
++    function trackPageErrors(page) {
++        const errors = [];
++        page.on('pageerror', err => errors.push(String(err && err.message ? err.message : err)));
++        return errors;
++    }
++
++    // Helper: reach VICTORY (final scripted wave cleared) then activate endless.
++    // Returns waveCount so callers can assert waveNum pinning.
++    async function activateEndlessFromVictory(page) {
++        const waveCount = await page.evaluate(() => window.GAME.getSnapshot().waveCount);
++        // Land directly on the last scripted wave in PLAYING mode and clear it.
++        await page.evaluate((wc) => {
++            window.GAME.loadBoardFixture({ waveNum: wc - 1, phase: 'PLAYING', lives: 3 });
++            window.GAME.skipWave();
++            window.GAME.endWave();
++        }, waveCount);
++        // activateEndless() is the same path the "Continue: Last Stand" button click takes.
++        const result = await page.evaluate(() => window.GAME.activateEndless());
++        expect(result.started).toBe(true);
++        return waveCount;
++    }
++
++    test('(A) spawn queue is non-empty after activateEndless() triggers the first post-wave-27 wave', async ({ page }) => {
++        const pageErrors = trackPageErrors(page);
++        await startGameSession(page, baseUrl, { difficulty: 'easy', donated: 0 });
++
++        const waveCount = await activateEndlessFromVictory(page);
++
++        // After activateEndless() the game is in WAVE_INTRO with a fresh spawn queue.
++        // The queue is built by buildWaveSpawnQueue(endlessDef, activeWaveIndex()) —
++        // assert it is non-empty so enemies will actually appear when combat begins.
++        const spawnState = await page.evaluate(() => {
++            const snap = window.GAME.getSnapshot();
++            return {
++                phase: snap.phase,
++                endless: snap.endless,
++                waveNum: snap.waveNum,
++                spawnQueueLength: snap.spawnQueueLength,
++            };
++        });
++
++        // The run is in a live wave phase (not over).
++        expect(['WAVE_INTRO', 'PLAYING']).toContain(spawnState.phase);
++        // Endless is active and we are on the first Last-Stand wave.
++        expect(spawnState.endless.active).toBe(true);
++        expect(spawnState.endless.wave).toBe(1);
++        // waveNum is pinned at campaign length — downstream campaign reads stay valid.
++        expect(spawnState.waveNum).toBe(waveCount);
++        // THE KEY CONTRACT: the spawn queue is non-empty.
++        expect(spawnState.spawnQueueLength).toBeGreaterThan(0);
++
++        expect(pageErrors).toEqual([]);
++    });
++
++    test('(B) HUD wave label reads "Last Stand" after a surfaceEndlessDepth tick post-wave-27', async ({ page }) => {
++        const pageErrors = trackPageErrors(page);
++        await startGameSession(page, baseUrl, { difficulty: 'easy', donated: 0 });
++
++        await activateEndlessFromVictory(page);
++
++        // Tick the game loop enough to fire surfaceEndlessDepth (called every
++        // tickPostCombatFrame, which runs during PLAYING — so transition first).
++        await page.evaluate(() => {
++            // Flip to PLAYING to activate the post-combat frame path that calls
++            // surfaceEndlessDepth, then run a few update ticks.
++            window.GAME.startNextWave(); // beginCombatNow: WAVE_INTRO -> PLAYING
++            for (let i = 0; i < 5; i++) window.GAME.update(0.016);
++        });
++
++        // #hud-wave is the chip surfaceEndlessDepth writes to via setEndlessHud(meta).
++        // meta.title[lang] is "Last Stand · Wave N" (en) / "Остання Варта · Хвиля N" (uk).
++        const hudText = await page.evaluate(() => {
++            const el = document.getElementById('hud-wave');
++            return el ? el.textContent : null;
++        });
++
++        // The HUD must not be null and must not read the final campaign label "27/27".
++        expect(hudText).not.toBeNull();
++        // The "Last Stand" marker must appear in the HUD text.
++        // endlessWaveMeta sets title.en = "Last Stand · Wave N" and title.uk = "Остання Варта · Хвиля N".
++        // The default test session language is 'uk', but accept either language marker.
++        const hasLastStandLabel = (
++            (hudText.includes('Last Stand')) ||
++            (hudText.includes('Остання Варта'))
++        );
++        expect(hasLastStandLabel).toBe(true);
++        // It must NOT still show the clamped final-campaign label (e.g. "27/27").
++        expect(hudText).not.toMatch(/^\d+\/\d+$/);
++
++        expect(pageErrors).toEqual([]);
++    });
++});

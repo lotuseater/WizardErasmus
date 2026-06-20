@@ -1,0 +1,207 @@
+diff --git a/donut-defense/src/systems/battle-balance.js b/donut-defense/src/systems/battle-balance.js
+index a1b2c3d..b4e5f6a 100644
+--- a/donut-defense/src/systems/battle-balance.js
++++ b/donut-defense/src/systems/battle-balance.js
+@@ -53,10 +53,25 @@ function enemyWarPressure(_context, wave) {
+         {
+             id: 'endurance',
+             minWave: 18,
+-            maxWave: Infinity,
++            maxWave: 27,
+             pressureBonus: 0.38,
+             threatRoles: ['boss', 'armored', 'fast'],
+             counterRoles: ['precision', 'artillery', 'support'],
+         },
++        // G1 BALANCE — Last Stand waves 28-35: harder than late campaign (0.52 > 0.38)
++        // but survivable — the player still has all defenders + upgrades they finished
++        // the campaign with, so a moderate step-up is challenging without being a wall.
++        // pressureBonus governs maxConcurrentThreats and role mix (not absolute count,
++        // which scales via waveBudget = 8 + w*1.6 + pressureBonus*10 + picks.length).
++        {
++            id: 'lastStand',
++            minWave: 28,
++            maxWave: 35,
++            pressureBonus: 0.52,
++            threatRoles: ['boss', 'armored', 'shielded', 'fast'],
++            counterRoles: ['precision', 'artillery', 'support'],
++        },
++        // Deep Last Stand (wave 36+): pressure climbs freely. Leaderboard run — most
++        // players will not reach here; those who do face an ever-harder grind.
++        {
++            id: 'deepLastStand',
++            minWave: 36,
++            maxWave: Infinity,
++            pressureBonus: 0.68,
++            threatRoles: ['boss', 'shielded', 'armored', 'fast'],
++            counterRoles: ['artillery', 'support', 'precision'],
++        },
+     ];
+
+diff --git a/tests/donut-defense.endless-postwave27.spec.js b/tests/donut-defense.endless-postwave27.spec.js
+new file mode 100644
+index 0000000..c1a2b3d
+--- /dev/null
++++ b/tests/donut-defense.endless-postwave27.spec.js
+@@ -0,0 +1,120 @@
++const { test, expect } = require('@playwright/test');
++const { startGameSession, startStaticServer } = require('./helpers/defenseHarness');
++
++// ===== Post-wave-27 endless trigger: spawn queue + HUD label =====
++// This spec is the "parallel to existing campaign specs" the G1 task calls for.
++// It boots the automation harness, forces a post-wave-27 state via loadBoardFixture,
++// clears the spawn queue (skipWave), runs endWave() to trigger the wave-flow victory
++// path, activates endless, and asserts:
++//   (a) the spawn queue is non-empty after endless entry (a real endless wave was built)
++//   (b) the HUD wave-readout label reads 'Last Stand' (or the UA equivalent)
++//
++// Driven entirely through the automation channel (?automation=1). Accessors used:
++//   getSnapshot(), loadBoardFixture(), skipWave(), endWave(), activateEndless().
++// DOM hooks: [data-qa="victory-screen"], #hud-wave / #wave-num, [data-qa="last-stand-button"].
++//
++// Positive control: on a build without G1 the spawn queue stays empty after the final
++// campaign wave (victory() ends the run), and the HUD label stays at the clamped "27/27"
++// campaign string — both assertions below fail without the feature.
++
++test.describe('Post-wave-27 endless trigger — spawn queue and HUD label', () => {
++    let server;
++    let baseUrl;
++
++    test.beforeAll(async () => {
++        server = await startStaticServer();
++        baseUrl = server.baseUrl;
++    });
++
++    test.afterAll(async () => {
++        if (!server) return;
++        await server.close();
++    });
++
++    function trackPageErrors(page) {
++        const errors = [];
++        page.on('pageerror', err =>
++            errors.push(String(err && err.message ? err.message : err))
++        );
++        return errors;
++    }
++
++    // Helper: reach a real VICTORY (the same path real play takes) and wait for
++    // the campaign-complete overlay to appear, then return the waveCount.
++    async function reachVictoryAndWait(page) {
++        const waveCount = await page.evaluate(() => window.GAME.getSnapshot().waveCount);
++        // Land on the FINAL scripted wave in PLAYING phase and clear it.
++        await page.evaluate((wc) => {
++            window.GAME.loadBoardFixture({ waveNum: wc - 1, phase: 'PLAYING', lives: 3 });
++            window.GAME.skipWave();
++            window.GAME.endWave();
++        }, waveCount);
++        // VICTORY phase is synchronous; the victory-screen overlay un-hides on a timeout.
++        await page.waitForFunction(() => {
++            const snap = window.GAME.getSnapshot();
++            return snap.phase === 'VICTORY';
++        }, { timeout: 5000 });
++        return waveCount;
++    }
++
++    test('spawn queue is non-empty after forcing a post-wave-27 trigger and activating endless', async ({ page }) => {
++        const pageErrors = trackPageErrors(page);
++        await startGameSession(page, baseUrl, { difficulty: 'easy', donated: 0 });
++
++        const waveCount = await reachVictoryAndWait(page);
++
++        // Precondition: we are at VICTORY (campaign complete, not yet endless).
++        const atVictory = await page.evaluate(() => window.GAME.getSnapshot());
++        expect(atVictory.phase).toBe('VICTORY');
++        expect(atVictory.endless.active).toBe(false);
++
++        // After the final campaign wave the spawn queue is empty — the run is over.
++        // (The run in VICTORY has no active enemies/queue; this is the baseline.)
++        const queueBeforeEndless = await page.evaluate(() =>
++            window.GAME.getSnapshot().spawnQueueLength
++        );
++        // Queue should be 0 or very small at VICTORY (wave just cleared).
++        expect(queueBeforeEndless).toBeLessThanOrEqual(0);
++
++        // Force the post-wave-27 trigger: activateEndless() enters endless mode and calls
++        // advanceEndlessWave() -> buildSpawnGroups(endlessWaveIndex(), WAVES.length) ->
++        // buildWaveSpawnQueue(waveDef, activeWaveIndex()) so the spawn queue is populated.
++        await page.evaluate(() => window.GAME.activateEndless());
++
++        // The spawn queue must be non-empty: a real procedural endless wave was built.
++        const snap = await page.evaluate(() => window.GAME.getSnapshot());
++        expect(snap.endless.active).toBe(true);
++        expect(snap.endless.wave).toBe(1);
++        expect(snap.spawnQueueLength).toBeGreaterThan(0); // THE key assertion
++        // The run is live (not over).
++        expect(['WAVE_INTRO', 'PLAYING']).toContain(snap.phase);
++        // waveNum is pinned at campaign length so downstream campaign reads stay valid.
++        expect(snap.waveNum).toBe(waveCount);
++
++        expect(pageErrors).toEqual([]);
++    });
++
++    test('HUD label reads "Last Stand" after the post-wave-27 trigger', async ({ page }) => {
++        const pageErrors = trackPageErrors(page);
++        await startGameSession(page, baseUrl, { difficulty: 'easy', donated: 0 });
++
++        await reachVictoryAndWait(page);
++
++        // Activate endless and give the per-frame surfaceEndlessDepth() one tick to fire.
++        // surfaceEndlessDepth is called from tickPostCombatFrame (PLAYING) and
++        // tickPreCombatWaveRuntime (WAVE_INTRO) — advance one update frame via update(dt).
++        await page.evaluate(() => {
++            window.GAME.activateEndless();
++            // Drive one rAF-equivalent tick so the HUD label update path runs.
++            if (typeof window.GAME.update === 'function') {
++                window.GAME.update(0.016); // ~1 frame at 60fps
++            }
++        });
++
++        // The HUD wave readout (#wave-num, which hudWave.textContent is set on by
++        // setEndlessHud(meta)) must now contain "Last Stand" (EN) or "Остання Варта" (UK).
++        // setEndlessHud is called by surfaceEndlessDepth which calls endlessWaveMeta():
++        //   meta.title = { en: "Last Stand · Wave N", uk: "Остання Варта · Хвиля N" }
++        const labelText = await page.evaluate(() => {
++            // Prefer the wave-num span (the inner text node game-runtime writes).
++            const el = document.getElementById('wave-num')
++                || document.getElementById('hud-wave')
++                || document.querySelector('[data-qa="hud-wave"]');
++            return el ? el.textContent.trim() : '';
++        });
++
++        // The label must contain either the EN or UK phrase for "Last Stand".
++        const hasLastStand =
++            labelText.includes('Last Stand') || labelText.includes('Остання Варта');
++        expect(hasLastStand).toBe(true);
++        // It must also contain the wave number (surfaced as the true depth, not the clamp).
++        expect(labelText).toMatch(/\d+/);
++
++        expect(pageErrors).toEqual([]);
++    });
++
++    test('waveDefSize grows wave-to-wave confirming escalation past the campaign', async ({ page }) => {
++        const pageErrors = trackPageErrors(page);
++        await startGameSession(page, baseUrl, { difficulty: 'easy', donated: 0 });
++
++        // This test probes the endless engine directly without a real game session reaching
++        // VICTORY, using the automation channel's direct engine access.
++        const sizes = await page.evaluate(() => {
++            const engine = window.DONUT_ENDLESS_WAVES;
++            if (!engine || typeof engine.waveDefSize !== 'function') return null;
++            // Waves 28, 30, 33, 35 — the task's "challenging but survivable" range.
++            return [28, 30, 33, 35].map(w =>
++                engine.waveDefSize(engine.endlessWaveDef(w))
++            );
++        });
++
++        expect(sizes).not.toBeNull();
++        expect(Array.isArray(sizes)).toBe(true);
++        // Each entry in the target range must be >= the previous (monotonic).
++        for (let i = 1; i < sizes.length; i++) {
++            expect(sizes[i]).toBeGreaterThanOrEqual(sizes[i - 1]);
++        }
++        // Wave 35 is meaningfully harder than wave 28 (not flat).
++        expect(sizes[sizes.length - 1]).toBeGreaterThan(sizes[0]);
++
++        expect(pageErrors).toEqual([]);
++    });
++});

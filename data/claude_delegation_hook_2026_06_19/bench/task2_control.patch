@@ -1,0 +1,198 @@
+--- a/donut-defense/src/ui/operations-board-ui.js
++++ b/donut-defense/src/ui/operations-board-ui.js
+@@ -12,6 +12,9 @@
+     const ATOMIC_DEFUSAL = window.DONUT_ATOMIC_DEFUSAL_OPERATION || {};
+     const RESOURCE_SITE_DISPATCH = window.DONUT_RESOURCE_SITE_DISPATCH || {};
+     const OPERATION_CHAIN = window.DONUT_OPERATION_CHAIN || {};
++    const XP_DATA = window.DONUT_DEFENDER_EXPERIENCE_DATA || {};
++    const MORALE_THRESHOLDS = XP_DATA.thresholds || [0, 20, 55, 110, 190];
++    const MORALE_DENOM = MORALE_THRESHOLDS[MORALE_THRESHOLDS.length - 1] || 190;
+     const RAID_MAX_REMOVED = 3;
+     const ARMOR_AMBUSH_MAX_REMOVED = 2;
+     const NPP_HAZARD_MAX_REMOVED = 2;
+@@ -1020,10 +1023,105 @@
+     function createNode(tag, className, content) {
+         const node = document.createElement(tag);
+         if (className) node.className = className;
+         if (content !== undefined && content !== null) node.textContent = String(content);
+         return node;
+     }
++
++    // -------------------------------------------------------------------------
++    // Morale helpers — computed as defender.xp / MORALE_DENOM, clamped [0,1]
++    // -------------------------------------------------------------------------
++    function computeMorale(defender) {
++        const xp = Math.max(0, Number(defender && defender.xp) || 0);
++        return Math.min(1, Math.max(0, xp / (MORALE_DENOM || 190)));
++    }
++
++    function moraleColor(morale) {
++        if (morale >= 0.6) return 'rgb(76, 175, 80)';  // green
++        if (morale >= 0.3) return 'rgb(255, 179, 0)';  // yellow
++        return 'rgb(229, 57, 53)';                      // red
++    }
++
++    function moralePercent(morale) {
++        return Math.round(morale * 100) + '%';
++    }
++
++    function defenderDisplayName(defender, lang) {
++        const nameObj = defender && defender.name;
++        if (nameObj && typeof nameObj === 'object') {
++            return (lang === 'uk' ? nameObj.uk : nameObj.en)
++                || nameObj.en || nameObj.uk || String(defender.type || '');
++        }
++        if (typeof nameObj === 'string') return nameObj;
++        return String((defender && defender.type) || '');
++    }
++
++    function renderDefenderMoraleTable(defenders, lang) {
++        const wrap = createNode('div', 'operations-board-morale-wrap');
++
++        const sortBtn = createNode('button', 'operations-board-morale-sort',
++            lang === 'uk' ? 'Сортувати за бойовим духом' : 'Sort by Morale');
++        sortBtn.type = 'button';
++        sortBtn.dataset.qa = 'sort-by-morale';
++
++        function buildTable(rows) {
++            const table = document.createElement('table');
++            table.className = 'operations-board-morale-table';
++
++            const thead = document.createElement('thead');
++            const hRow = document.createElement('tr');
++            const HEADERS = lang === 'uk'
++                ? ['Назва', 'Тип', 'Рівень', 'Бойовий дух']
++                : ['Name', 'Type', 'Level', 'Morale'];
++            HEADERS.forEach(function (h) {
++                const th = document.createElement('th');
++                th.textContent = h;
++                hRow.appendChild(th);
++            });
++            thead.appendChild(hRow);
++            table.appendChild(thead);
++
++            const tbody = document.createElement('tbody');
++            rows.forEach(function (defender) {
++                const morale = computeMorale(defender);
++                const tr = document.createElement('tr');
++                [
++                    defenderDisplayName(defender, lang),
++                    String(defender.type || ''),
++                    String(Number.isFinite(defender.xpRank) ? defender.xpRank : 0),
++                    moralePercent(morale),
++                ].forEach(function (text, i) {
++                    const td = document.createElement('td');
++                    td.textContent = text;
++                    if (i === 3) {
++                        td.dataset.qa = 'morale-cell';
++                        td.style.color = moraleColor(morale);
++                    }
++                    tr.appendChild(td);
++                });
++                tbody.appendChild(tr);
++            });
++            table.appendChild(tbody);
++            return table;
++        }
++
++        const defList = Array.isArray(defenders) ? defenders.slice() : [];
++        let currentTable = buildTable(defList);
++        wrap.appendChild(sortBtn);
++        wrap.appendChild(currentTable);
++
++        sortBtn.addEventListener('click', function () {
++            const sorted = defList.slice().sort(function (a, b) {
++                return computeMorale(b) - computeMorale(a);
++            });
++            const nextTable = buildTable(sorted);
++            wrap.replaceChild(nextTable, currentTable);
++            currentTable = nextTable;
++        });
++
++        return wrap;
++    }
++
+ 
+     function telemetryInt(value, fallback = 0) {
+         const parsed = Number(value);
+         const numeric = Number.isFinite(parsed) ? parsed : fallback;
+@@ -1785,7 +1883,7 @@
+         const list = createNode('div', 'operation-card-list');
+         const renderOptions = Object.assign({}, options, { frontPressures: briefing.frontPressures });
+         OPERATIONS.forEach(op => renderCard(list, state, op, renderOptions));
+-
+-        root.replaceChildren(summary, list);
++        const moraleTable = renderDefenderMoraleTable(options.defenders, lang);
++        root.replaceChildren(summary, list, moraleTable);
+         return root;
+     }
+--- a/donut-defense/src/app/game-runtime.js
++++ b/donut-defense/src/app/game-runtime.js
+@@ -6678,6 +6678,7 @@
+             root: operationsBoardPanel,
+             state: operationsBoardState,
+             phase,
++            defenders,
+             lang,
+             waveIndex: activeWaveIndex(),
+             waveMeta: currentWaveMeta(),
+--- a/tests/donut-defense.operations-board.spec.js
++++ b/tests/donut-defense.operations-board.spec.js
+@@ -1549,2 +1549,57 @@
+     expect(pageErrors).toEqual([]);
+ });
++
++test('sort-by-morale button re-renders rows in descending morale order', async ({ page }) => {
++    const pageErrors = trackPageErrors(page);
++    await startGameSession(page, baseUrl, {
++        difficulty: 'easy',
++        donated: 0,
++        boardFixture: {
++            waveNum: 6,
++            phase: 'WAVE_INTRO',
++            sugar: 60,
++            lives: 99,
++            defenders: [
++                { type: 'cossack', row: 2, col: 3, xp: 190 },
++                { type: 'medic',   row: 2, col: 5, xp: 20  },
++                { type: 'molfar',  row: 1, col: 4, xp: 55  },
++                { type: 'kobzar',  row: 3, col: 2, xp: 110 },
++            ],
++        },
++    });
++
++    const board = page.locator('[data-qa="operations-board"]');
++    await expect(board).toBeVisible();
++
++    // All morale cells must be rendered before sorting
++    const cellsBefore = page.locator('[data-qa="morale-cell"]');
++    await expect(cellsBefore).toHaveCount(4);
++
++    // Sort button must carry the data-qa attribute and be visible
++    const sortBtn = page.locator('[data-qa="sort-by-morale"]');
++    await expect(sortBtn).toBeVisible();
++    await sortBtn.click();
++
++    // After click the table is re-rendered; cells must still be present
++    const cellsAfter = page.locator('[data-qa="morale-cell"]');
++    await expect(cellsAfter).toHaveCount(4);
++
++    // Parse morale percentages after sort
++    const valuesAfter = await cellsAfter.evaluateAll(nodes =>
++        nodes.map(n => parseInt(n.textContent, 10))
++    );
++
++    // First row must have the highest morale (xp=190 => 100%)
++    expect(valuesAfter[0]).toBe(100);
++
++    // Rows are in non-increasing order
++    for (let i = 1; i < valuesAfter.length; i++) {
++        expect(valuesAfter[i]).toBeLessThanOrEqual(valuesAfter[i - 1]);
++    }
++
++    // Top morale cell must use the green colour ramp (morale >= 0.6)
++    const topColor = await cellsAfter.first().evaluate(n => n.style.color);
++    expect(topColor).toBe('rgb(76, 175, 80)');
++
++    expect(pageErrors).toEqual([]);
++});

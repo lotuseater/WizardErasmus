@@ -1,0 +1,112 @@
+diff --git a/donut-defense/src/defenders/defender-tactical-tips.js b/donut-defense/src/defenders/defender-tactical-tips.js
+index 771e3f8..a7ec13d 100644
+--- a/donut-defense/src/defenders/defender-tactical-tips.js
++++ b/donut-defense/src/defenders/defender-tactical-tips.js
+@@ -268,6 +268,57 @@
+         },
+     };
+ 
++    const BATTLE_CRY_TIP = pair(
++        'Активний бойовий клич — ворог сповільнений.',
++        'Active battle cry — nearby enemies slowed.'
++    );
++
++    /**
++     * battleCryTip — returns the short two-language tip string for an active
++     * battle cry.
++     * @param {string} [lang] 'en' returns English; anything else returns Ukrainian.
++     * @returns {string}
++     */
++    function battleCryTip(lang) {
++        return text(BATTLE_CRY_TIP, lang === 'en' ? 'en' : 'uk');
++    }
++
++    /**
++     * getTip — context-aware tip for a defender.
++     *
++     * If context.fieldTactics contains a battle_cry tactic whose .source is the
++     * same defender object (live tactic) or whose .sourceType matches
++     * defender.type (snapshot-based tactic), the battle-cry tip is prepended
++     * to the normal short tip produced by profileFor.
++     *
++     * @param {Object} defender  A live defender object with at minimum a .type
++     *   field and optionally an .id field.
++     * @param {Object} [context] Optional. May contain:
++     *   - fieldTactics {Array}  Active tactic snapshots / live tactic objects.
++     *   - lang         {string} 'en' or 'uk' (default 'uk').
++     * @returns {string} The tip string in the requested language.
++     */
++    function getTip(defender, context) {
++        const lang = context && context.lang ? context.lang : 'uk';
++        const tactics = (context && Array.isArray(context.fieldTactics))
++            ? context.fieldTactics
++            : [];
++        const hasBattleCry = tactics.some(function (tactic) {
++            if (!tactic || tactic.kind !== 'battle_cry') return false;
++            // Live tactic carries .source === defender (object identity).
++            // Snapshot carries .sourceType (string) — match on defender.type.
++            return tactic.source === defender
++                || (defender && tactic.sourceType === defender.type);
++        });
++        const profile = profileFor(defender, null, lang);
++        const base = profile ? profile.short : '';
++        if (hasBattleCry) {
++            const cry = battleCryTip(lang);
++            return cry ? cry + (base ? ' ' + base : '') : base;
++        }
++        return base;
++    }
++
+     function bucketFor(defType) {
+         if (!defType) return 'ranged';
+         if (defType.canTargetFlying) return 'air';
+@@ -402,11 +453,49 @@
+         return enabled;
+     }
+ 
++    const BATTLE_CRY_TIP = pair(
++        'Бойовий клич — ворог сповільнений',
++        'Active battle cry — nearby enemies slowed'
++    );
++
++    function battleCryTip(lang) {
++        const actualLang = lang === 'en' ? 'en' : 'uk';
++        return text(BATTLE_CRY_TIP, actualLang);
++    }
++
++    function hasBattleCry(defender, context) {
++        if (!context || !Array.isArray(context.fieldTactics)) return false;
++        return context.fieldTactics.some(function (tactic) {
++            return tactic && tactic.type === 'battle_cry' && tactic.source === defender;
++        });
++    }
++
++    function getTip(defender, context, lang) {
++        const actualLang = lang === 'en' ? 'en' : 'uk';
++        const defType = defender && defender.defType ? defender.defType : defender;
++        const data = root.DONUT_DEFENDER_DATA || {};
++        const id = defType && defType.id ? String(defType.id) : '';
++        const detail = data.details && id ? data.details[id] : null;
++        const profile = profileFor(defType, detail, actualLang);
++
++        if (hasBattleCry(defender, context)) {
++            const cry = battleCryTip(actualLang);
++            profile.short = cry + (profile.short ? '. ' + profile.short : '');
++            profile.tags = unique(['battle_cry', ...profile.tags]);
++        }
++
++        return profile;
++    }
++
+     root.DONUT_DEFENDER_TACTICAL_TIPS = {
+         STORAGE_KEY,
+         HIDDEN_CLASS,
++        battleCryTip,
++        getTip,
+         profileFor,
+         profileForId,
++        battleCryTip,
++        getTip,
+         isEnabled: readEnabled,
+         setEnabled,
+         applyFromStorage,

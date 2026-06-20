@@ -1,0 +1,73 @@
+--- a/src/styles/game.css
++++ b/src/styles/game.css
+@@ -9919,7 +9919,7 @@ @@ #hud-wave[data-threat="high"] {
+ #hud-wave[data-threat="high"] {
+     border-color: rgba(230, 90, 40, 0.9);
+     animation: hudWaveHigh 0.9s ease-in-out infinite;
+ }
+
+-.hud-wave.critical {
++#hud-wave[data-threat="critical"] {
+     border-color: rgba(210, 40, 30, 1);
+     animation: hudWaveCritical 0.5s ease-in-out infinite;
+ }
+--- a/tests/donut-defense.hud-threat.spec.js
++++ b/tests/donut-defense.hud-threat.spec.js
+@@ -146,3 +146,39 @@ @@ test.describe('HUD threat tier', () => {
+         expect(phases.afterKill.enemies).toBe(0);
+         expect(phases.afterKill.threat).toBe('');
+     });
++
++    test('#hud-wave has data-threat="critical" when lives=1 and enemies=2', async ({ page }) => {
++        // Regression guard for the CSS selector bug: the critical-tier pulsing animation
++        // on #hud-wave is keyed on the attribute selector [data-threat="critical"], NOT the
++        // class selector .hud-wave.critical.  This test confirms (a) the runtime sets the
++        // data-threat attribute to the value 'critical' when the critical-tier conditions
++        // are met (lives <= 1 AND enemyCount >= 2), and (b) the attribute is accessible via
++        // the DOM attribute API (not just the JS dataset mirror), which is what the CSS
++        // attribute selector reads.
++        await page.setViewportSize({ width: 1366, height: 768 });
++        await startGameSession(page, baseUrl, {
++            difficulty: 'easy',
++            enableAutomation: false,
++            boardFixture: {
++                waveNum: 0,
++                phase: 'PLAYING',
++                sugar: 120,
++                lives: 1,    // critical-tier lives threshold: lives <= 1
++                defenders: [],
++            },
++        });
++
++        // All mutations and reads happen inside a single page.evaluate so the RAF loop
++        // cannot refill the spawn queue between steps (same pattern as the existing tests).
++        const result = await page.evaluate(() => {
++            const chip = document.getElementById('hud-wave');
++
++            // Drain any auto-built spawn queue so the threat tier is driven only by
++            // live-enemy count, not by a pre-built wave queue.
++            window.GAME.skipWave();
++
++            // lives=1 but 0 enemies: the critical condition needs BOTH guards.
++            const beforeSpawn = chip.dataset.threat || '';
++
++            // Spawn exactly 2 enemies. computeThreatTier: lives<=1 && enemies>=2 -> 'critical'.
++            window.GAME.spawnTest('basic', { row: 1, x: 5.0 });
++            window.GAME.spawnTest('basic', { row: 2, x: 5.4 });
++            const afterSpawn = chip.dataset.threat || '';
++            const enemyCount = window.GAME.getSnapshot().enemyUnits.length;
++
++            return { beforeSpawn, afterSpawn, enemyCount };
++        });
++
++        // Pre-spawn: lives=1 but 0 enemies -> not yet critical (both conditions required).
++        expect(result.beforeSpawn).toBe('');
++        // Post-spawn: 2 live enemies + lives=1 -> critical tier.
++        expect(result.enemyCount).toBe(2);
++        expect(result.afterSpawn).toBe('critical');
++        // Re-read via Playwright locator to confirm the DOM *attribute* (not just dataset) is set.
++        // This is the exact form the CSS attribute selector [data-threat="critical"] targets.
++        const attrVal = await page.locator('#hud-wave').getAttribute('data-threat');
++        expect(attrVal).toBe('critical');
++    });
+ });

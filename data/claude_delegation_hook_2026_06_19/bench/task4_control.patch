@@ -1,0 +1,51 @@
+--- a/donut-defense/src/defenders/defender-tactical-tips.js
++++ b/donut-defense/src/defenders/defender-tactical-tips.js
+@@ -7,6 +7,8 @@
+ (function () {
+     'use strict';
+
++    const BATTLE_CRY_TIP = { uk: 'Бойовий клич — ворог сповільнений', en: 'Active battle cry — nearby enemies slowed' };
++
+     const root = typeof window !== 'undefined' ? window : globalThis;
+     const STORAGE_KEY = 'donut4ua_extended_unit_tips';
+     const HIDDEN_CLASS = 'hide-extended-unit-tips';
+@@ -401,6 +403,23 @@
+         return enabled;
+     }
+
++    /**
++     * Returns the battle-cry tactic tip in the requested language.
++     * @param {string} [lang] - 'en' or 'uk' (default)
++     * @returns {string}
++     */
++    function battleCryTip(lang) {
++        return text(BATTLE_CRY_TIP, lang === 'en' ? 'en' : 'uk');
++    }
++
++    /**
++     * Returns a tip string for a defender, optionally prepending the battle-cry
++     * tip when that tactic is active on this specific defender.
++     * @param {object} defender - instance with at least a `type` property (defType shape)
++     * @param {object} [context] - optional context; may contain `fieldTactics` array
++     * @param {string} [lang] - 'en' or 'uk'
++     * @returns {string}
++     */
++    function getTip(defender, context, lang) {
++        const hasBattleCry = Array.isArray(context && context.fieldTactics) &&
++            context.fieldTactics.some(t => t && t.type === 'battle_cry' && t.source === defender);
++        const profile = profileFor(defender, null, lang);
++        const base = profile ? profile.short : '';
++        return hasBattleCry ? battleCryTip(lang) + (base ? ' — ' + base : '') : base;
++    }
++
+     root.DONUT_DEFENDER_TACTICAL_TIPS = {
+         STORAGE_KEY,
+         HIDDEN_CLASS,
+@@ -408,6 +427,8 @@
+         profileForId,
+         isEnabled: readEnabled,
+         setEnabled,
++        battleCryTip,
++        getTip,
+         applyFromStorage,
+     };

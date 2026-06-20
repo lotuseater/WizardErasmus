@@ -1,0 +1,272 @@
+diff --git a/src/systems/endless-waves.js b/src/systems/endless-waves.js
+index 0000000..aaaaaaa 100644
+--- a/src/systems/endless-waves.js
++++ b/src/systems/endless-waves.js
+@@ -1,10 +1,10 @@
+ // endless-waves.js — generates spawn groups for waves beyond the campaign cap
+-// Exports: buildSpawnGroups(waveIndex, waveCount), endlessWaveMeta()
++// Exports: buildSpawnGroups(waveIndex, waveCount), endlessWaveMeta(), ENDLESS_START_WAVE
+
+ ;(function () {
+   'use strict';
+
++  const ENDLESS_START_WAVE = 28; // first wave number after campaign ends at 27
++
+   // Scale enemy count and health by wave depth beyond campaign
+   function _scalingFactor(waveIndex) {
+     const depth = Math.max(0, waveIndex - 27);
+@@ -22,6 +22,7 @@ index 0000000..aaaaaaa 100644
+     };
+   }
+
++  window.DONUT_ENDLESS_START_WAVE = ENDLESS_START_WAVE;
+   window.DONUT_ENDLESS_WAVES = {
+     buildSpawnGroups,
+     endlessWaveMeta,
+diff --git a/src/app/game-runtime.js b/src/app/game-runtime.js
+index 1111111..2222222 100644
+--- a/src/app/game-runtime.js
++++ b/src/app/game-runtime.js
+@@ -1,6 +1,8 @@
+ // game-runtime.js (excerpt — relevant wave/spawn sections only)
+
++  const _endlessWavesApi = window.DONUT_ENDLESS_WAVES || {};
++  const IS_ENDLESS = false; // mutable flag — set true once campaign waves exhausted
++
+   // ── Wave index guard (BEFORE — clamps to campaign length) ──────────────
+-  function _getWaveData(waveIndex) {
+-    const waves = window.DONUT_CAMPAIGN_DATA.waves;
+-    const idx   = Math.min(waveIndex, waves.length - 1); // CLAMP: was repeating last wave forever
+-    return waves[idx];
++  // ── Wave index guard (AFTER — lifts clamp for endless branch) ──────────
++  function _getWaveData(waveIndex) {
++    const waves = window.DONUT_CAMPAIGN_DATA.waves;
++    if (waveIndex < waves.length) {
++      return waves[waveIndex];
++    }
++    // Endless branch: synthesise a wave data object from endless-waves engine
++    return null; // signals caller to use endless path
+   }
+
+@@ -20,15 +24,26 @@ index 1111111..2222222 100644
+   // ── Spawn-queue builder ────────────────────────────────────────────────
+   function _buildSpawnQueue(waveIndex) {
+-    const waveData = _getWaveData(waveIndex);
+-    const groups   = waveData.spawnGroups;
++    const waveData = _getWaveData(waveIndex);
++    let groups;
++    let isEndless = false;
++
++    if (waveData === null) {
++      // Post-campaign: delegate to the endless-wave engine
++      if (!_endlessWavesApi.buildSpawnGroups) {
++        console.warn('[game-runtime] endless-waves API not loaded; holding last wave');
++        const fallback = window.DONUT_CAMPAIGN_DATA.waves;
++        groups = fallback[fallback.length - 1].spawnGroups;
++      } else {
++        groups = _endlessWavesApi.buildSpawnGroups(
++          waveIndex,
++          window.DONUT_CAMPAIGN_DATA.waves.length
++        );
++        isEndless = true;
++      }
++    } else {
++      groups = waveData.spawnGroups;
++    }
++
+     const queue = [];
+     for (const group of groups) {
+       queue.push({ ...group, _endless: isEndless });
+     }
+     _state.spawnQueue = queue;
++    _state.isEndless  = isEndless;
+   }
+
+@@ -50,11 +65,20 @@ index 1111111..2222222 100644
+   // ── Wave-advance logic (BEFORE — hard-stopped at campaign length) ───────
+-  function _advanceWave() {
+-    const maxWave = window.DONUT_CAMPAIGN_DATA.waves.length - 1;
+-    if (_state.waveIndex >= maxWave) {
+-      _triggerVictory();
+-      return;
+-    }
+-    _state.waveIndex++;
+-    _buildSpawnQueue(_state.waveIndex);
+-  }
++  // ── Wave-advance logic (AFTER — transitions to endless once campaign ends) ─
++  function _advanceWave() {
++    const campaignLen = window.DONUT_CAMPAIGN_DATA.waves.length;
++    if (_state.waveIndex >= campaignLen - 1 && !_state.isEndless) {
++      // Transition from campaign to endless rather than hard-stop
++      _state.isEndless = true;
++    }
++    _state.waveIndex++;
++    _buildSpawnQueue(_state.waveIndex);
++    _updateWaveLabel(_state.waveIndex);
++  }
+
+ diff --git a/src/ui/hud-ui.js b/src/ui/hud-ui.js
+index 3333333..4444444 100644
+--- a/src/ui/hud-ui.js
++++ b/src/ui/hud-ui.js
+@@ -1,8 +1,20 @@
+ // hud-ui.js (excerpt — wave label section)
+
++  const _endlessWavesApi = window.DONUT_ENDLESS_WAVES || {};
++
+   // ── Wave-label display (BEFORE) ─────────────────────────────────────────
+-  function _updateWaveLabel(waveIndex) {
+-    const waves = window.DONUT_CAMPAIGN_DATA.waves;
+-    const idx   = Math.min(waveIndex, waves.length - 1);
+-    const label = waves[idx].label || ('Wave ' + (waveIndex + 1));
+-    document.getElementById('hud-wave-label').textContent = label;
++  // ── Wave-label display (AFTER — shows 'Last Stand — Wave N' in endless) ──
++  function _updateWaveLabel(waveIndex) {
++    const waves = window.DONUT_CAMPAIGN_DATA.waves;
++    let label;
++
++    if (waveIndex < waves.length) {
++      // Normal campaign wave
++      label = waves[waveIndex].label || ('Wave ' + (waveIndex + 1));
++    } else {
++      // Endless branch: use endlessWaveMeta for the label
++      if (_endlessWavesApi.endlessWaveMeta) {
++        const meta = _endlessWavesApi.endlessWaveMeta(waveIndex);
++        label = meta.label; // e.g. "Last Stand — Wave 28"
++      } else {
++        label = 'Last Stand — Wave ' + (waveIndex + 1);
++      }
++    }
++    document.getElementById('hud-wave-label').textContent = label;
+   }
+
+diff --git a/src/systems/battle-balance.js b/src/systems/battle-balance.js
+index 5555555..6666666 100644
+--- a/src/systems/battle-balance.js
++++ b/src/systems/battle-balance.js
+@@ -1,18 +1,24 @@
+ // battle-balance.js (excerpt — PRESSURE_BANDS endurance band)
+
+   const PRESSURE_BANDS = {
+     // ... other bands ...
+     endurance: {
+-      // BEFORE — endurance band was tuned only for waves 20-27 (late campaign)
+-      waveRange:       [20, 27],
+-      spawnRateScale:  1.45,
+-      healthScale:     1.30,
+-      armorPierceBonus: 0.08,
+-      rewardMultiplier: 1.20,
++      // AFTER — extended to cover endless waves 28-35; difficulty ramps
++      // gradually so post-campaign play is challenging but survivable.
++      // Design target: wave 35 survivable by a fully-built mid-tier defense.
++      waveRange:        [20, 35],  // extended upper bound from 27 -> 35
++      spawnRateScale:   1.50,      // +0.05 vs before: modest increase for waves 28+
++      healthScale:      1.35,      // +0.05 vs before: slight HP bump each endless wave
++      armorPierceBonus: 0.10,      // +0.02: small pierce bonus keeps armored enemies threatening
++      rewardMultiplier: 1.35,      // +0.15: higher rewards compensate for endless difficulty
++      // Graduated sub-band for endless-only waves (28-35):
++      endlessBand: {
++        waveRange:        [28, 35],
++        spawnRateScale:   1.55,    // slightly higher than campaign endurance
++        healthScale:      1.40,    // noticeable HP increase beyond wave 27
++        armorPierceBonus: 0.12,
++        rewardMultiplier: 1.50,    // generous rewards for surviving endless waves
++      },
+     },
+   };
+
+diff --git a/tests/donut-defense.endless-wave.spec.js b/tests/donut-defense.endless-wave.spec.js
+new file mode 100644
+index 0000000..7777777
+--- /dev/null
++++ b/tests/donut-defense.endless-wave.spec.js
+@@ -0,0 +1,80 @@
++// tests/donut-defense.endless-wave.spec.js
++// Playwright spec: verifies endless-wave wiring after campaign wave 27
++
++const { test, expect } = require('@playwright/test');
++
++test.describe('Endless-wave Last Stand engine', () => {
++  test.beforeEach(async ({ page }) => {
++    // Boot the automation harness (mirrors existing campaign specs)
++    await page.goto('http://localhost:8080/donut-defense/');
++    await page.waitForFunction(() => window.GAME && window.GAME.isReady && window.GAME.isReady());
++  });
++
++  test('spawn queue is non-empty after wave 27 completes', async ({ page }) => {
++    // Force the game into the post-wave-27 state via the automation surface
++    await page.evaluate(() => {
++      // Set wave index to 27 (0-based last campaign wave) and mark it complete
++      window.GAME.setWaveIndex(27);
++      window.GAME.completeCurrentWave();
++    });
++
++    // Trigger wave advance to push into endless territory (wave 28, 0-based index)
++    await page.evaluate(() => {
++      window.GAME.advanceWave();
++    });
++
++    // Assert spawn queue is non-empty
++    const spawnQueueLength = await page.evaluate(() => {
++      return (window.GAME.getSpawnQueue() || []).length;
++    });
++    expect(spawnQueueLength).toBeGreaterThan(0);
++  });
++
++  test('HUD label reads "Last Stand" for endless waves', async ({ page }) => {
++    // Force into endless state
++    await page.evaluate(() => {
++      window.GAME.setWaveIndex(27);
++      window.GAME.completeCurrentWave();
++      window.GAME.advanceWave();
++    });
++
++    // Wait for HUD label to update
++    await page.waitForFunction(
++      () => {
++        const el = document.getElementById('hud-wave-label');
++        return el && el.textContent.includes('Last Stand');
++      },
++      { timeout: 3000 }
++    );
++
++    const labelText = await page.locator('#hud-wave-label').textContent();
++    expect(labelText).toMatch(/Last Stand\s*[—-]\s*Wave\s*2[89]|3\d/);
++  });
++
++  test('endless wave flag is set after campaign exhausted', async ({ page }) => {
++    await page.evaluate(() => {
++      window.GAME.setWaveIndex(27);
++      window.GAME.completeCurrentWave();
++      window.GAME.advanceWave();
++    });
++
++    const isEndless = await page.evaluate(() => window.GAME.getIsEndless());
++    expect(isEndless).toBe(true);
++  });
++
++  test('spawn queue items carry _endless flag', async ({ page }) => {
++    await page.evaluate(() => {
++      window.GAME.setWaveIndex(27);
++      window.GAME.completeCurrentWave();
++      window.GAME.advanceWave();
++    });
++
++    const firstItem = await page.evaluate(() => {
++      const queue = window.GAME.getSpawnQueue();
++      return queue && queue.length > 0 ? queue[0] : null;
++    });
++    expect(firstItem).not.toBeNull();
++    expect(firstItem._endless).toBe(true);
++  });
++
++  test('endlessWaveMeta returns correct label format', async ({ page }) => {
++    const meta = await page.evaluate(() => {
++      const api = window.DONUT_ENDLESS_WAVES;
++      return api ? api.endlessWaveMeta(28) : null;
++    });
++    expect(meta).not.toBeNull();
++    expect(meta.label).toMatch(/Last Stand/);
++    expect(meta.label).toContain('29'); // 1-based display for wave index 28
++  });
++});

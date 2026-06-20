@@ -1,0 +1,322 @@
+diff --git a/src/defenders/defender-experience-data.js b/src/defenders/defender-experience-data.js
+index a1b2c3d..d4e5f6a 100644
+--- a/src/defenders/defender-experience-data.js
++++ b/src/defenders/defender-experience-data.js
+@@ -1,6 +1,7 @@
+ /* defender-experience-data.js — XP thresholds and rank computation (IIFE) */
+ (function () {
+   'use strict';
++
+   const RANK_LABELS = ['Recruit', 'Soldier', 'Veteran', 'Elite', 'Legend'];
+
+   // XP required to REACH each rank boundary (index = rank index 0-4).
+@@ -9,6 +10,7 @@ const RANK_LABELS = ['Recruit', 'Soldier', 'Veteran', 'Elite', 'Legend'];
+   const XP_THRESHOLDS = [0, 100, 300, 700, 1500];
+
+   function maxRank() {
++    // Returns the index of the highest achievable rank (used as denominator for morale).
+     return XP_THRESHOLDS.length - 1;
+   }
+
+@@ -27,6 +29,7 @@ const RANK_LABELS = ['Recruit', 'Soldier', 'Veteran', 'Elite', 'Legend'];
+   window.DONUT_DEFENDER_EXPERIENCE_DATA = {
+     RANK_LABELS,
+     XP_THRESHOLDS,
++    MAX_XP_THRESHOLD: XP_THRESHOLDS[XP_THRESHOLDS.length - 1],
+     maxRank,
+     getRank,
+     getRankLabel,
+diff --git a/src/ui/operations-board-ui.js b/src/ui/operations-board-ui.js
+index f0e1234..c7a8b9c 100644
+--- a/src/ui/operations-board-ui.js
++++ b/src/ui/operations-board-ui.js
+@@ -1,10 +1,14 @@
+ /* operations-board-ui.js — Operations Board panel (IIFE) */
+ (function () {
+   'use strict';
++
++  // ── Experience data (registered before this module in game.js import order) ──
++  const _expData = window.DONUT_DEFENDER_EXPERIENCE_DATA || {};
++  const _XP_THRESHOLDS = _expData.XP_THRESHOLDS || [0, 100, 300, 700, 1500];
++  const _maxRankXP = _XP_THRESHOLDS[_XP_THRESHOLDS.length - 1];
+
+   // ── Module-level state ────────────────────────────────────────────────────
+   let _currentPanel = null;
+   let _lastDefenders = [];
++  let _sortByMorale = false;
+
+   // ── Helpers ───────────────────────────────────────────────────────────────
+   function _el(tag, attrs, ...children) {
+@@ -42,6 +46,30 @@ let _currentPanel = null;
+     return span;
+   }
+
++  // ── Morale helpers ────────────────────────────────────────────────────────
++  /**
++   * Compute morale in [0, 1] for a defender.
++   * morale = defender.xp / XP_THRESHOLDS[maxRank()], clamped to [0, 1].
++   */
++  function _computeMorale(defender) {
++    if (!_maxRankXP || _maxRankXP <= 0) return 0;
++    const raw = (defender.xp || 0) / _maxRankXP;
++    return Math.max(0, Math.min(1, raw));
++  }
++
++  /**
++   * Return a CSS color string for the given morale value using the three-band ramp:
++   *   green  >= 0.6
++   *   yellow  0.3 – 0.6
++   *   red    < 0.3
++   */
++  function _moraleColor(morale) {
++    if (morale >= 0.6) return '#4caf50';   // green
++    if (morale >= 0.3) return '#ffc107';   // yellow/amber
++    return '#f44336';                       // red
++  }
++
++  function _formatMoralePct(morale) {
++    return Math.round(morale * 100) + '%';
++  }
++
+   // ── Table rendering ───────────────────────────────────────────────────────
+   /**
+    * Build a <thead> row for the unit stats table.
+@@ -52,7 +80,8 @@ function _buildTableHeader() {
+     const headers = ['Unit', 'Type', 'Level', 'HP', 'ATK', 'SPD', 'Kills'];
++  function _buildTableHeader() {
++    const headers = ['Unit', 'Type', 'Level', 'HP', 'ATK', 'SPD', 'Kills', 'Morale'];
+     const tr = document.createElement('tr');
+     headers.forEach(function (h) {
+       const th = document.createElement('th');
+@@ -68,6 +97,7 @@ function _buildTableHeader() {
+   /**
+    * Build a single <tr> for one defender.
++   * @param {object} defender
+    * @param {number} index  Row index (used for zebra striping).
+    */
+   function _buildDefenderRow(defender, index) {
+@@ -82,6 +112,17 @@ function _buildDefenderRow(defender, index) {
+     const killsTd = document.createElement('td');
+     killsTd.textContent = defender.kills || 0;
+     tr.appendChild(killsTd);
++
++    // ── Morale cell ────────────────────────────────────────────────────────
++    const morale = _computeMorale(defender);
++    const moraleTd = document.createElement('td');
++    moraleTd.setAttribute('data-qa', 'morale-cell');
++    moraleTd.setAttribute('data-morale', morale.toFixed(4));
++    moraleTd.textContent = _formatMoralePct(morale);
++    moraleTd.style.color = _moraleColor(morale);
++    moraleTd.style.fontWeight = 'bold';
++    tr.appendChild(moraleTd);
+
+     return tr;
+   }
+
+@@ -96,10 +137,34 @@ function _renderTable(defenders) {
+     const table = document.createElement('table');
+     table.className = 'ops-board-unit-table';
++
++    // ── Sort by Morale button ─────────────────────────────────────────────
++    const sortBtn = document.createElement('button');
++    sortBtn.textContent = 'Sort by Morale';
++    sortBtn.setAttribute('data-qa', 'sort-by-morale');
++    sortBtn.className = 'ops-board-sort-btn';
++    sortBtn.addEventListener('click', function () {
++      _sortByMorale = !_sortByMorale;
++      sortBtn.classList.toggle('active', _sortByMorale);
++      _refreshTable();
++    });
++
++    const btnRow = document.createElement('div');
++    btnRow.className = 'ops-board-controls';
++    btnRow.appendChild(sortBtn);
+
+     table.appendChild(_buildTableHeader());
++
++    // Apply sort if requested
++    let rows = defenders.slice();
++    if (_sortByMorale) {
++      rows = rows.slice().sort(function (a, b) {
++        return _computeMorale(b) - _computeMorale(a);
++      });
++    }
++
+     const tbody = document.createElement('tbody');
+-    defenders.forEach(function (d, i) {
++    rows.forEach(function (d, i) {
+       tbody.appendChild(_buildDefenderRow(d, i));
+     });
+     table.appendChild(tbody);
+
+-    return table;
++    const wrapper = document.createElement('div');
++    wrapper.className = 'ops-board-table-wrapper';
++    wrapper.appendChild(btnRow);
++    wrapper.appendChild(table);
++    return wrapper;
+   }
+
+   // ── Public API ────────────────────────────────────────────────────────────
+@@ -115,6 +180,14 @@ function renderPanel(defenders) {
+     _lastDefenders = defenders || [];
++    _sortByMorale = false;  // reset sort state on full panel re-render
+     _currentPanel.innerHTML = '';
+     _currentPanel.appendChild(_renderTable(_lastDefenders));
+   }
+
++  /**
++   * Re-render only the table section (used by the sort button to avoid a
++   * full panel teardown that would lose scroll position).
++   */
++  function _refreshTable() {
++    if (!_currentPanel) return;
++    const existing = _currentPanel.querySelector('.ops-board-table-wrapper');
++    const next = _renderTable(_lastDefenders);
++    if (existing) {
++      _currentPanel.replaceChild(next, existing);
++    } else {
++      _currentPanel.appendChild(next);
++    }
++  }
++
+   window.DONUT_OPERATIONS_BOARD_UI = {
+     init: initPanel,
+     render: renderPanel,
+diff --git a/tests/donut-defense.operations-board.spec.js b/tests/donut-defense.operations-board.spec.js
+new file mode 100644
+index 0000000..8f3a2c1
+--- /dev/null
++++ b/tests/donut-defense.operations-board.spec.js
+@@ -0,0 +1,95 @@
++// tests/donut-defense.operations-board.spec.js
++// Playwright spec: Operations Board — Morale column and Sort by Morale button.
++
++const { test, expect } = require('@playwright/test');
++
++// ── Helpers ──────────────────────────────────────────────────────────────────
++
++/**
++ * Inject synthetic defenders into the page context, then render the
++ * Operations Board panel so the morale column is populated.
++ *
++ * defender list is ordered LOW morale first so that an un-sorted rendering
++ * would show low-morale defenders first — confirming the sort reverses the order.
++ */
++async function renderBoardWithDefenders(page, defenders) {
++  await page.evaluate((defs) => {
++    // Patch experience data if not already present.
++    window.DONUT_DEFENDER_EXPERIENCE_DATA = window.DONUT_DEFENDER_EXPERIENCE_DATA || {
++      XP_THRESHOLDS: [0, 100, 300, 700, 1500],
++      MAX_XP_THRESHOLD: 1500,
++      maxRank: () => 4,
++      getRank: (xp) => {
++        const thresholds = [0, 100, 300, 700, 1500];
++        let rank = 0;
++        for (let i = 1; i < thresholds.length; i++) {
++          if (xp >= thresholds[i]) rank = i;
++        }
++        return rank;
++      },
++    };
++    // Mount a temporary panel container.
++    let panel = document.getElementById('ops-board-test-panel');
++    if (!panel) {
++      panel = document.createElement('div');
++      panel.id = 'ops-board-test-panel';
++      document.body.appendChild(panel);
++    }
++    window.DONUT_OPERATIONS_BOARD_UI.init(panel);
++    window.DONUT_OPERATIONS_BOARD_UI.render(defs);
++  }, defenders);
++}
++
++// ── Fixtures ──────────────────────────────────────────────────────────────────
++
++// Three defenders whose morale values span all three color bands.
++// Morale = xp / 1500 (MAX_XP_THRESHOLD).
++const DEFENDERS = [
++  { id: 'unit-low',  name: 'Grunt',   type: 'infantry', level: 1, xp: 60,   hp: 80,  atk: 10, spd: 1.0, kills: 0 },   // morale 0.04 (red)
++  { id: 'unit-mid',  name: 'Ranger',  type: 'ranged',   level: 3, xp: 510,  hp: 120, atk: 18, spd: 1.2, kills: 7 },   // morale 0.34 (yellow)
++  { id: 'unit-high', name: 'Captain', type: 'hero',     level: 5, xp: 1200, hp: 200, atk: 30, spd: 0.9, kills: 31 },  // morale 0.80 (green)
++];
++
++// ── Tests ─────────────────────────────────────────────────────────────────────
++
++test.describe('Operations Board — Morale column', () => {
++  test.beforeEach(async ({ page }) => {
++    await page.goto('/');
++    // Wait for the IIFE modules to register their window globals.
++    await page.waitForFunction(() =>
++      typeof window.DONUT_OPERATIONS_BOARD_UI !== 'undefined' &&
++      typeof window.DONUT_OPERATIONS_BOARD_UI.render === 'function'
++    );
++  });
++
++  test('morale-cell data-qa attribute is present on every row', async ({ page }) => {
++    await renderBoardWithDefenders(page, DEFENDERS);
++    const cells = await page.locator('[data-qa="morale-cell"]').all();
++    expect(cells).toHaveLength(DEFENDERS.length);
++  });
++
++  test('morale cells display a percentage string', async ({ page }) => {
++    await renderBoardWithDefenders(page, DEFENDERS);
++    const cells = await page.locator('[data-qa="morale-cell"]').all();
++    for (const cell of cells) {
++      const text = await cell.textContent();
++      expect(text).toMatch(/^\d+%$/);
++    }
++  });
++
++  test('sort-by-morale button exists with correct data-qa attribute', async ({ page }) => {
++    await renderBoardWithDefenders(page, DEFENDERS);
++    const btn = page.locator('[data-qa="sort-by-morale"]');
++    await expect(btn).toBeVisible();
++    await expect(btn).toHaveText('Sort by Morale');
++  });
++
++  test('after clicking sort-by-morale the first row has the highest morale', async ({ page }) => {
++    // Render defenders in LOW-first order so unsorted = wrong order.
++    await renderBoardWithDefenders(page, DEFENDERS);
++
++    await page.locator('[data-qa="sort-by-morale"]').click();
++
++    const cells = await page.locator('[data-qa="morale-cell"]').all();
++    expect(cells).toHaveLength(DEFENDERS.length);
++
++    // Extract the numeric morale values from the data-morale attribute (exact float).
++    const moraleValues = await Promise.all(
++      cells.map((cell) => cell.getAttribute('data-morale').then(Number))
++    );
++
++    // First row must have the highest morale; subsequent rows must be non-increasing.
++    for (let i = 1; i < moraleValues.length; i++) {
++      expect(moraleValues[i]).toBeLessThanOrEqual(moraleValues[i - 1]);
++    }
++  });
++
++  test('morale color ramp: high morale cell is green, low is red', async ({ page }) => {
++    await renderBoardWithDefenders(page, DEFENDERS);
++
++    const cells = await page.locator('[data-qa="morale-cell"]').all();
++    const moraleByCell = await Promise.all(
++      cells.map(async (cell) => ({
++        morale: Number(await cell.getAttribute('data-morale')),
++        color: await cell.evaluate((el) => el.style.color),
++      }))
++    );
+
++    for (const { morale, color } of moraleByCell) {
++      if (morale >= 0.6) {
++        // green band — expect rgb(76,175,80) or the hex #4caf50
++        expect(color.toLowerCase()).toMatch(/4caf50|rgb\(76,\s*175,\s*80\)/);
++      } else if (morale >= 0.3) {
++        // yellow band
++        expect(color.toLowerCase()).toMatch(/ffc107|rgb\(255,\s*193,\s*7\)/);
++      } else {
++        // red band
++        expect(color.toLowerCase()).toMatch(/f44336|rgb\(244,\s*67,\s*54\)/);
++      }
++    }
++  });
++});

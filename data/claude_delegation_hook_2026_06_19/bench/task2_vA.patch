@@ -1,0 +1,290 @@
+diff --git a/donut-defense/src/ui/operations-board-ui.js b/donut-defense/src/ui/operations-board-ui.js
+--- a/donut-defense/src/ui/operations-board-ui.js
++++ b/donut-defense/src/ui/operations-board-ui.js
+@@ -11,6 +11,7 @@
+     const ART_ID = 'support_rpg_panel_background_sheet';
+     const ART_CSS_VAR = '--generated-game-art-operations-board';
+     const ATOMIC_DEFUSAL = window.DONUT_ATOMIC_DEFUSAL_OPERATION || {};
++    const EXP_DATA = window.DONUT_DEFENDER_EXPERIENCE_DATA || {};
+     const RESOURCE_SITE_DISPATCH = window.DONUT_RESOURCE_SITE_DISPATCH || {};
+     const OPERATION_CHAIN = window.DONUT_OPERATION_CHAIN || {};
+     const RAID_MAX_REMOVED = 3;
+@@ -1720,6 +1721,99 @@
+         return root;
+     }
+
++    // ---------------------------------------------------------------------------
++    // Unit-stats table: morale column + sort-by-morale button
++    // ---------------------------------------------------------------------------
++
++    /**
++     * Compute morale for a live defender object.
++     * morale = defender.xp / THRESHOLDS[maxRank()] clamped to [0, 1].
++     * Falls back to 0 when there is no XP data.
++     */
++    function defenderMorale(defender) {
++        const thresholds = EXP_DATA.thresholds || [0, 20, 55, 110, 190];
++        const cap = thresholds[thresholds.length - 1] || 1;
++        const xp = Math.max(0, Number((defender && defender.xp) || 0));
++        return Math.min(1, xp / cap);
++    }
++
++    /**
++     * CSS colour class for a morale value in [0, 1].
++     * green >= 0.6 · yellow [0.3, 0.6) · red < 0.3
++     */
++    function moraleColor(morale) {
++        if (morale >= 0.6) return 'morale-green';
++        if (morale >= 0.3) return 'morale-yellow';
++        return 'morale-red';
++    }
++
++    /**
++     * Human-readable name for a live defender.
++     * Reads d.defType.name[lang] when available, falls back to d.type.
++     */
++    function defenderDisplayName(defender, lang) {
++        const dt = defender && defender.defType;
++        if (dt && dt.name) {
++            return (lang === 'uk' ? dt.name.uk : dt.name.en) || dt.name.en || dt.name.uk || defender.type || '';
++        }
++        return (defender && defender.type) || '';
++    }
++
++    /**
++     * Render (or re-render) the unit-stats table inside `container`.
++     * `defenders`   – array of live defender objects (may be null/undefined → empty table).
++     * `lang`        – 'uk' | 'en'
++     * `sortByMorale`– boolean; when true rows are sorted descending by morale.
++     */
++    function renderUnitStatsTable(container, defenders, lang, sortByMorale) {
++        const defArr = Array.isArray(defenders) ? defenders : [];
++
++        // Build row data
++        let rows = defArr.map(d => ({
++            name: defenderDisplayName(d, lang),
++            type: (d && d.type) || '',
++            level: Math.max(1, Number((d && d.level) || 1)),
++            atkDmg: Number((d && d.defType && d.defType.atkDmg) || 0),
++            atkCD:  Number((d && d.defType && d.defType.atkCD)  || 0),
++            morale: defenderMorale(d),
++        }));
++
++        if (sortByMorale) {
++            rows = rows.slice().sort((a, b) => b.morale - a.morale);
++        }
++
++        // Heading labels
++        const hName  = lang === 'uk' ? 'Ім\'я'     : 'Name';
++        const hType  = lang === 'uk' ? 'Тип'       : 'Type';
++        const hLevel = lang === 'uk' ? 'Рівень'    : 'Level';
++        const hAtk   = lang === 'uk' ? 'Атака'     : 'Atk';
++        const hMoral = lang === 'uk' ? 'Мораль'    : 'Morale';
++
++        const table = document.createElement('table');
++        table.className = 'operations-board-unit-stats-table';
++        table.dataset.qa = 'unit-stats-table';
++
++        const thead = document.createElement('thead');
++        const headerRow = document.createElement('tr');
++        [hName, hType, hLevel, hAtk, hMoral].forEach(label => {
++            const th = document.createElement('th');
++            th.textContent = label;
++            headerRow.appendChild(th);
++        });
++        thead.appendChild(headerRow);
++        table.appendChild(thead);
++
++        const tbody = document.createElement('tbody');
++        rows.forEach(row => {
++            const tr = document.createElement('tr');
++            const makeTd = (text, extra) => {
++                const td = document.createElement('td');
++                td.textContent = text;
++                if (extra) Object.assign(td.dataset, extra);
++                return td;
++            };
++            tr.appendChild(makeTd(row.name));
++            tr.appendChild(makeTd(row.type));
++            tr.appendChild(makeTd(String(row.level)));
++            tr.appendChild(makeTd(row.atkDmg > 0 ? String(row.atkDmg) : '—'));
++            const moralePct = Math.round(row.morale * 100);
++            const moraleTd = makeTd(`${moralePct}%`, { qa: 'morale-cell' });
++            moraleTd.dataset.moraleCell = '';
++            moraleTd.className = moraleColor(row.morale);
++            moraleTd.setAttribute('data-morale', String(row.morale));
++            tr.appendChild(moraleTd);
++            tbody.appendChild(tr);
++        });
++        table.appendChild(tbody);
++
++        container.replaceChildren(table);
++    }
++
++    /**
++     * Build the unit-stats section: "Sort by Morale" button + the table.
++     * Returns the wrapping div so the caller can append it to the board root.
++     */
++    function buildUnitStatsSection(options, defenders) {
++        const lang = options && options.lang === 'uk' ? 'uk' : 'en';
++        const section = document.createElement('div');
++        section.className = 'operations-board-unit-stats-section';
++        section.dataset.qa = 'unit-stats-section';
++
++        let sortByMorale = false;
++
++        const btnLabel = lang === 'uk' ? 'Сортувати за мораллю' : 'Sort by Morale';
++        const sortBtn = document.createElement('button');
++        sortBtn.type = 'button';
++        sortBtn.textContent = btnLabel;
++        sortBtn.className = 'operations-board-sort-morale-btn';
++        sortBtn.dataset.qa = 'sort-by-morale';
++        sortBtn.setAttribute('data-qa', 'sort-by-morale');
++        section.appendChild(sortBtn);
++
++        const tableWrap = document.createElement('div');
++        tableWrap.className = 'operations-board-unit-stats-wrap';
++        section.appendChild(tableWrap);
++
++        // Initial render (unsorted)
++        renderUnitStatsTable(tableWrap, defenders, lang, sortByMorale);
++
++        sortBtn.addEventListener('click', function () {
++            sortByMorale = !sortByMorale;
++            sortBtn.dataset.active = sortByMorale ? 'true' : 'false';
++            renderUnitStatsTable(tableWrap, defenders, lang, sortByMorale);
++        });
++
++        return section;
++    }
++
++    // ---------------------------------------------------------------------------
++
+     function render(options) {
+         const root = options && options.root;
+         if (!root) return null;
+@@ -1783,7 +1827,12 @@
+         const list = createNode('div', 'operation-card-list');
+         const renderOptions = Object.assign({}, options, { frontPressures: briefing.frontPressures });
+         OPERATIONS.forEach(op => renderCard(list, state, op, renderOptions));
+
+-        root.replaceChildren(summary, list);
++        // Unit-stats table (defenders passed in via options.defenders)
++        const defenders = Array.isArray(options && options.defenders) ? options.defenders : [];
++        const unitStatsSection = buildUnitStatsSection(options, defenders);
++
++        root.replaceChildren(summary, list, unitStatsSection);
+         return root;
+     }
+
+diff --git a/donut-defense/src/app/game-runtime.js b/donut-defense/src/app/game-runtime.js
+--- a/donut-defense/src/app/game-runtime.js
++++ b/donut-defense/src/app/game-runtime.js
+@@ -6676,6 +6676,7 @@ function renderOperationsBoard() {
+         return OPERATIONS_BOARD.render({
+             root: operationsBoardPanel,
+             state: operationsBoardState,
++            defenders,
+             phase,
+             lang,
+             waveIndex: activeWaveIndex(),
+diff --git a/tests/donut-defense.operations-board.spec.js b/tests/donut-defense.operations-board.spec.js
+--- a/tests/donut-defense.operations-board.spec.js
++++ b/tests/donut-defense.operations-board.spec.js
+@@ -1549,3 +1549,71 @@ test('wave 64 long-scroll on mobile 412x915 with all operations selectable', asy
+     expect(atomicCardVisible).toBe(true);
+     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'operations-board-mobile-412x915-atomic-defusal-scroll.png'), fullPage: false });
+     expect(pageErrors).toEqual([]);
++});
++
++// ---------------------------------------------------------------------------
++// Morale column + Sort by Morale button
++// ---------------------------------------------------------------------------
++
++test('morale column shows per-unit percentage with CSS colour class', async ({ page }) => {
++    const pageErrors = trackPageErrors(page);
++    await page.setViewportSize({ width: 1366, height: 768 });
++    await startGameSession(page, baseUrl, {
++        difficulty: 'easy',
++        donated: 0,
++        boardFixture: {
++            waveNum: 6,
++            phase: 'WAVE_INTRO',
++            sugar: 60,
++            lives: 99,
++            defenders: [
++                // xp=190 → morale 100% (green, RANK_THRESHOLDS cap = 190)
++                { type: 'cossack', row: 1, col: 0, level: 1, xp: 190 },
++                // xp=40 → morale ≈21% (red)
++                { type: 'cossack', row: 2, col: 0, level: 1, xp: 40 },
++                // xp=110 → morale ≈57.9% (yellow)
++                { type: 'cossack', row: 3, col: 0, level: 1, xp: 110 },
++            ],
++        },
++    });
++
++    const board = page.locator('[data-qa="operations-board"]');
++    await expect(board).toBeVisible();
++
++    // All morale cells should be present
++    const moraleCells = page.locator('[data-qa="morale-cell"]');
++    await expect(moraleCells).toHaveCount(3);
++
++    // First cell (xp=190) should be 100% and have class morale-green
++    const first = moraleCells.nth(0);
++    await expect(first).toContainText('100%');
++    await expect(first).toHaveClass(/morale-green/);
++
++    // xp=40 → ≈21% → morale-red
++    const cellRed = moraleCells.nth(1);
++    await expect(cellRed).toHaveClass(/morale-red/);
++
++    // xp=110 → ≈57% → morale-yellow
++    const cellYellow = moraleCells.nth(2);
++    await expect(cellYellow).toHaveClass(/morale-yellow/);
++
++    expect(pageErrors).toEqual([]);
++});
++
++test('sort-by-morale button re-renders rows in descending morale order', async ({ page }) => {
++    const pageErrors = trackPageErrors(page);
++    await page.setViewportSize({ width: 1366, height: 768 });
++    await startGameSession(page, baseUrl, {
++        difficulty: 'easy',
++        donated: 0,
++        boardFixture: {
++            waveNum: 6,
++            phase: 'WAVE_INTRO',
++            sugar: 60,
++            lives: 99,
++            defenders: [
++                { type: 'cossack', row: 1, col: 0, level: 1, xp: 40  },   // morale ~21%
++                { type: 'cossack', row: 2, col: 0, level: 1, xp: 190 },   // morale 100%
++                { type: 'cossack', row: 3, col: 0, level: 1, xp: 110 },   // morale ~58%
++            ],
++        },
++    });
++
++    const board = page.locator('[data-qa="operations-board"]');
++    await expect(board).toBeVisible();
++
++    // Click the sort button
++    const sortBtn = page.locator('[data-qa="sort-by-morale"]');
++    await expect(sortBtn).toBeVisible();
++    await sortBtn.click();
++
++    // After sorting, morale cells should be in descending order:
++    // row 0 → 100%, row 1 → ~58%, row 2 → ~21%
++    const moraleCells = page.locator('[data-qa="morale-cell"]');
++    await expect(moraleCells).toHaveCount(3);
++
++    const moraleValues = await moraleCells.evaluateAll(cells =>
++        cells.map(cell => parseFloat(cell.dataset.morale))
++    );
++
++    // First row must have the highest morale
++    expect(moraleValues[0]).toBeGreaterThan(moraleValues[1]);
++    expect(moraleValues[1]).toBeGreaterThan(moraleValues[2]);
++
++    expect(pageErrors).toEqual([]);
++});

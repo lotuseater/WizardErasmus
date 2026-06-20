@@ -1,0 +1,341 @@
+diff --git a/donut-defense/src/systems/feint-data.js b/donut-defense/src/systems/feint-data.js
+new file mode 100644
+--- /dev/null
++++ b/donut-defense/src/systems/feint-data.js
+@@ -0,0 +1,91 @@
++/**
++ * @module systems/feint-data
++ * Feint tactic data. Triggers when a defender retreats (toCol > fromCol by more
++ * than 1 cell). Applies a confusion debuff (slow=1.3, duration=5 ticks) to the
++ * nearest ground enemy within radius 1.5 of the retreat endpoint, and grants the
++ * moving defender +5 XP immediately on add.
++ *
++ * REGISTERS `window.DONUT_FEINT = {add, snapshotItem}` and the `feint` family
++ * with the TacticSystem (additive). READS `window.DONUT_TACTIC_SYSTEM.helpers`.
++ * Loads BEFORE feint-update.js and AFTER tactic-system.js.
++ */
++(function () {
++    'use strict';
++
++    function tacticHelpers() {
++        const sys = window.DONUT_TACTIC_SYSTEM;
++        return sys && sys.helpers ? sys.helpers : null;
++    }
++
++    /**
++     * Find the nearest ground enemy within radius of the retreat endpoint (toCol, toRow).
++     * Returns the closest enemy or null.
++     */
++    function nearestGroundEnemy(context, toRow, endX, radius) {
++        let best = null;
++        let bestDist = Infinity;
++        const helpers = tacticHelpers();
++        (context.enemies || []).forEach(function (enemy) {
++            if (!enemy) return;
++            // Exclude airborne enemies (same gate as isGroundEnemy helper)
++            if (helpers ? !helpers.isGroundEnemy(enemy) : (enemy.flying && !enemy.landed)) return;
++            if (Math.abs(enemy.row - toRow) > 1) return;
++            const dx = Math.abs(enemy.x - endX);
++            if (dx > radius) return;
++            const dist = Math.sqrt(Math.abs(enemy.row - toRow) * Math.abs(enemy.row - toRow) + dx * dx);
++            if (dist < bestDist) { bestDist = dist; best = enemy; }
++        });
++        return best;
++    }
++
++    /**
++     * Create a feint tactic when the defender retreats by more than 1 cell
++     * (toCol > fromCol by > 1). Grants +5 XP immediately. Returns snapshot or null.
++     */
++    function add(context, defender, move) {
++        if (!context || !Array.isArray(context.items) || !move || !defender) return null;
++        // Retreat condition: toCol > fromCol by more than 1
++        if (!((move.toCol - move.fromCol) > 1)) return null;
++
++        const RADIUS = 1.5;
++        const endX = move.toCol + 0.5;  // retreat endpoint column center
++        const toRow = move.toRow;
++
++        const target = nearestGroundEnemy(context, toRow, endX, RADIUS);
++        if (!target) return null;
++
++        const tactic = {
++            kind: 'feint',
++            row: toRow,
++            x: endX,
++            life: 5,
++            maxLife: 5,
++            radius: RADIUS,
++            slow: 1.3,
++            target: target,
++            source: defender,
++            sourceType: defender.type,
++            tick: 0.1,
++            rewarded: true,  // XP granted below; block re-grant in update
++        };
++        context.items.push(tactic);
++
++        // Grant XP immediately (feint reward is for the maneuver itself)
++        if (typeof context.grantDefenderXp === 'function') {
++            context.grantDefenderXp(defender, 5, 'feint');
++        }
++
++        return snapshotItem(tactic);
++    }
++
++    function snapshotItem(tactic) {
++        const helpers = tacticHelpers();
++        if (helpers) {
++            return helpers.snapshotRounded(tactic, [
++                { key: 'kind', fallback: 'feint' },
++                { key: 'row' },
++                { key: 'x' },
++                { key: 'life' },
++                { key: 'radius', fallback: 0 },
++            ]);
++        }
++        return {
++            kind: tactic.kind || 'feint',
++            row: tactic.row,
++            x: Math.round(tactic.x * 100) / 100,
++            life: Math.round(tactic.life * 10) / 10,
++            radius: Math.round((tactic.radius || 0) * 100) / 100,
++        };
++    }
++
++    window.DONUT_FEINT = { add, snapshotItem };
++
++    const sys = window.DONUT_TACTIC_SYSTEM;
++    if (sys && typeof sys.registerTactic === 'function') {
++        sys.registerTactic('feint', { add, snapshotItem });
++    }
++})();
+diff --git a/donut-defense/src/systems/feint-update.js b/donut-defense/src/systems/feint-update.js
+new file mode 100644
+--- /dev/null
++++ b/donut-defense/src/systems/feint-update.js
+@@ -0,0 +1,64 @@
++/**
++ * @module systems/feint-update
++ * Feint tactic effects. RE-OPENS `window.DONUT_FEINT` via `Object.assign(api(),
++ * {update})` (loads AFTER feint-data.js) and refreshes the TacticSystem `feint`
++ * registration with the live `update`. Each tick, refreshes the slow=1.3 confusion
++ * debuff on the nearest ground enemy within radius 1.5 of the tactic's anchor.
++ */
++(function () {
++    'use strict';
++
++    function tacticHelpers() {
++        const sys = window.DONUT_TACTIC_SYSTEM;
++        return sys && sys.helpers ? sys.helpers : null;
++    }
++
++    function api() {
++        return window.DONUT_FEINT || {};
++    }
++
++    /**
++     * Find nearest ground enemy within the tactic's radius at the tactic's anchor
++     * (re-scanned each tick so the debuff follows the nearest live enemy).
++     */
++    function nearestGroundEnemy(context, tactic) {
++        const helpers = tacticHelpers();
++        const radius = tactic.radius || 1.5;
++        let best = null;
++        let bestDist = Infinity;
++        (context.enemies || []).forEach(function (enemy) {
++            if (!enemy) return;
++            if (helpers ? !helpers.isGroundEnemy(enemy) : (enemy.flying && !enemy.landed)) return;
++            if (Math.abs(enemy.row - tactic.row) > 1) return;
++            const dx = Math.abs(enemy.x - tactic.x);
++            if (dx > radius) return;
++            const dist = Math.sqrt(Math.abs(enemy.row - tactic.row) * Math.abs(enemy.row - tactic.row) + dx * dx);
++            if (dist < bestDist) { bestDist = dist; best = enemy; }
++        });
++        return best;
++    }
++
++    function update(context, tactic, dt) {
++        tactic.tick = Math.max(0, (tactic.tick || 0) - dt);
++        if (tactic.tick > 0) return;
++        tactic.tick = 0.4;
++
++        const enemy = nearestGroundEnemy(context, tactic);
++        if (!enemy) return;
++
++        const helpers = tacticHelpers();
++        if (helpers) {
++            helpers.applyEnemyDebuff(enemy, { slow: tactic.slow || 1.3 });
++        } else {
++            enemy.slowed = Math.max(enemy.slowed || 0, tactic.slow || 1.3);
++        }
++    }
++
++    window.DONUT_FEINT = Object.assign(api(), { update });
++
++    const sys = window.DONUT_TACTIC_SYSTEM;
++    if (sys && typeof sys.registerTactic === 'function') {
++        const def = (typeof sys.get === 'function' && sys.get('feint')) || {};
++        def.update = update;
++        sys.registerTactic('feint', def);
++    }
++})();
+diff --git a/donut-defense/src/app/game.js b/donut-defense/src/app/game.js
+--- a/donut-defense/src/app/game.js
++++ b/donut-defense/src/app/game.js
+@@ -108,6 +108,8 @@
+ import '../systems/chain-surge-data.js';
+ import '../systems/chain-surge-update.js';
+ import '../rendering/chain-surge-rendering.js';
++import '../systems/feint-data.js';
++import '../systems/feint-update.js';
+ import '../systems/overcharge-meter.js';
+ import '../defenders/defender-swap-catch.js';
+ import '../defenders/defender-swap-tactic.js';
+diff --git a/donut-defense/test/feint-tactic.test.mjs b/donut-defense/test/feint-tactic.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/donut-defense/test/feint-tactic.test.mjs
+@@ -0,0 +1,116 @@
++/* feint-tactic.test.mjs — Node unit spec for the 'feint' tactic family.
++   Parallel to mission-goal-modifier.test.mjs: plain `node`, no Playwright.
++   Bootstraps globalThis.window = globalThis, loads tactic-system then both
++   feint files in order, then asserts add / update / snapshot behaviour. */
++import assert from 'node:assert/strict';
++
++globalThis.window = globalThis;
++
++// Minimal stub for DONUT_GAME_CONTEXT (consumed by tactic-system.js on register)
++globalThis.window.DONUT_GAME_CONTEXT = {
++    register(name, api) { globalThis.window['DONUT_' + name] = api; },
++};
++
++// Load tactic-system first (registers DONUT_TACTIC_SYSTEM)
++await import('../src/systems/tactic-system.js');
++assert.ok(globalThis.window.DONUT_TACTIC_SYSTEM, 'DONUT_TACTIC_SYSTEM registered');
++
++// Load feint pair
++await import('../src/systems/feint-data.js');
++await import('../src/systems/feint-update.js');
++
++const FEINT = globalThis.window.DONUT_FEINT;
++assert.ok(FEINT, 'DONUT_FEINT registered');
++assert.equal(typeof FEINT.add, 'function', 'add is exported');
++assert.equal(typeof FEINT.snapshotItem, 'function', 'snapshotItem is exported');
++assert.equal(typeof FEINT.update, 'function', 'update is exported');
++
++// feint is registered with TacticSystem
++const sys = globalThis.window.DONUT_TACTIC_SYSTEM;
++const def = sys.get('feint');
++assert.ok(def, 'feint registered in TacticSystem');
++assert.equal(typeof def.add, 'function', 'TacticSystem feint.add is a function');
++assert.equal(typeof def.update, 'function', 'TacticSystem feint.update is a function');
++
++// --- helpers -----------------------------------------------------------
++function makeContext(enemies) {
++    const xpLog = [];
++    return {
++        items: [],
++        enemies: enemies || [],
++        defenders: [],
++        grantDefenderXp(defender, amount, tag) { xpLog.push({ defender, amount, tag }); },
++        _xpLog: xpLog,
++    };
++}
++
++function makeMove(fromCol, toCol, fromRow, toRow) {
++    return { fromCol, toCol: toCol !== undefined ? toCol : fromCol, fromRow: fromRow || 0, toRow: toRow || 0 };
++}
++
++function makeDefender(type) {
++    return { type: type || 'cossack', row: 0, col: 3 };
++}
++
++function makeEnemy(row, x) {
++    return { row: row || 0, x: x !== undefined ? x : 0, slowed: 0 };
++}
++
++// --- add: non-retreat returns null -------------------------------------
++{
++    const ctx = makeContext([makeEnemy(0, 2)]);
++    const result = FEINT.add(ctx, makeDefender(), makeMove(3, 4)); // toCol - fromCol = 1, not > 1
++    assert.equal(result, null, 'add returns null when retreat distance is exactly 1');
++
++    const result2 = FEINT.add(ctx, makeDefender(), makeMove(3, 3)); // toCol - fromCol = 0
++    assert.equal(result2, null, 'add returns null for non-retreat (toCol <= fromCol)');
++
++    const result3 = FEINT.add(ctx, makeDefender(), makeMove(5, 3)); // toCol < fromCol
++    assert.equal(result3, null, 'add returns null for forward move (toCol < fromCol)');
++}
++
++// --- add: valid retreat with nearby enemy ------------------------------
++{
++    const enemy = makeEnemy(0, 4.5);  // at row 0, x=4.5
++    const ctx = makeContext([enemy]);
++    const defender = makeDefender();
++    // fromCol=2, toCol=4 → retreat by 2 (>1); endX = 4.5; enemy at x=4.5 within radius 1.5
++    const snap = FEINT.add(ctx, defender, makeMove(2, 4, 0, 0));
++
++    assert.ok(snap, 'add returns a snapshot for valid retreat with nearby enemy');
++    assert.equal(snap.kind, 'feint', 'snapshot kind is feint');
++    assert.equal(snap.row, 0, 'snapshot row is toRow');
++
++    // x byte-exact: endX = 4+0.5 = 4.5 → rounded to *100/100 = 4.5
++    assert.equal(snap.x, 4.5, 'snapshot x is byte-exact rounded (endX=4.5)');
++
++    // life byte-exact: 5 → rounded to *10/10 = 5
++    assert.equal(snap.life, 5, 'snapshot life is 5');
++
++    // radius byte-exact: 1.5 → rounded to *100/100 = 1.5
++    assert.equal(snap.radius, 1.5, 'snapshot radius is 1.5');
++
++    // XP granted immediately on add
++    assert.equal(ctx._xpLog.length, 1, '+5 XP granted on add');
++    assert.equal(ctx._xpLog[0].amount, 5, 'XP amount is 5');
++    assert.equal(ctx._xpLog[0].tag, 'feint', 'XP tag is feint');
++    assert.equal(ctx._xpLog[0].defender, defender, 'XP granted to the moving defender');
++
++    // tactic pushed to context.items
++    assert.equal(ctx.items.length, 1, 'tactic pushed onto context.items');
++}
++
++// --- add: valid retreat but no nearby enemy → null --------------------
++{
++    const farEnemy = makeEnemy(0, 10);  // far from endX=4.5
++    const ctx = makeContext([farEnemy]);
++    const result = FEINT.add(ctx, makeDefender(), makeMove(2, 4, 0, 0));
++    assert.equal(result, null, 'add returns null when no enemy within radius');
++}
++
++// --- update: applies slow debuff to nearest in-range enemy -----------
++{
++    const enemy = makeEnemy(0, 4.5);
++    enemy.slowed = 0;
++    const ctx = makeContext([enemy]);
++    const tactic = { kind: 'feint', row: 0, x: 4.5, life: 5, radius: 1.5, slow: 1.3, tick: 0, rewarded: true };
++    FEINT.update(ctx, tactic, 0.1);
++    assert.ok(enemy.slowed >= 1.3, 'update applies slow >= 1.3 to enemy within radius');
++}
++
++// --- update: does NOT apply to enemy outside radius ------------------
++{
++    const farEnemy = makeEnemy(0, 10);
++    farEnemy.slowed = 0;
++    const ctx = makeContext([farEnemy]);
++    const tactic = { kind: 'feint', row: 0, x: 4.5, life: 5, radius: 1.5, slow: 1.3, tick: 0, rewarded: true };
++    FEINT.update(ctx, tactic, 0.1);
++    assert.equal(farEnemy.slowed, 0, 'update does not slow enemy outside radius');
++}
++
++// --- snapshotItem rounding factors -----------------------------------
++{
++    const tactic = { kind: 'feint', row: 2, x: 3.14159, life: 4.567, radius: 1.499 };
++    const snap = FEINT.snapshotItem(tactic);
++    assert.equal(snap.x, Math.round(3.14159 * 100) / 100, 'x rounded to *100/100');
++    assert.equal(snap.life, Math.round(4.567 * 10) / 10, 'life rounded to *10/10');
++    assert.equal(snap.radius, Math.round(1.499 * 100) / 100, 'radius rounded to *100/100');
++    assert.equal(snap.kind, 'feint', 'snapshotItem kind is feint');
++    assert.equal(snap.row, 2, 'snapshotItem row is verbatim');
++}
++
++console.log('feint-tactic.test.mjs: all assertions passed');
