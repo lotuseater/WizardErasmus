@@ -41,7 +41,18 @@ def prefer_short_pwsh_on_windows(env: dict[str, str]) -> None:
         return
 
     user_bin = Path(userprofile) / "bin"
-    if not (user_bin / "pwsh.exe").exists() and not (user_bin / "pwsh.cmd").exists():
+    # Only prefer the user-bin pwsh when it is a directly-spawnable .exe.
+    # A bare .cmd shim here is FATAL: Codex's process spawner (Rust
+    # std::process::Command, CVE-2024-24576 mitigation) refuses to launch a
+    # .cmd/.bat as the shell *program* -> Io(InvalidInput, "batch file
+    # arguments are invalid"). Because this function prepends ~/bin to PATH,
+    # Codex's shell detection (`which pwsh`) would then resolve `pwsh` to
+    # ~/bin/pwsh.cmd, breaking EVERY shell command and all session/worker
+    # spawning. If only a .cmd exists (no real pwsh.exe), leave PATH untouched
+    # so the genuine pwsh.exe (e.g. C:\Program Files\PowerShell\7\pwsh.exe) is
+    # detected and spawnable. A real ~/bin/pwsh.exe, if present, wins the
+    # PATHEXT race over the .cmd, so prepending stays safe in that case.
+    if not (user_bin / "pwsh.exe").exists():
         return
 
     key = _path_env_key(env)
